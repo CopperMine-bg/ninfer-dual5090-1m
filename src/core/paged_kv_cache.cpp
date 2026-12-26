@@ -2,6 +2,7 @@
 
 #include "core/device.h"
 #include "core/device_wait.h"
+#include "core/host_copy.h"
 #include "core/host_kv_arena.h"
 #include "ninfer/request.h"
 
@@ -369,6 +370,16 @@ KVPlaneByteRange DeviceKVPagePool::plane_page_range(std::size_t plane_index,
     return KVPlaneByteRange{.base  = static_cast<const std::byte*>(plane.data) +
                                     static_cast<std::size_t>(first_page) * page_bytes,
                             .bytes = page_bytes * count};
+}
+
+void* DeviceKVPagePool::plane_page(std::size_t plane_index, DeviceKVPageHandle page) const {
+    if (spec_.geometry.device_plane_order != PagedKVPlaneOrder::PageMajor ||
+        spec_.geometry.planes.at(plane_index).page_stride != 1) {
+        throw std::logic_error("Paged KV page bytes require a page-major plane with every page");
+    }
+    const Tensor& plane = planes_.at(plane_index);
+    return static_cast<std::byte*>(plane.data) +
+           static_cast<std::size_t>(physical_index(page)) * static_cast<std::size_t>(plane.nb[3]);
 }
 
 std::vector<DeviceKVPagePool::FreeExtent> DeviceKVPagePool::free_extents() const {
@@ -923,19 +934,20 @@ void DeviceKVPagePool::copy_host_run(cudaMemcpyKind kind, std::size_t plane_begi
                 for (std::size_t row = 0; row < rows; ++row) {
                     std::byte* h       = host_ptr + row * row_pitch;
                     unsigned char* d   = device_ptr + row * device_pitch;
-                    CUDA_CHECK(cudaMemcpyAsync(to_host ? static_cast<void*>(h) : d,
+                    queue_host_copy(stream, [&] {
+                        return cudaMemcpyAsync(to_host ? static_cast<void*>(h) : d,
                                                to_host ? static_cast<const void*>(d) : h, width,
-                                               kind, stream));
+                                               kind, stream);
+                    });
                 }
                 return;
             }
-            if (to_host) {
-                CUDA_CHECK(cudaMemcpy2DAsync(host_ptr, row_pitch, device_ptr, device_pitch, width,
-                                             rows, cudaMemcpyDeviceToHost, stream));
-            } else {
-                CUDA_CHECK(cudaMemcpy2DAsync(device_ptr, device_pitch, host_ptr, row_pitch, width,
-                                             rows, cudaMemcpyHostToDevice, stream));
-            }
+            queue_host_copy(stream, [&] {
+                return to_host ? cudaMemcpy2DAsync(host_ptr, row_pitch, device_ptr, device_pitch,
+                                                   width, rows, cudaMemcpyDeviceToHost, stream)
+                               : cudaMemcpy2DAsync(device_ptr, device_pitch, host_ptr, row_pitch,
+                                                   width, rows, cudaMemcpyHostToDevice, stream);
+            });
         };
         if (this->geometry().device_plane_order == PagedKVPlaneOrder::PageMajor) {
             copy(host_plane_base, device_base + local * plane.nb[3], plane.nb[3],

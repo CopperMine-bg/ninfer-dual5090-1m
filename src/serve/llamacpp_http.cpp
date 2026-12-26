@@ -318,8 +318,13 @@ void HttpServer::handle_text_completion(const httplib::Request& req, httplib::Re
         const auto body = parse_json_body(req);
         request         = parse_text_completion_request(body, request_limits(options_), dialect);
         request.generation.ngram_session = resolve_ngram_session(req, body, options_);
-        lease                            = lease_model(request.model, req);
+        lease                            = lease_model(request.model, req, &request.generation);
         request.model                    = lease.model();
+        if (request.generation.prompt_logprobs && !lease.service().scores_prompts()) {
+            bad_request("echo with logprobs scores the prompt, which needs a server started with "
+                        "--prompt-logprobs",
+                        "logprobs", "prompt_logprobs_not_supported");
+        }
     } catch (const ApiException& exception) {
         write_openai_error(res, exception.error());
         return;
@@ -389,6 +394,7 @@ void HttpServer::handle_text_completion(const httplib::Request& req, httplib::Re
         }
         lifecycle->done(outcome);
         try {
+            set_lora_header(res, service->options().steering, request.generation);
             set_ngram_generation_header(res, outcome.metrics.ngram_archive);
             set_owned_json_content(res, make_text_completion_response(context, outcome),
                                    prepared.lifetime);
@@ -410,9 +416,10 @@ void HttpServer::handle_text_completion(const httplib::Request& req, httplib::Re
         auto stream                = std::make_shared<HttpGenerationStream>(std::move(prepared));
         auto encoder               = std::make_shared<TextCompletionStream>(std::move(context));
 
+        set_lora_header(res, service->options().steering, request.generation);
         prepare_sse_response(res);
         res.set_chunked_content_provider(
-            "text/event-stream",
+            kEventStreamType,
             [service, stream, encoder, lifecycle, return_progress,
              live_timings](std::size_t, httplib::DataSink& sink) -> bool {
                 if (stream->started.exchange(true, std::memory_order_acq_rel)) {

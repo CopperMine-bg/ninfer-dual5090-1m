@@ -10,9 +10,11 @@
 // Chat template: tools/convert/templates/deepseek_v41/chat_template.jinja renders every
 // conversation of tests/fixtures/deepseek_v41/chat_cases.json as the release's
 // encoding/encoding.py encodes it (the fixture's `expected`, written by that script), thinking or
-// not, at each reasoning effort, with and without preserved reasoning, with images between text
-// blocks; a thinking prompt opens
-// reasoning, and a forced call opens its DSML invoke after a closed reasoning block.
+// not, at each reasoning effort, with and without preserved reasoning, with several text blocks in
+// messages of every role and with images between text blocks; a thinking prompt opens
+// reasoning, and a forced call opens its DSML invoke after a closed reasoning block. A developer
+// message renders as the system message in its place, also by the text without a branch for other
+// roles that artifacts store.
 //
 // Prompt and output: a Frontend over a byte vocabulary with DeepSeek's marker tokens tokenizes the
 // prompt with those tokens, routes the text before the model's </think> token to reasoning and
@@ -314,24 +316,29 @@ std::vector<fi::ChatMessage> messages_of(const OrderedJson& item) {
     return messages;
 }
 
-fi::CompiledChatTemplate compiled_template() {
+fi::CompiledChatTemplate compiled_template(const std::string& source = chat_template()) {
     return fi::CompiledChatTemplate::resolve(
-        chat_template(), "deepseek_v41",
+        source, "deepseek_v41",
         Json{{"bos_token", std::string(kBos)}, {"eos_token", std::string(kEos)}});
+}
+
+fi::ChatRenderOptions options_of(const OrderedJson& item) {
+    fi::ChatRenderOptions options;
+    options.tool_call_syntax  = fi::ToolCallSyntax::DeepSeek; // the frontend's choice
+    options.enable_thinking   = item.at("thinking").get<bool>();
+    options.reasoning_effort  = effort(item);
+    options.preserve_thinking = item.value("preserve_thinking", false);
+    for (const OrderedJson& tool : item.value("tools", OrderedJson::array())) {
+        options.tool_jsons.push_back(tool.dump());
+    }
+    return options;
 }
 
 void test_chat_template() {
     const auto compiled     = compiled_template();
     const OrderedJson cases = OrderedJson::parse(read_fixture("chat_cases.json"));
     for (const OrderedJson& item : cases) {
-        fi::ChatRenderOptions options;
-        options.tool_call_syntax  = fi::ToolCallSyntax::DeepSeek; // the frontend's choice
-        options.enable_thinking   = item.at("thinking").get<bool>();
-        options.reasoning_effort  = effort(item);
-        options.preserve_thinking = item.value("preserve_thinking", false);
-        for (const OrderedJson& tool : item.value("tools", OrderedJson::array())) {
-            options.tool_jsons.push_back(tool.dump());
-        }
+        const fi::ChatRenderOptions options = options_of(item);
         const std::string label =
             item.at("name").get<std::string>() +
             (*options.enable_thinking ? " thinking" : " chat") +
@@ -350,6 +357,95 @@ void test_chat_template() {
     }
 }
 
+// Every system message of the fixture's conversations, alone and with the others, sent as a
+// developer message: in front, after another instruction, after an answer, and last.
+void test_developer_messages() {
+    constexpr std::string_view kUnknownRole =
+        "    {%- else -%}\n        {{- raise_exception('Unknown role: ' ~ message.role) -}}\n";
+    const std::string current = chat_template();
+    std::string stored        = current;
+    const std::size_t branch  = stored.find(kUnknownRole);
+    expect(branch != std::string::npos, "the template refuses an unknown role");
+    if (branch != std::string::npos) { stored.erase(branch, kUnknownRole.size()); }
+    const OrderedJson cases = OrderedJson::parse(read_fixture("chat_cases.json"));
+    std::size_t rendered    = 0;
+    for (const std::string& source : {current, stored}) {
+        const auto compiled = compiled_template(source);
+        for (const OrderedJson& item : cases) {
+            const std::vector<fi::ChatMessage> messages = messages_of(item);
+            std::vector<std::size_t> systems;
+            for (std::size_t i = 0; i < messages.size(); ++i) {
+                if (messages[i].role == ninfer::ChatRole::System) { systems.push_back(i); }
+            }
+            const fi::ChatRenderOptions options = options_of(item);
+            for (std::size_t mask = 1; mask < std::size_t{1} << systems.size(); ++mask) {
+                std::vector<fi::ChatMessage> sent = messages;
+                for (std::size_t k = 0; k < systems.size(); ++k) {
+                    if ((mask >> k & 1U) != 0) { sent[systems[k]].role = ninfer::ChatRole::Developer; }
+                }
+                const std::string label = item.at("name").get<std::string>() + " developer " +
+                                          std::to_string(mask) + (source == stored ? " stored" : "");
+                try {
+                    const fi::RenderedChat prompt = compiled.render(sent, options);
+                    const std::string expected    = item.at("expected");
+                    expect(prompt.text == expected,
+                           label + " renders\n" + prompt.text + "\ninstead of\n" + expected);
+                    expect(prompt.message_boundaries ==
+                               compiled.render(messages, options).message_boundaries,
+                           label + ": message boundaries");
+                    ++rendered;
+                } catch (const std::exception& error) { expect(false, label + ": " + error.what()); }
+            }
+        }
+    }
+    expect(rendered >= 40, "the fixture's conversations hold system messages");
+}
+
+// The blank line stands between the parts of a message, not before a part that continues the one
+// before it, and moves no cache boundary: each stays at the end of the text it was set after.
+void test_text_parts() {
+    const auto compiled = compiled_template();
+    std::vector<fi::ChatMessage> messages(2);
+    messages[0].role  = ninfer::ChatRole::System;
+    messages[0].parts = {fi::ChatPart::text_part("Be brief."),
+                         fi::ChatPart::text_part("Use English.")};
+    messages[1].role  = ninfer::ChatRole::User;
+    messages[1].parts = {fi::ChatPart::text_part("One"), fi::ChatPart::text_part(" and two"),
+                         fi::ChatPart::text_part("Three")};
+    messages[1].parts[1].continues_previous = true;
+
+    const auto instruction = [](std::uint32_t bytes) {
+        return ninfer::PromptCacheMarker{
+            .location = ninfer::PromptCacheMarkerLocation::LeadingInstructionBoundary,
+            .leading_instruction_bytes = bytes};
+    };
+    const auto user_part = [](std::uint32_t count) {
+        return ninfer::PromptCacheMarker{
+            .after_message_count      = 2,
+            .location                 = ninfer::PromptCacheMarkerLocation::MessagePartBoundary,
+            .after_message_part_count = count};
+    };
+    fi::ChatRenderOptions options;
+    options.enable_thinking = false;
+    options.cache_markers   = {instruction(9), instruction(12), instruction(21),
+                               user_part(1),   user_part(2),    user_part(3)};
+    constexpr std::string_view kMarked[] = {"brief.", "Use", "English.", "One", " two", "Three"};
+    const auto check = [&](fi::ToolCallSyntax syntax, std::string_view expected) {
+        options.tool_call_syntax    = syntax;
+        const fi::RenderedChat chat = compiled.render(messages, options);
+        expect(chat.text == std::string(kBos) + std::string(expected) + "<｜Assistant｜></think>",
+               "text parts render " + chat.text);
+        for (std::size_t i = 0; i < std::size(kMarked); ++i) {
+            const auto end = chat.cache_boundaries.at(i);
+            expect(end && std::string_view(chat.text).substr(0, *end).ends_with(kMarked[i]),
+                   "the cache boundary after \"" + std::string(kMarked[i]) + "\"");
+        }
+    };
+    check(fi::ToolCallSyntax::DeepSeek,
+          "<｜System｜>Be brief.\n\nUse English.<｜User｜>One and two\n\nThree");
+    check(fi::ToolCallSyntax::Qwen, "<｜System｜>Be brief.Use English.<｜User｜>One and twoThree");
+}
+
 void test_efforts_and_forced_call() {
     const auto compiled = compiled_template();
     std::vector<fi::ChatMessage> messages(1);
@@ -364,10 +460,11 @@ void test_efforts_and_forced_call() {
         return at == std::string::npos ? std::string()
                                        : text.substr(at + 18, text.find(' ', at + 18) - at - 18);
     };
-    // The protocol's efforts become the template's nearest, ties rounding up.
+    // The protocol's efforts take the budgets that the release's chat template gives them.
     expect(budget(ninfer::ReasoningEffort::Minimal) == "50", "minimal effort renders low");
     expect(budget(ninfer::ReasoningEffort::Medium) == "75", "medium effort renders high");
-    expect(budget(ninfer::ReasoningEffort::XHigh) == "100", "xhigh effort renders max");
+    expect(budget(ninfer::ReasoningEffort::XHigh) == "75", "xhigh effort renders high");
+    expect(budget(ninfer::ReasoningEffort::Max) == "100", "max effort renders max");
     expect(budget(ninfer::ReasoningEffort::None).empty(), "effort none disables thinking");
     options.reasoning_effort = std::nullopt;
 
@@ -395,7 +492,7 @@ fi::DeepSeekToolCallDecoder::Terminal run(const std::string& text, std::string& 
                                           std::string_view forced = {}) {
     fi::DeepSeekToolCallDecoder decoder(weather_contract(forced));
     for (const char byte : text) { streamed += decoder.feed(std::string(1, byte)); }
-    auto terminal = decoder.finish();
+    auto terminal = decoder.finish(true);
     streamed += terminal.content;
     return terminal;
 }
@@ -605,6 +702,21 @@ void test_prompt_and_output() {
         }
     }
     {
+        // A request's text parts reach the template, a part that continues the previous one too.
+        ninfer::PromptInput input = user_prompt("One");
+        input.messages[0].parts.push_back({.text = " and two", .continues_previous = true});
+        input.messages[0].parts.push_back({.text = "Three"});
+        const auto prompt                           = frontend.prepare(std::move(input));
+        const std::vector<ninfer::TokenId> expected = joined({{kBosId, kSystemId},
+                                                              bytes(effort),
+                                                              {kUserId},
+                                                              bytes("One and two\n\nThree"),
+                                                              {kAssistantId, kThinkOpenId}});
+        const auto ids                              = prompt.token_ids();
+        expect(std::vector<ninfer::TokenId>(ids.begin(), ids.end()) == expected,
+               "the tokens of a message of several text parts");
+    }
+    {
         // A thinking budget: once the reasoning reaches it, the control span (guidance and the
         // </think> token) closes it and the model's next tokens are content.
         const auto prompt = frontend.prepare(user_prompt("Hi"));
@@ -806,6 +918,49 @@ void test_prompt_and_output() {
                "strict call output: [" + turn.content + "]");
     }
     {
+        // A calls block opened in unfinished thinking ends the thinking there, under strict tools
+        // and beside a response format: the block is constrained and then the turn can end.
+        for (const bool json : {false, true}) {
+            auto input                    = user_prompt("Weather in Paris?");
+            input.options.enable_thinking = true;
+            input.options.tool_jsons.push_back(strict);
+            const auto prompt = frontend.prepare(std::move(input));
+            auto session      = frontend.make_output_session(
+                prompt, {}, {}, {},
+                ninfer::StructuredOutputOptions{.kind =
+                                                    json ? ninfer::StructuredOutputKind::JsonObject
+                                                         : ninfer::StructuredOutputKind::None});
+            const std::string block =
+                "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n" + city +
+                "true\">Paris</｜DSML｜ parameter>\n" + parameter +
+                "days\" string=\"false\">3</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n"
+                "</｜DSML｜ calls>";
+            const auto grammar = session.grammar_state();
+            expect(prompt.summary().starts_in_reasoning && grammar != nullptr &&
+                       !admits(*grammar, "Look.<｜DSML｜ calls>\n", 'x'),
+                   "a call in open thinking is constrained");
+            std::string reasoning, content;
+            const auto feed = [&](std::span<const ninfer::TokenId> tokens) {
+                const auto decision =
+                    session.preview_model(tokens, 100'000, ninfer::FinishReason::OutputLimit);
+                for (const auto& delta : session.commit_preview()) {
+                    (delta.channel == ninfer::OutputChannel::Reasoning ? reasoning : content) +=
+                        delta.text;
+                }
+                return decision.finish_reason;
+            };
+            for (const ninfer::TokenId token : bytes("Look." + block)) { feed({&token, 1}); }
+            const ninfer::TokenId end = frontend.default_stop_policy().token_ids.front();
+            expect(feed({&end, 1}) == ninfer::FinishReason::StopToken,
+                   "the turn ends after a call that ended its thinking");
+            const auto calls = session.take_tool_calls();
+            expect(reasoning == "Look." && content.empty() && calls.size() == 1 &&
+                       Json::parse(calls[0].arguments_json) ==
+                           Json({{"city", "Paris"}, {"days", 3}}),
+                   "a call in open thinking is returned: [" + reasoning + "|" + content + "]");
+        }
+    }
+    {
         // A forced strict call: the grammar starts in its parameters.
         auto input                     = user_prompt("Weather in Paris?");
         input.options.enable_thinking  = false;
@@ -833,6 +988,22 @@ void test_prompt_and_output() {
                           'd') &&
                    !admits(*grammar, "", 'x'),
                "structured output beside tools admits the JSON and a calls block");
+    }
+    {
+        // Beside a forced call the response format does not apply: the turn is the opened block.
+        auto input                     = user_prompt("Weather in Paris?");
+        input.options.enable_thinking  = false;
+        input.options.forced_tool_name = "get_weather";
+        input.options.tool_jsons.push_back(tool);
+        const auto session = frontend.make_output_session(
+            frontend.prepare(std::move(input)), {}, {}, {},
+            ninfer::StructuredOutputOptions{.kind = ninfer::StructuredOutputKind::JsonObject});
+        const auto grammar = session.grammar_state();
+        expect(grammar != nullptr && admits(*grammar, "", '<') && !admits(*grammar, "", '{') &&
+                   admits(*grammar, city, 't') &&
+                   admits(*grammar,
+                          city + "true\">Paris</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n", '<'),
+               "a forced call beside a response format starts in its parameters");
     }
 }
 
@@ -890,8 +1061,9 @@ void test_image_prompt() {
     ninfer::MessagePart picture;
     picture.kind             = ninfer::MessagePartKind::Media;
     picture.media.kind       = ninfer::MediaKind::Image;
-    picture.media.bytes      = std::move(png);
+    picture.media.bytes      = png;
     picture.media.media_type = "image/png";
+    const ninfer::MessagePart last_picture = picture;
     input.messages.push_back(
         {.role  = ninfer::ChatRole::User,
          .parts = {{.kind = ninfer::MessagePartKind::Text, .text = "A"},
@@ -919,6 +1091,34 @@ void test_image_prompt() {
     expected.insert(expected.end(), tail.begin(), tail.end());
     expect(data.token_ids == expected, "the image's span among the prompt's tokens");
     expect(item.token_spans.front().begin == begin, "the span starts after the first text block");
+
+    // A cache boundary after a message's last part that is the picture (OpenAI's automatic
+    // boundary) lands at the end of its image tokens: the template writes nothing to close it.
+    ninfer::PromptInput last;
+    last.messages.push_back(
+        {.role  = ninfer::ChatRole::User,
+         .parts = {{.kind = ninfer::MessagePartKind::Text, .text = "A"}, last_picture}});
+    last.options.continuation    = ninfer::PromptContinuationMode::NewAssistantTurn;
+    last.options.enable_thinking = false;
+    last.context_cache.markers.push_back(ninfer::PromptCacheMarker{
+        .after_message_count      = 1,
+        .kind                     = ninfer::PromptCacheMarkerKind::PrivateLongAnchor,
+        .location                 = ninfer::PromptCacheMarkerLocation::MessagePartBoundary,
+        .after_message_part_count = 2});
+    const auto last_prompt = frontend.prepare(std::move(last));
+    const auto& last_data  = ninfer::models::qwen3_5::FrontendTestAccess::inspect(last_prompt);
+    const auto marked      = std::find_if(
+        last_data.context_cache.opportunities.begin(), last_data.context_cache.opportunities.end(),
+        [](const auto& opportunity) {
+            return ninfer::has_shared_candidate_evidence(
+                opportunity.evidence, ninfer::SharedCandidateEvidence::ExplicitBoundary);
+        });
+    expect(marked != last_data.context_cache.opportunities.end() &&
+               last_data.vision_items.size() == 1 &&
+               last_data.vision_items.front().token_spans.size() == 1 &&
+               marked->frontier == last_data.vision_items.front().token_spans.front().begin +
+                                       last_data.vision_items.front().token_spans.front().count,
+           "a boundary after the last part, a picture, follows its image tokens");
 }
 
 } // namespace
@@ -929,6 +1129,8 @@ int main() {
         test_pretokenizer();
         test_run_reuse();
         test_chat_template();
+        test_developer_messages();
+        test_text_parts();
         test_image_processing();
         test_image_prompt();
         test_efforts_and_forced_call();

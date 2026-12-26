@@ -1,6 +1,7 @@
 #include "core/device.h"
 
 #include "core/device_wait.h"
+#include "core/nvlink.h"
 #include "core/peer_preflight.h"
 
 #include <cuda.h>
@@ -489,8 +490,14 @@ bool DeviceContext::enable_peer(const RankContext& from, const RankContext& to) 
         return false;
     };
     // A configuration that reports a mapping it cannot back is refused before any probe touches
-    // it: probing a broken mailbox mapping writes to arbitrary memory.
-    const std::string refusal = peer_preflight_refusal(peer_facts(from), peer_facts(to));
+    // it: probing a broken mailbox mapping writes to arbitrary memory. A pair joined directly by
+    // NVLink is exempt from the GeForce BAR1 rule: that refusal covers the PCIe mailbox fallback,
+    // which an NVLink transfer does not use.
+    const PeerDeviceFacts from_facts = peer_facts(from);
+    const PeerDeviceFacts to_facts   = peer_facts(to);
+    const std::string refusal =
+        peer_preflight_refusal(from_facts, to_facts,
+                               nvlink_pair_connected(from_facts.pci_bus_id, to_facts.pci_bus_id));
     if (!refusal.empty()) { return refuse(refusal); }
     DeviceBinding bind(from.device);
     err = cudaDeviceEnablePeerAccess(to.device, 0);
@@ -556,6 +563,19 @@ void DeviceContext::synchronize() const {
         CUDA_CHECK(ninfer::wait_for_stream(endpoint.stream));
     }
     CUDA_CHECK(cudaSetDevice(endpoints_[active_rank_].device));
+}
+
+cudaError_t DeviceContext::try_synchronize() const noexcept {
+    cudaError_t first = cudaSuccess;
+    const auto keep   = [&](cudaError_t error) {
+        if (first == cudaSuccess) { first = error; }
+    };
+    for (const RankContext& endpoint : endpoints_) {
+        keep(cudaSetDevice(endpoint.device));
+        keep(ninfer::wait_for_stream(endpoint.stream));
+    }
+    keep(cudaSetDevice(endpoints_[active_rank_].device));
+    return first;
 }
 
 void DeviceContext::flush() const {
@@ -717,6 +737,10 @@ void RankFenceSet::record(RankStreams streams) {
 
 void RankFenceSet::wait(RankStreams streams) const {
     for (std::size_t rank = 0; rank < events_.size(); ++rank) { events_[rank].wait(streams[rank]); }
+}
+
+void RankFenceSet::wait_all(cudaStream_t stream) const {
+    for (const CudaCompletionEvent& event : events_) { event.wait(stream); }
 }
 
 bool RankFenceSet::ready() const {

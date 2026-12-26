@@ -286,7 +286,9 @@ speculative_sparse_warp_accept(SamplingWorkspace workspace, const Logit* logits,
                     speculative_sparse_probability(candidate_ids + at, proposal_q + at, d);
                 const float u = sampling_uniform(cfg.seed, old_length + column + 1,
                                                  kSamplePurposeSpeculativeAccept, 0);
-                reject        = !(pd >= qd || u * qd < pd);
+                // A draw whose rounding ended past the last kept candidate proposes one of
+                // probability zero: no target probability licenses it.
+                reject = qd <= 0.0F || !(pd >= qd || u * qd < pd);
             }
         }
         const unsigned failures = __ballot_sync(0xffffffffU, reject);
@@ -736,6 +738,7 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_group
     }
     __syncthreads();
     if (!is_last_group) { return; }
+    __threadfence(); // the other groups' lists, not this SM's older copies of their lines
 
     sampling_merge_workspace_lists(workspace, col, partial_blocks, group_count, cap,
                                    merge_storage);
@@ -755,6 +758,7 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_group
                 last_column = atomicAdd(workspace.speculative_finalize_count, 1) + 1 == extent + 1;
             }
             __syncthreads();
+            if (last_column) { __threadfence(); }
             if (last_column && tid < 32)
                 speculative_sparse_warp_accept(workspace, logits, drafts, candidate_ids, proposal_q,
                                                cfg, k, row, extent, true, lengths, anchors,
@@ -776,6 +780,7 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_group
             last_column = atomicAdd(workspace.speculative_finalize_count, 1) + 1 == extent + 1;
         }
         __syncthreads();
+        if (last_column) { __threadfence(); }
         if (last_column && tid < 32)
             speculative_sparse_warp_accept(workspace, logits, drafts, candidate_ids, proposal_q, cfg,
                                            k, row, extent, false, lengths, anchors, licensed_tokens,
@@ -791,6 +796,7 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_group
                 __threadfence();
                 const int done_cols = atomicAdd(workspace.speculative_finalize_count, 1) + 1;
                 if (done_cols == extent + 1) {
+                    __threadfence();
                     int a     = 0;
                     int tstar = 0;
                     for (int i = 0; i <= extent; ++i) {
@@ -840,6 +846,7 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_group
             __threadfence();
             const int done_cols = atomicAdd(workspace.speculative_finalize_count, 1) + 1;
             if (done_cols == extent + 1) {
+                __threadfence();
                 const int L      = lengths[row];
                 int a            = 0;
                 int tstar        = 0;
@@ -895,6 +902,18 @@ __global__ void proposal_remap_token_ids_kernel(std::int32_t* proposal_tokens,
     if (i >= proposal_count) { return; }
     const int idx = proposal_tokens[i];
     if (idx >= 0 && idx < n) { proposal_tokens[i] = id_map[idx]; }
+}
+
+// Eight BF16 logits a thread; `head_wide` and `rows_wide` count them in a column of each input.
+__global__ void proposal_join_logits_kernel(const uint4* head, const uint4* rows, uint4* joined,
+                                            std::int32_t head_wide, std::int32_t rows_wide,
+                                            std::int32_t columns) {
+    const std::int64_t e = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int wide       = head_wide + rows_wide;
+    if (e >= static_cast<std::int64_t>(wide) * columns) { return; }
+    const int t = static_cast<int>(e / wide), i = static_cast<int>(e % wide);
+    joined[e] = i < head_wide ? head[static_cast<std::int64_t>(t) * head_wide + i]
+                              : rows[static_cast<std::int64_t>(t) * rows_wide + (i - head_wide)];
 }
 
 // sample()'s greedy rows are those whose temperature is not above zero; every other row takes its

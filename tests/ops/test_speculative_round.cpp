@@ -513,7 +513,7 @@ struct SparseAcceptSuite {
                     oracle_uniform(configs[static_cast<std::size_t>(row)].seed,
                                    initial_lengths[static_cast<std::size_t>(row)] + column + 1,
                                    ops::kSamplePurposeSpeculativeAccept);
-                if (p >= q || uniform * q < p) {
+                if (q > 0 && (p >= q || uniform * q < p)) {
                     ++accepted_count;
                     continue;
                 }
@@ -1079,6 +1079,46 @@ struct SparseAcceptSuite {
                 std::to_string(kSparseDrafts) + (stochastic ? " stochastic" : " greedy"),
             targets, logits, drafts, ids, q, extents, lengths, anchors, configs, history, {false},
             nullptr, mtp_onehot);
+    }
+
+    // A draft whose stored proposal probability is 0, which a draw proposes when rounding ends it
+    // past the last kept candidate. No probability of the target licenses it: the even rows give it
+    // one, the odd rows none.
+    int impossible_draft_case() {
+        std::vector<int> targets(kSparseColumns * kSparseBatch, 500),
+            drafts(kSparseDrafts * kSparseBatch, 515);
+        std::vector<std::uint16_t> logits(static_cast<std::size_t>(kSparsePhysicalRows) *
+                                              kSparseColumns * kSparseBatch,
+                                          f32_to_bf16(-20.0f));
+        std::vector<int> ids(kSparseCandidates * kSparseDrafts * kSparseBatch),
+            extents(kSparseBatch, kSparseDrafts), lengths(kSparseBatch, 7000),
+            anchors(kSparseBatch, -1);
+        std::vector<float> q(ids.size(), 0.0f);
+        std::vector<ops::SamplingConfig> configs(kSparseBatch);
+        std::vector<int> history(kSparseTokenDomain * kSparseBatch, 0);
+        for (int row = 0; row < kSparseBatch; ++row) {
+            configs[row].temperature = 1.0f;
+            configs[row].top_k       = 4;
+            configs[row].seed        = 811 + row;
+            for (int col = 0; col < kSparseDrafts; ++col) {
+                const int base = sparse_candidate_index(row, col, 0);
+                for (int rank = 0; rank < 16; ++rank) {
+                    ids[base + rank] = 500 + rank;
+                    q[base + rank]   = rank < 15 ? 1.0f / 15.0f : 0.0f;
+                }
+            }
+            for (int col = 0; col < kSparseColumns; ++col) {
+                for (int rank = 0; rank < 4; ++rank) {
+                    logits[sparse_logit_index(row, col, 500 + rank)] =
+                        f32_to_bf16(2.0f - 0.25f * float(rank));
+                }
+                if (row % 2 == 0) { logits[sparse_logit_index(row, col, 515)] = f32_to_bf16(1.75f); }
+            }
+        }
+        return execute_sparse_accept_case(
+            "sparse draft of probability 0, K=" + std::to_string(kSparseDrafts) +
+                " B=" + std::to_string(kSparseBatch),
+            targets, logits, drafts, ids, q, extents, lengths, anchors, configs, history, {false});
     }
 
     int sparse_general_mixed_case() {
@@ -1866,6 +1906,40 @@ int expand_case(int columns, bool fp32) {
     return failures;
 }
 
+// Two blocks of logit rows joined in each column, bit for bit (NaN payloads and -0 included).
+int join_case(int head_rows, int more_rows, int columns) {
+    const auto bits = [](std::size_t count, std::uint32_t seed) {
+        std::vector<std::uint16_t> values(count);
+        for (auto& value : values) {
+            seed  = seed * 1664525U + 1013904223U;
+            value = static_cast<std::uint16_t>(seed >> 16);
+        }
+        return values;
+    };
+    const auto head = bits(static_cast<std::size_t>(head_rows) * columns, 911U);
+    const auto more = bits(static_cast<std::size_t>(more_rows) * columns, 919U);
+    std::vector<std::uint16_t> expected;
+    for (int t = 0; t < columns; ++t) {
+        expected.insert(expected.end(), head.begin() + std::ptrdiff_t(t) * head_rows,
+                        head.begin() + std::ptrdiff_t(t + 1) * head_rows);
+        expected.insert(expected.end(), more.begin() + std::ptrdiff_t(t) * more_rows,
+                        more.begin() + std::ptrdiff_t(t + 1) * more_rows);
+    }
+    DeviceBuffer d_head = to_device(head), d_more = to_device(more);
+    GuardedDeviceBuffer d_joined(expected.size() * sizeof(std::uint16_t));
+    initialize(d_joined, std::vector<std::uint16_t>(expected.size(), 0xCDCD));
+    Tensor joined(d_joined.data(), DType::BF16, {head_rows + more_rows, columns});
+    ops::proposal_join_logits(Tensor(d_head.p, DType::BF16, {head_rows, columns}),
+                              Tensor(d_more.p, DType::BF16, {more_rows, columns}), joined, nullptr);
+    cuda_synchronize();
+    const std::string label = "proposal join " + std::to_string(head_rows) + "+" +
+                              std::to_string(more_rows) + " T=" + std::to_string(columns);
+    int failures = verify_exact((label + " output").c_str(),
+                                read<std::uint16_t>(d_joined, expected.size()), expected);
+    failures += d_joined.verify_guards((label + " guards").c_str());
+    return failures;
+}
+
 // A row that sample() draws (a temperature above zero, the smallest normal one included) takes its
 // draw; a greedy row (zero, negative or NaN temperature) keeps its token; nothing else is written.
 int select_sampled_case(int columns) {
@@ -1920,6 +1994,11 @@ int transforms_conformance() {
         failures += expand_case(columns, false);
         failures += expand_case(columns, true);
     }
+    for (const int columns : {1, 7, 56}) {
+        failures += join_case(32768, 512, columns);
+        failures += join_case(131072, 512, columns);
+    }
+    failures += join_case(8, 8, 3);
     for (const int columns : {1, 6, 32, 300}) { failures += select_sampled_case(columns); }
     return failures;
 }
@@ -2346,6 +2425,7 @@ int main(int argc, char** argv) {
     for (int k : {1, 5, 15}) {
         for (int batch : {1, 8}) {
             failures += SparseAcceptSuite(k, batch).generated_general_case(true);
+            failures += SparseAcceptSuite(k, batch).impossible_draft_case();
         }
     }
     failures += deterministic_sampling_case();

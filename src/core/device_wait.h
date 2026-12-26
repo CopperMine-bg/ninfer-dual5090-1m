@@ -1,5 +1,7 @@
 #pragma once
 
+#include "core/bounded_wait.h"
+
 #include <cuda_runtime_api.h>
 
 #include <chrono>
@@ -22,21 +24,49 @@ struct DeviceWaitState;
 //   devices answers them ends the process with a message that names the thread, the devices and
 //   the kind of wait. A thread that holds a DeviceWaitWatch is named by it; any other one by its
 //   operating-system thread id.
-// - Every device of a DeviceContext. One thread of the process submits a probe to each such device
-//   every few seconds on a stream of its own: a copy to the device, a kernel and a copy back. A
-//   probe the device has not finished within the stall limit while no host service answered the
-//   device ends the process, whatever its other threads wait in: a kernel launch on a full queue,
-//   a copy from pageable memory, or nothing at all on an idle server.
+// - Every device of a DeviceContext that is in use. One thread of the process submits a probe to
+//   each such device every few seconds on a stream of its own: a copy to the device, a kernel and a
+//   copy back. A probe the device has not finished within the stall limit while no host service
+//   answered the device ends the process, whatever its other threads wait in, such as a kernel
+//   launch on a full queue or a copy from pageable memory. A device is in use until 30 s after the
+//   last wait for it or note_device_use(), or the stall limit after it when that is shorter. Probes
+//   past that would hold a GeForce card at its full clocks: it drops them only after some 15 s
+//   without work (an idle RTX 3090 drew 96 W with a probe every 5 s and 16 W without).
 //
 // NINFER_DEVICE_STALL_SECONDS sets the stall limit (kStallLimit unless set) for diagnosis under
 // tools that slow the device many times over (Nsight Compute, compute-sanitizer); 0 turns both
 // watches off. A watch constructed with a limit of its own keeps it.
+
+// NINFER_CUDA_STAGE_SYNC=1 waits on the worker's current device at safe boundaries outside
+// graph capture. The last completed stage narrows failures reported by a later CUDA call.
+bool cuda_stage_sync_from_environment() noexcept;
+inline bool cuda_stage_sync() noexcept {
+    static const bool enabled = cuda_stage_sync_from_environment();
+    return enabled;
+}
+void trace_cuda_stage(const char* stage, const char* file, int line) noexcept;
+
+#define NINFER_CUDA_STAGE(stage) \
+    do { \
+        if (::ninfer::cuda_stage_sync()) { ::ninfer::trace_cuda_stage(stage, __FILE__, __LINE__); } \
+    } while (false)
 
 // Waits for device work. Each returns what the CUDA call it names returns, or the error of the
 // wait that follows it.
 cudaError_t wait_for_stream(cudaStream_t stream) noexcept;    // cudaStreamSynchronize
 cudaError_t wait_for_event(cudaEvent_t event) noexcept;       // cudaEventSynchronize
 cudaError_t wait_for_device() noexcept;                       // cudaDeviceSynchronize
+
+// Nonblocking-query variants used where a pipeline call must observe cancellation or a hard
+// deadline. They throw BoundedWaitTimeout/BoundedWaitCancelled and otherwise return the CUDA
+// query error. They do not abandon queued device work.
+cudaError_t wait_for_stream_bounded(cudaStream_t stream, const BoundedWaitControl& control);
+cudaError_t wait_for_event_bounded(cudaEvent_t event, const BoundedWaitControl& control);
+
+// A stream event wait is asynchronous in the normal case, but a driver can still block its
+// caller. Register eager waits with the device stall watch rather than leaving them unobserved;
+// capture-time waits remain raw graph operations.
+cudaError_t wait_for_stream_event(cudaStream_t stream, cudaEvent_t event) noexcept;
 // cudaMemcpy, cudaMemcpyPeer and cudaMemset return before a copy out of pageable memory, a copy
 // between devices or a fill of device memory lands, and that work runs on the legacy stream, which
 // DeviceContext's non-blocking streams do not wait for. These three also wait for the legacy
@@ -73,6 +103,10 @@ private:
 // experts, a CPU share of expert products). The device may wait for such answers inside a watched
 // wait, so the wait is not a stall while they continue.
 void note_host_service_progress(int device) noexcept;
+
+// A request for CUDA device `device` arrived: the device is in use from now on, also when its
+// first call, which may not be a watched wait, never returns.
+void note_device_use(int device) noexcept;
 
 // The driver model this process reaches its GPUs through, for the startup log and stall messages:
 // "WDDM, hardware-accelerated GPU scheduling on|off|unset" on Windows, "WSL2 (WDDM)" under WSL2,

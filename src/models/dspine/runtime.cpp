@@ -1,3 +1,4 @@
+#include "proposal_tree.h"
 #include "models/dspine/runtime.h"
 
 #include "core/device_launch.h"
@@ -18,8 +19,9 @@
 namespace ninfer::models::dspine {
 namespace {
 
-constexpr std::size_t kAlign   = 256;
-constexpr std::size_t kMaxRows = 8;
+constexpr std::size_t kAlign            = 256;
+constexpr std::size_t kMaxRows          = 8;
+constexpr std::uint32_t kCommitGraphMax = 16;
 
 std::size_t aligned(std::size_t bytes) { return (bytes + kAlign - 1) / kAlign * kAlign; }
 
@@ -27,34 +29,62 @@ void require(bool condition, const std::string& message) {
     if (!condition) { throw std::invalid_argument("DSpine runtime: " + message); }
 }
 
+template <class Slot, class Body>
+void replay_graph(Slot& slot, bool enabled, cudaStream_t stream, const Body& body) {
+    if (!enabled) {
+        body();
+        return;
+    }
+    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &capture) != cudaSuccess ||
+        capture != cudaStreamCaptureStatusNone) {
+        body();
+        return;
+    }
+    if (!slot.exec.ready() && !slot.warmed) {
+        slot.warmed = true;
+        body();
+        return;
+    }
+    if (!slot.exec.ready()) {
+        DecodeGraphDefinition definition;
+        definition.capture(stream, body);
+        slot.exec.instantiate(definition);
+    }
+    slot.exec.launch(stream);
+}
+
 // Operand regions, each 256-aligned: a proposal's inputs (anchors, frontiers, live columns,
-// lanes; kMaxRows each), a commit's count and lane, kMaxRows ones (commit_rows' counts); drafts
-// [K, B], candidates and their probabilities [16, K, B], confidences [K, B]; B greedy sampling
-// configs.
+// lanes; kMaxRows each), a commit's count, lane and small-commit positions (up to
+// kCommitGraphMax), kMaxRows ones (commit_rows' counts); drafts [K, B], candidates and their
+// probabilities [16, K, B], confidences [K, B]; B greedy sampling configs.
 struct OperandLayout {
-    std::size_t inputs = 0, count = 0, lane = 0, ones = 0, drafts = 0, candidates = 0, q = 0,
-                confidence = 0, configs = 0, bytes = 0;
+    std::size_t inputs = 0, count = 0, lane = 0, ones = 0, commit_positions = 0, drafts = 0,
+                candidates = 0, q = 0, confidence = 0, configs = 0, bytes = 0;
 };
 
 OperandLayout operand_layout(std::uint32_t k, std::uint32_t rows) {
     const std::size_t cells = std::size_t(k) * rows;
     OperandLayout o;
-    o.inputs     = 0;
-    o.count      = kAlign;
-    o.lane       = 2 * kAlign;
-    o.ones       = 3 * kAlign;
-    o.drafts     = 4 * kAlign;
-    o.candidates = o.drafts + aligned(cells * 4);
-    o.q          = o.candidates + aligned(16 * cells * 4);
-    o.confidence = o.q + aligned(16 * cells * 4);
-    o.configs    = o.confidence + aligned(cells * 4);
-    o.bytes      = o.configs + aligned(rows * sizeof(ops::SamplingConfig));
+    o.inputs           = 0;
+    o.count            = kAlign;
+    o.lane             = 2 * kAlign;
+    o.ones             = 3 * kAlign;
+    o.commit_positions = 4 * kAlign;
+    o.drafts           = 5 * kAlign;
+    o.candidates       = o.drafts + aligned(cells * 4);
+    o.q                = o.candidates + aligned(16 * cells * 4);
+    o.confidence       = o.q + aligned(16 * cells * 4);
+    o.configs          = o.confidence + aligned(cells * 4);
+    o.bytes            = o.configs + aligned(rows * sizeof(ops::SamplingConfig));
     return o;
 }
 
-// Pinned staging: a proposal's inputs (4 x kMaxRows I32), then its drafts and confidences.
+// Pinned staging: a proposal's inputs (4 x kMaxRows I32), its drafts and confidences back, then
+// its rows' sampling configs (256 aligned).
 std::size_t staging_bytes(std::uint32_t k, std::uint32_t rows) {
-    return 4 * kMaxRows * 4 + 2 * std::size_t(k) * rows * 4;
+    return aligned(4 * kMaxRows * 4 + 2 * std::size_t(k) * rows * 4) +
+           std::size_t(rows) * sizeof(ops::SamplingConfig);
 }
 
 // The commit widths and proposal shape these options reach.
@@ -199,6 +229,7 @@ Sizes sizes(const Runtime::Plan& plan, const RuntimeOptions& o) {
     }
     s.features = aligned(g.target_layer_ids.size() * std::size_t(g.hidden) * o.feature_columns * 2);
     s.operands = operand_layout(o.draft_tokens, o.draft_rows).bytes;
+    if (o.tree) { s.operands += 256 * o.draft_tokens * sizeof(float); }
     const std::uint32_t piece = shapes(o, plan.window).piece;
     const std::size_t store =
         aligned(std::size_t(g.hidden) * std::min(o.piece_columns, o.feature_columns) * 2);
@@ -272,6 +303,9 @@ void Runtime::allocate(const Plan& plan) {
     workspace_backing_ = DeviceBuffer(s.workspace);
     work_    = std::make_unique<WorkspaceArena>(
         DeviceSpan{workspace_backing_.p, workspace_backing_.bytes});
+    if (options_.tree) {
+        tree_staging_ = std::make_unique<PinnedHostBuffer>(272 * options_.draft_tokens * 4);
+    }
     staging_ = std::make_unique<PinnedHostBuffer>(
         staging_bytes(options_.draft_tokens, options_.draft_rows));
 }
@@ -385,6 +419,25 @@ void Runtime::commit(std::uint32_t lane, std::uint32_t position, std::uint32_t c
     Tensor lanes(operands + o.lane, DType::I32, {1});
     ops::set_i32_scalar(lanes, static_cast<std::int32_t>(lane), stream);
     const std::uint32_t piece = std::min(options_.piece_columns, window_);
+    if (options_.cuda_graphs && column == 0 && count <= kCommitGraphMax && count <= piece) {
+        const auto n = static_cast<std::int32_t>(count);
+        Tensor positions(operands + o.commit_positions, DType::I32, {n});
+        ops::fill_i32_positions(positions, static_cast<std::int32_t>(position), stream);
+        ops::set_i32_scalar(counts, n, stream);
+        const Tensor features(features_.p, DType::BF16, {rows, n, 1});
+        const ContextCall call{.features  = features,
+                               .positions = positions.view({n, 1}),
+                               .counts    = counts,
+                               .lanes     = lanes,
+                               .min_count = count,
+                               .max_count = count};
+        replay_graph(commit_graphs_[count], true, stream, [&] {
+            work_->reset();
+            materialize(call, stream);
+            work_->reset();
+        });
+        return;
+    }
     for (std::uint32_t done = 0; done < count; done += piece) {
         const std::uint32_t m = std::min(piece, count - done);
         const auto n          = static_cast<std::int32_t>(m);
@@ -443,11 +496,16 @@ void Runtime::materialize(const ContextCall& call, cudaStream_t stream) {
 void Runtime::draft(std::span<const std::uint32_t> lanes, std::span<const std::int32_t> anchors,
                     std::span<const std::uint32_t> positions, std::uint32_t k,
                     std::span<std::int32_t> drafts, std::span<float> confidence,
-                    cudaStream_t stream) {
+                    cudaStream_t stream, std::span<const ops::SamplingConfig> samplers,
+                    ProposalTree* tree) {
     const std::size_t b = lanes.size();
+    require(!tree || (b == 1 && tree_staging_ && dflash2_ && samplers.empty()),
+            "a proposal tree needs one greedy DFlash2 row");
     require(b >= 1 && b <= options_.draft_rows && anchors.size() == b && positions.size() == b &&
-                k >= 1 && k <= options_.draft_tokens && drafts.size() == b * k &&
-                confidence.size() == b * k,
+                k >= 1 && k <= options_.draft_tokens &&
+                (tree ? (drafts.empty() || drafts.size() == k) && confidence.empty()
+                      : drafts.size() == b * k && confidence.size() == b * k) &&
+                (samplers.empty() || samplers.size() == b),
             "a draft names 1..draft_rows rows of 1..draft_tokens drafts");
     for (std::size_t j = 0; j < b; ++j) {
         require(lanes[j] < std::uint32_t(rings_.front()->lane_capacity()) && anchors[j] >= 0 &&
@@ -466,6 +524,34 @@ void Runtime::draft(std::span<const std::uint32_t> lanes, std::span<const std::i
     auto* operands = static_cast<std::uint8_t*>(operands_.p);
     CUDA_CHECK(cudaMemcpyAsync(operands + o.inputs, host, 4 * kMaxRows * 4,
                                cudaMemcpyHostToDevice, stream));
+    // Coupled when a row draws by Gumbel at a positive temperature; the operands keep greedy
+    // configs otherwise. Every other row of a coupled call selects greedily.
+    const bool coupled =
+        std::any_of(samplers.begin(), samplers.end(), [](const ops::SamplingConfig& c) {
+            return c.draw == ops::kSampleDrawGumbel && c.temperature > 0.0F;
+        });
+    if (coupled || sampled_configs_) {
+        auto* configs = reinterpret_cast<ops::SamplingConfig*>(
+            static_cast<std::uint8_t*>(staging_->data()) +
+            aligned(4 * kMaxRows * 4 + 2 * std::size_t(options_.draft_tokens) *
+                                           options_.draft_rows * 4));
+        for (std::size_t j = 0; j < options_.draft_rows; ++j) {
+            ops::SamplingConfig config;
+            if (coupled && j < b) {
+                config.temperature = samplers[j].temperature;
+                config.top_k       = samplers[j].top_k;
+                config.top_p       = samplers[j].top_p;
+                config.min_p       = samplers[j].min_p;
+                config.seed        = samplers[j].seed;
+                config.draw        = samplers[j].draw;
+            }
+            configs[j] = config;
+        }
+        CUDA_CHECK(cudaMemcpyAsync(operands + o.configs, configs,
+                                   options_.draft_rows * sizeof(ops::SamplingConfig),
+                                   cudaMemcpyHostToDevice, stream));
+        sampled_configs_ = coupled;
+    }
     const auto rows  = static_cast<std::int32_t>(b);
     const auto steps = static_cast<std::int32_t>(k);
     auto* inputs     = reinterpret_cast<std::int32_t*>(operands + o.inputs);
@@ -477,7 +563,6 @@ void Runtime::draft(std::span<const std::uint32_t> lanes, std::span<const std::i
     Tensor candidates(operands + o.candidates, DType::I32, {16, steps, rows});
     Tensor q(operands + o.q, DType::FP32, {16, steps, rows});
     Tensor out_confidence(operands + o.confidence, DType::FP32, {steps, rows});
-    work_->reset();
     const ProposalCall call{.anchors       = anchor_ids,
                        .frontiers     = frontiers,
                        .valid_columns = valid,
@@ -488,22 +573,57 @@ void Runtime::draft(std::span<const std::uint32_t> lanes, std::span<const std::i
                        .drafts     = out_drafts,
                        .candidates = candidates,
                        .proposal_q = q,
-                       .confidence = out_confidence};
-    if (dflash2_) {
-        dflash2_->propose(call, views_, *work_, stream);
-    } else if (dflash_) {
-        dflash_->propose(call, views_, *work_, stream);
-    } else {
-        drafter_->propose(call, views_, *work_, stream);
-    }
-    work_->reset();
+                       .confidence = out_confidence,
+                       .coupled    = coupled,
+                       .edges = tree ? Tensor(operands + o.bytes, DType::FP32,
+                                              {16, 16, steps, rows})
+                                     : Tensor{}};
+    const std::uint32_t key = (tree ? 1U << 17 : 0U) | (coupled ? 1U << 16 : 0U) |
+                              (static_cast<std::uint32_t>(rows) << 8) |
+                              static_cast<std::uint32_t>(steps);
+    replay_graph(draft_graphs_[key], options_.cuda_graphs, stream, [&] {
+        work_->reset();
+        if (dflash2_) {
+            dflash2_->propose(call, views_, *work_, stream);
+        } else if (dflash_) {
+            dflash_->propose(call, views_, *work_, stream);
+        } else {
+            drafter_->propose(call, views_, *work_, stream);
+        }
+        work_->reset();
+    });
     auto* back = host + 4 * kMaxRows;
-    CUDA_CHECK(cudaMemcpyAsync(back, out_drafts.data, b * k * 4, cudaMemcpyDeviceToHost, stream));
+    if (!drafts.empty()) {
+        CUDA_CHECK(cudaMemcpyAsync(back, out_drafts.data, b * k * 4, cudaMemcpyDeviceToHost, stream));
+    }
+    if (tree) {
+        auto* ids = static_cast<std::int32_t*>(tree_staging_->data());
+        auto* edges = reinterpret_cast<float*>(ids + 16 * k);
+        CUDA_CHECK(cudaMemcpyAsync(ids, candidates.data, 16 * k * 4, cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaMemcpyAsync(edges, call.edges.data, 256 * k * 4, cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(ninfer::wait_for_stream(stream));
+        if (!drafts.empty()) { std::memcpy(drafts.data(), back, k * 4); }
+        tree->build(anchors.front(), static_cast<int>(k), ids, edges);
+        return;
+    }
     CUDA_CHECK(cudaMemcpyAsync(back + b * k, out_confidence.data, b * k * 4,
                                cudaMemcpyDeviceToHost, stream));
     CUDA_CHECK(ninfer::wait_for_stream(stream));
     std::memcpy(drafts.data(), back, b * k * 4);
     std::memcpy(confidence.data(), back + b * k, b * k * 4);
+}
+
+void Runtime::compact_features(std::span<const std::int32_t> path, cudaStream_t stream) {
+    auto* base = static_cast<std::uint8_t*>(features_.p);
+    const auto stride = std::size_t(geometry_.hidden) * taps() * 2;
+    // The parent precedes its children. Each source is still intact at its turn.
+    for (std::size_t i = 0; i < path.size(); ++i) {
+        require(path[i] >= 0 && std::size_t(path[i]) < options_.feature_columns &&
+                    (!i || path[i] > path[i - 1]), "expected increasing feature columns");
+        if (std::size_t(path[i]) == i) { continue; }
+        CUDA_CHECK(cudaMemcpyAsync(base + i * stride, base + path[i] * stride, stride,
+                                   cudaMemcpyDeviceToDevice, stream));
+    }
 }
 
 void Runtime::copy_lane(std::uint32_t from, std::uint32_t to, cudaStream_t stream) {

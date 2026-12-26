@@ -2,6 +2,7 @@
 
 #include "core/qtype.h"
 #include "models/qwen3_5/model.h"
+#include "models/weight_read_ahead.h"
 #include "ninfer/ops/loop.h"
 #include "ninfer/ops/weight_input.h"
 
@@ -80,6 +81,11 @@ struct BlockParameters {
     std::variant<AttentionParameters, GdnParameters> mixer;
     FfnParameters ffn;
     ops::SparseMoeHints projection_prefetch;
+    // What a narrow decode pass reads ahead at this layer's start (models::WeightReadAhead), in the
+    // order its kernels come to them: the mixer's output matrix, the FFN's resident matrices (a
+    // MoE layer's router and shared expert) and the next layer's input projections. Empty where
+    // the layers run on several devices.
+    models::WeightSpans read_ahead;
     // Which stage's device holds this layer: its weights, its KV cache or recurrent state, and the
     // scratch it runs in. Always 0 on one GPU.
     std::size_t rank = 0;
@@ -211,6 +217,13 @@ struct TextParameters {
 
     [[nodiscard]] bool split_execution() const noexcept { return rank_count > 1; }
     [[nodiscard]] bool tensor_parallel() const noexcept { return !rank_layers.empty(); }
+    // Whether every layer's FFN is dense: a prompt's exchanges then run in pieces (Prompt pieces in
+    // docs/maintainer/tensor-parallelism.md).
+    [[nodiscard]] bool dense_ffns() const noexcept {
+        return std::all_of(layers.begin(), layers.end(), [](const BlockParameters& block) {
+            return std::holds_alternative<DenseParameters>(block.ffn);
+        });
+    }
     [[nodiscard]] std::uint32_t stage_end(std::size_t stage) const {
         return stage + 1 < stage_begin.size() ? stage_begin[stage + 1]
                                               : static_cast<std::uint32_t>(layers.size());

@@ -52,6 +52,9 @@ struct LoopConfig {
     std::vector<std::uint32_t> mixer_layers;
     // The entry scales its normed state to the anchor's RMS (false: times the anchor's RMS).
     bool entry_rms_match = false;
+    // The entry and the mixers match each stream's low-rank delta to the RMS of the value it
+    // updates and pass its gate through tanh (ops::LoopDeltaScale::RmsMatch; false: Raw).
+    bool delta_rms_match = false;
     // Rows of the per-pass gate tables, and the pass counts the adapter trained with and allows.
     std::uint32_t gate_slots = 0, trained_passes = 0, max_passes = 0;
     // The run: passes over the core, LoopCD-Hidden's weight (0: off), reference, RMS match and
@@ -116,6 +119,8 @@ struct TextConfig {
     bool hc_prefill_inject                = false;
     bool gdn_a_is_log                     = true;
     bool expert_output_scales             = false;
+    // The text layers' routed experts multiply rotated inputs (ops::GgufMoeWeights::input_signs).
+    bool expert_rotation                  = false;
     float rms_norm_eps                    = 0;
     std::int32_t eos_token_id             = 0;
     std::vector<MixerKind> layer_types;

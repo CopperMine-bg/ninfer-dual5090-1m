@@ -34,6 +34,7 @@ StructuredOutputOptions parse_structured_output(const RequestJson& format, bool 
         for (const auto& [key, value] : spec.items()) {
             if (key == "schema" || (!nested && key == "type")) { continue; }
             if ((key == "name" || key == "description") && value.is_string()) { continue; }
+            if (key == "description" && value.is_null()) { continue; }
             if (key == "strict" && (value.is_boolean() || value.is_null())) { continue; }
             fail("unsupported or invalid schema format member: " + key);
         }
@@ -210,6 +211,12 @@ std::optional<GenerationRequest> drop_unavailable_constraints(const GenerationRe
             .message = "bad_words require the server to start with --structured-output",
             .param   = "bad_words",
             .code    = "bad_words_not_supported"});
+    }
+    if (request.banned_scripts && !request.banned_scripts->empty()) {
+        throw ApiException(ApiError{
+            .message = "banned_scripts require the server to start with --structured-output",
+            .param   = "banned_scripts",
+            .code    = "banned_scripts_not_supported"});
     }
     std::optional<GenerationRequest> dropped;
     if (request.structured_output.kind != StructuredOutputKind::None) {

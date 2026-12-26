@@ -50,7 +50,7 @@ _ARCHITECTURES = _EXP_ARCHITECTURES + _DENSE_ARCHITECTURES
 # The MoE fields a dense config must not carry (null or absent).
 _MOE_FIELDS = ("num_experts", "num_experts_per_tok", "moe_intermediate_size",
                "shared_expert_intermediate_size", "decoder_sparse_step", "mlp_only_layers",
-               "latent_moe", "expert_output_scales")
+               "latent_moe", "expert_output_scales", "expert_rotation")
 _PLE_FIELDS = ("ple_embed_dim", "ngram_size", "heads_per_ngram", "ngram_vocab_size_base",
                "make_ngram_vocab_size_divisible_by", "ple_conv_kernel_size")
 
@@ -172,7 +172,8 @@ def text_config(source: dict) -> dict:
         raise ValueError("text.tie_word_embeddings must be boolean")
     result["tie_word_embeddings"] = tied
     flags = (("fp32_direct", False), ("norm_unit_offset", True), ("hc_prefill_inject", False),
-             ("gdn_a_is_log", True)) + ((("expert_output_scales", False),) if not dense else ())
+             ("gdn_a_is_log", True)) + ((("expert_output_scales", False),
+                                         ("expert_rotation", False)) if not dense else ())
     for key, default in flags:
         if key in raw:
             if type(raw[key]) is not bool:
@@ -496,18 +497,20 @@ def loop_config(adapter, config: dict, offset: int = 0) -> dict:
         raise ValueError("loop adapter core and coda layers lie outside the target's layers")
     if adapter.width != config["hc_count"] * config["hidden_size"]:
         raise ValueError("loop adapter stack width differs from the target's streams x hidden size")
-    for layer, modules in adapter.modules.items():
+    for layer in sorted(set(adapter.modules) | set(adapter.zero_modules)):
+        modules = adapter.modules.get(layer, ())
         kind = config["layer_types"][layer - offset]
         known = {module for _, module, _, _ in loop_modules(config, kind)}
-        if set(modules) - known:
-            raise ValueError(f"loop adapter: layer {layer} updates {sorted(set(modules) - known)}, "
+        stored = set(modules) | set(adapter.zero_modules.get(layer, ()))
+        if stored - known:
+            raise ValueError(f"loop adapter: layer {layer} updates {sorted(stored - known)}, "
                              f"which a {kind} layer lacks")
         if "mlp.gate" in modules:
             experts = adapter.lora(layer, "mlp.gate", "up").shape[0]
             if experts != config["num_experts"]:
                 raise ValueError(f"loop adapter: its router update covers {experts} experts, "
                                  f"the target {config['num_experts']}")
-    return {
+    loop = {
         "architectures": [LOOP_ARCHITECTURE],
         "core_layers": [begin, end],
         "coda_lora_layers": adapter.coda_lora_layers,
@@ -532,6 +535,11 @@ def loop_config(adapter, config: dict, offset: int = 0) -> dict:
         "loop_cd": {"omega": adapter.cd_omega, "reference": adapter.cd_reference,
                     "rms_match": adapter.cd_rms_match, "scope": adapter.cd_scope},
     }
+    if adapter.delta_scale != "raw":
+        # rms_match: the entry's and the mixers' low-rank deltas are scaled per stream to the RMS of
+        # the value they update and gated through tanh; an adapter without it names no scale.
+        loop["delta_scale"] = adapter.delta_scale
+    return loop
 
 
 def _loop(builder, adapter, config, offset):
@@ -747,6 +755,16 @@ def build_model(base, *, components=("text", "ngram"), companions=None, resource
                     raise ValueError(f"{name}: the recipe must supply stored expert scales")
                 model.add(Parameter(name, shape, LogicalSource(shape, name, unavailable), None,
                                     (), "fp32", residency="text"))
+            if config.get("expert_rotation", False):
+                from .model import Parameter
+                from .sources.logical import LogicalSource
+                for role, width in (("input_signs", h),
+                                    ("middle_signs", config["moe_intermediate_size"])):
+                    name = p + "moe/" + role
+                    def unavailable(begin, end, name=name):
+                        raise ValueError(f"{name}: the recipe must supply the rotation's signs")
+                    model.add(Parameter(name, (width,), LogicalSource((width,), name, unavailable),
+                                        None, (), "fp32", residency="text"))
         if i in config["ple_layers"]:
             _ple(builder, p, sp, base, config)
     if "vision" in selected:

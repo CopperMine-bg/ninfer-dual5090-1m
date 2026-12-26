@@ -52,6 +52,16 @@ std::size_t block_bytes(std::int32_t stats, std::int32_t rank, std::int32_t last
     return layout.peak_bytes(256);
 }
 
+// A contiguous I32 vector of at least `elements` values.
+bool integers(const Tensor& t, std::int64_t elements) {
+    return t.data != nullptr && t.dtype == DType::I32 && t.is_contiguous() && t.numel() >= elements;
+}
+
+void require_columns(const LoopDepthColumns& columns, std::int64_t count, const char* op) {
+    require(integers(columns.depth, count), op, "depth must be a contiguous I32 [T] tensor");
+    require(columns.first <= columns.last, op, "the depth range must not be empty");
+}
+
 bool lane_rank(std::int64_t rank) { return rank > 0 && rank <= kMaximumRank && rank % 4 == 0; }
 
 } // namespace
@@ -326,8 +336,8 @@ std::size_t loop_stack_entry_workspace_bytes(std::int32_t streams, std::int32_t 
 void loop_stack_entry(const Tensor& anchor, const Tensor& previous, std::int32_t streams,
                       const Tensor& state_norm, const Tensor& anchor_norm, const Tensor& down,
                       const Tensor& up, const LoopGateRow& state_gate, const LoopGateRow& mix_gate,
-                      LoopEntryScale scale, Tensor& out, WorkspaceArena& workspace,
-                      cudaStream_t stream) {
+                      LoopEntryScale scale, LoopDeltaScale delta, Tensor& out,
+                      WorkspaceArena& workspace, cudaStream_t stream) {
     const char* op = "loop_stack_entry";
     require(stack(anchor, streams), op,
             "anchor must be a 16-byte aligned FP32 [W, T] stack of whole streams of 4k values");
@@ -352,7 +362,7 @@ void loop_stack_entry(const Tensor& anchor, const Tensor& previous, std::int32_t
         workspace.alloc_bytes(std::size_t(3) * streams * columns * 4).data);
     auto* u = static_cast<float*>(workspace.alloc_bytes(std::size_t(rank) * columns * 4).data);
     detail::loop_stack_entry_launch(anchor, previous, streams, state_norm, anchor_norm, down, up,
-                                    state_gate, mix_gate, scale, out, stats, u, stream);
+                                    state_gate, mix_gate, scale, delta, out, stats, u, stream);
 }
 
 std::size_t loop_stream_entry_workspace_bytes(std::int32_t streams, std::int32_t rank,
@@ -418,13 +428,26 @@ void loop_stack_mix_project(const Tensor& previous, std::int32_t streams,
     detail::loop_stack_mix_project_launch(previous, streams, mixers, u, stats, stream);
 }
 
-void loop_stack_mix_apply(Tensor& x, const Tensor& u, std::int32_t rank_offset, const Tensor& up,
-                          const LoopGateRow& kappa, const LoopGateRow& gamma,
-                          cudaStream_t stream) {
+std::size_t loop_stack_mix_apply_workspace_bytes(std::int32_t width, std::int32_t first,
+                                                 std::int32_t last, LoopDeltaScale delta) {
+    require_interval(first, last, "loop_stack_mix_apply");
+    require(width > 0, "loop_stack_mix_apply", "the stack's width must be positive");
+    if (delta == LoopDeltaScale::Raw) { return 0; }
+    WorkspaceLayoutBuilder layout;
+    (void)layout.alloc_bytes(static_cast<std::size_t>(width) *
+                             std::min<std::int32_t>(last, detail::kLoopMatchColumns) * sizeof(float));
+    return layout.peak_bytes(256);
+}
+
+void loop_stack_mix_apply(Tensor& x, std::int32_t streams, const Tensor& u,
+                          std::int32_t rank_offset, const Tensor& up, const LoopGateRow& kappa,
+                          const LoopGateRow& gamma, LoopDeltaScale delta,
+                          WorkspaceArena& workspace, cudaStream_t stream) {
     const char* op = "loop_stack_mix_apply";
     require(matrix(x, DType::FP32) && x.ne[0] > 0 && x.ne[1] > 0, op,
             "x must be a contiguous FP32 [W, T] tensor");
     const std::int32_t width = x.ne[0];
+    require(streams > 0 && width % streams == 0, op, "the streams must divide W");
     require(matrix(up, DType::FP32) && lane_rank(up.ne[0]) && up.ne[1] == width, op,
             "up must be a contiguous FP32 [R, W] tensor, R a multiple of four up to 128");
     require(matrix(u, DType::FP32) && rank_offset >= 0 && rank_offset + up.ne[0] <= u.ne[0] &&
@@ -432,7 +455,19 @@ void loop_stack_mix_apply(Tensor& x, const Tensor& u, std::int32_t rank_offset, 
             op, "u must be a contiguous FP32 [>= offset + R, T] tensor");
     require_gate(kappa, width, op);
     require_gate(gamma, width, op);
-    detail::loop_stack_mix_apply_launch(x, u, rank_offset, up, kappa, gamma, stream);
+    if (delta == LoopDeltaScale::Raw) {
+        detail::loop_stack_mix_apply_launch(x, streams, u, rank_offset, up, kappa, gamma, nullptr,
+                                            stream);
+        return;
+    }
+    auto scope = workspace.scope();
+    auto* scratch = static_cast<float*>(
+        workspace
+            .alloc_bytes(static_cast<std::size_t>(width) *
+                         std::min<std::int32_t>(x.ne[1], detail::kLoopMatchColumns) * sizeof(float))
+            .data);
+    detail::loop_stack_mix_apply_launch(x, streams, u, rank_offset, up, kappa, gamma, scratch,
+                                        stream);
 }
 
 void loop_stack_cd_hidden(Tensor& m, const Tensor& reference, std::int32_t groups,
@@ -454,6 +489,58 @@ void loop_stack_cd_hidden(Tensor& m, const Tensor& reference, std::int32_t group
             op, "rows must be a contiguous I32 tensor with a lane for every row of columns");
     if (m.ne[1] == 0) { return; }
     detail::loop_stack_cd_hidden_launch(m, reference, groups, omega, rms_match, stream);
+}
+
+void loop_stack_halt(const Tensor& state, const LoopHaltHead& head, float threshold,
+                     std::int32_t pass, bool starts, Tensor& depth, cudaStream_t stream) {
+    const char* op = "loop_stack_halt";
+    require(matrix(state, DType::FP32) && state.ne[0] > 0 && state.ne[1] >= 0, op,
+            "state must be a contiguous FP32 [S H, T] tensor");
+    require(head.streams.ne[0] > 0 && vector(head.streams, head.streams.ne[0]) &&
+                head.weight.ne[0] > 0 && vector(head.weight, head.weight.ne[0]) &&
+                vector(head.bias, 1),
+            op, "the head is FP32: weight [H], streams [S] and bias [1]");
+    require(std::int64_t(head.streams.ne[0]) * head.weight.ne[0] == state.ne[0], op,
+            "state holds S streams of H values a column");
+    require(pass > 0, op, "passes count from 1");
+    require(integers(depth, state.ne[1]), op, "depth must be a contiguous I32 [T] tensor");
+    if (state.ne[1] == 0) { return; }
+    detail::loop_stack_halt_launch(state, head, threshold, pass, starts, depth, stream);
+}
+
+void loop_copy_columns(const Tensor& source, const LoopDepthColumns& columns, Tensor& destination,
+                       cudaStream_t stream) {
+    const char* op = "loop_copy_columns";
+    require(matrix(destination, DType::FP32) && destination.ne[0] > 0 && destination.ne[1] >= 0, op,
+            "destination must be a contiguous FP32 [N, T] tensor");
+    require(matrix(source, DType::FP32) && source.ne[0] == destination.ne[0] &&
+                source.ne[1] == destination.ne[1] && source.data != destination.data,
+            op, "source must be a contiguous FP32 [N, T] tensor apart from destination");
+    require_columns(columns, destination.ne[1], op);
+    if (destination.ne[1] == 0) { return; }
+    detail::loop_columns_launch(static_cast<const float*>(source.data), columns, destination, stream);
+}
+
+void loop_clear_columns(Tensor& u, const LoopDepthColumns& columns, cudaStream_t stream) {
+    const char* op = "loop_clear_columns";
+    require(matrix(u, DType::FP32) && u.ne[0] > 0 && u.ne[1] >= 0, op,
+            "u must be a contiguous FP32 [R, T] tensor");
+    require_columns(columns, u.ne[1], op);
+    if (u.ne[1] == 0) { return; }
+    detail::loop_columns_launch(nullptr, columns, u, stream);
+}
+
+void loop_column_lanes(const LoopLaneOmega& omega, const LoopDepthColumns& columns, Tensor& rows,
+                       cudaStream_t stream) {
+    const char* op = "loop_column_lanes";
+    require(omega.row_width > 0, op, "row_width must be positive");
+    require(integers(rows, 0), op, "rows must be a contiguous I32 [T] tensor");
+    const std::int64_t count = rows.numel();
+    require(integers(omega.rows, (count + omega.row_width - 1) / omega.row_width), op,
+            "omega.rows must hold a lane for every row of columns");
+    require_columns(columns, count, op);
+    if (count == 0) { return; }
+    detail::loop_column_lanes_launch(omega, columns, rows, stream);
 }
 
 std::size_t loop_cd_logits_workspace_bytes(std::int32_t columns) {

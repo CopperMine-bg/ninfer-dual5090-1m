@@ -50,6 +50,8 @@ struct ExecutionCore {
     const SteeringView* steering = nullptr;
     // Null unless an ordinary decode pass reads its experts ahead (ExpertReadAhead).
     ExpertReadAhead* read_ahead = nullptr;
+    // Null unless a narrow decode or verification pass reads its weights ahead (WeightReadAhead).
+    WeightReadAhead* weight_ahead = nullptr;
 };
 
 // The round's logprob gather outputs for a [width, batch] round: I32 and FP32 [kLogprobTopK,
@@ -110,6 +112,12 @@ struct PrefillContext {
     // The lane's MTP proposal sampler (runtime::draft_sampling of `sampling`), or null for argmax
     // proposals.
     const ops::SamplingConfig* draft_sampling = nullptr;
+    // Across pipeline stages: lets the call run chunk after chunk, overlapping the stages
+    // (TextContext::set_prompt_proceed). Empty runs one chunk.
+    PromptProceed proceed;
+    // How far the rotary positions of a text chunk's tokens lie past their indices: the request's
+    // offset after its images and videos, which a chunk behind reused ones follows.
+    std::int32_t rope_delta = 0;
 };
 
 struct OrdinaryBatchContext {

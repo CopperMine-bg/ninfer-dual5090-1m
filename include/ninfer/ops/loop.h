@@ -217,6 +217,11 @@ void loop_cd_hidden(Tensor& m, const Tensor& reference, const LoopLaneOmega& ome
 // the anchor's RMS times the unit-RMS state) or ns * rms(a) / rms(ns) (RmsMatch).
 enum class LoopEntryScale { ReferenceRms, RmsMatch };
 
+// How the stack entry and the stack mixers add their low-rank delta d to the value v it updates
+// (the anchor, or a mixer's x), with g the delta's gate row: g * d (Raw), or
+// tanh(g) * d * rms(v) / rms(d) with each stream's own two RMS (RmsMatch).
+enum class LoopDeltaScale { Raw, RmsMatch };
+
 // Workspace of loop_stack_entry for T in [first, last] with S streams and rank R.
 [[nodiscard]] std::size_t loop_stack_entry_workspace_bytes(std::int32_t streams,
                                                            std::int32_t rank, std::int32_t first,
@@ -228,7 +233,8 @@ enum class LoopEntryScale { ReferenceRms, RmsMatch };
  *   ns    = m / rms(m) * w_s,   na = a / rms(a) * w_a
  *   s_hat = ns * rms(a)  (ReferenceRms)   or   ns * rms(a) / rms(ns)  (RmsMatch)
  *   delta = up^T (down^T [ns; na])         down FP32 [2W, R] over all streams, up FP32 [R, W]
- *   out   = a + tanh(gs) * (s_hat - a) + gm * delta
+ *   out   = a + tanh(gs) * (s_hat - a) + gm * delta                               (Raw)
+ *   out   = a + tanh(gs) * (s_hat - a) + tanh(gm) * delta * rms(a) / rms(delta)   (RmsMatch)
  *
  * w_s, w_a FP32 [W]; gs and gm gate rows of W. anchor, previous and out are FP32 [W, T]; out may
  * not alias either input. R is a multiple of four up to 128.
@@ -236,8 +242,8 @@ enum class LoopEntryScale { ReferenceRms, RmsMatch };
 void loop_stack_entry(const Tensor& anchor, const Tensor& previous, std::int32_t streams,
                       const Tensor& state_norm, const Tensor& anchor_norm, const Tensor& down,
                       const Tensor& up, const LoopGateRow& state_gate, const LoopGateRow& mix_gate,
-                      LoopEntryScale scale, Tensor& out, WorkspaceArena& workspace,
-                      cudaStream_t stream);
+                      LoopEntryScale scale, LoopDeltaScale delta, Tensor& out,
+                      WorkspaceArena& workspace, cudaStream_t stream);
 
 // Workspace of loop_stream_entry for T in [first, last] with S streams and rank R.
 [[nodiscard]] std::size_t loop_stream_entry_workspace_bytes(std::int32_t streams,
@@ -275,10 +281,27 @@ void loop_stack_mix_project(const Tensor& previous, std::int32_t streams,
                             std::span<const LoopMixDown> mixers, Tensor& u, Tensor& stats,
                             cudaStream_t stream);
 
-// One stack mixer's update from its rank rows of a loop_stack_mix_project u, in place on x (FP32
-// [W, T]): x <- x + kappa * x + gamma * up^T u[rank_offset .. rank_offset + R, t].
-void loop_stack_mix_apply(Tensor& x, const Tensor& u, std::int32_t rank_offset, const Tensor& up,
-                          const LoopGateRow& kappa, const LoopGateRow& gamma, cudaStream_t stream);
+// Workspace of loop_stack_mix_apply for T in [first, last] over a stack of W values: none for
+// LoopDeltaScale::Raw.
+[[nodiscard]] std::size_t loop_stack_mix_apply_workspace_bytes(std::int32_t width,
+                                                               std::int32_t first,
+                                                               std::int32_t last,
+                                                               LoopDeltaScale delta);
+
+/**
+ * One stack mixer's update from its rank rows of a loop_stack_mix_project u, in place on x (FP32
+ * [W, T] of S streams): with delta = up^T u[rank_offset .. rank_offset + R, t],
+ *
+ *   x <- x + kappa * x + gamma * delta                                        (Raw)
+ *   x <- x + tanh(kappa) * x + tanh(gamma) * delta * rms(x) / rms(delta)      (RmsMatch)
+ *
+ * both RMS over one stream of W / S values, rms(x) of x before the update. up FP32 [R, W], kappa
+ * and gamma gate rows of W.
+ */
+void loop_stack_mix_apply(Tensor& x, std::int32_t streams, const Tensor& u,
+                          std::int32_t rank_offset, const Tensor& up, const LoopGateRow& kappa,
+                          const LoopGateRow& gamma, LoopDeltaScale delta,
+                          WorkspaceArena& workspace, cudaStream_t stream);
 
 /**
  * LoopCD-Hidden over a stack, in place on m (FP32 [W, T]) against reference (FP32 [W, T]):
@@ -290,6 +313,45 @@ void loop_stack_mix_apply(Tensor& x, const Tensor& u, std::int32_t rank_offset, 
  */
 void loop_stack_cd_hidden(Tensor& m, const Tensor& reference, std::int32_t groups,
                           const LoopLaneOmega& omega, bool rms_match, cudaStream_t stream);
+
+/**
+ * The halting head of a recurrent-depth adapter over a stack (DeepSeek-V4.1's,
+ * docs/looped-deepseek.md): after pass `pass` (1 for the first) it settles the columns that need no
+ * further pass. With x_s the H values of stream s of state[:, t] (FP32 [S H, T]):
+ *
+ *   c = sum_s streams[s] * x_s,   l(t) = sum_i weight[i] * c[i] / rms(c) + bias
+ *
+ * with rms(c) = sqrt(mean(c^2) + 1e-6), column t halts when l(t) >= threshold (the logit of the
+ * halting probability). `depth` (I32 [T]) holds the pass each column settled at, 0 while it runs: a
+ * halting column at 0 takes `pass`, and every other value stays. With `starts`, the head's first
+ * pass of a call, every column starts at 0 whatever `depth` held. weight FP32 [H], streams FP32
+ * [S], bias FP32 [1], all read alone; one column's result does not depend on the others.
+ */
+struct LoopHaltHead {
+    Tensor weight;
+    Tensor streams;
+    Tensor bias;
+};
+void loop_stack_halt(const Tensor& state, const LoopHaltHead& head, float threshold,
+                     std::int32_t pass, bool starts, Tensor& depth, cudaStream_t stream);
+
+// The columns t of a call whose depth[t] (I32 [T], loop_stack_halt's) lies in [first, last].
+struct LoopDepthColumns {
+    Tensor depth;
+    std::int32_t first = 0;
+    std::int32_t last  = 0;
+};
+// destination[:, t] = source[:, t] for the selected columns, bit for bit; the others stay. FP32
+// [N, T] contiguous each, apart from one another.
+void loop_copy_columns(const Tensor& source, const LoopDepthColumns& columns, Tensor& destination,
+                       cudaStream_t stream);
+// u[:, t] = 0 for the selected columns of a low-rank product (FP32 [R, T] contiguous), whose
+// expansion then adds exactly nothing to them; the others stay.
+void loop_clear_columns(Tensor& u, const LoopDepthColumns& columns, cudaStream_t stream);
+// rows[t] = the lane omega gives column t (LoopLaneOmega) for the selected columns and -1 for the
+// others, a row of one column each: LoopCD-Hidden over them leaves every other column as it is.
+void loop_column_lanes(const LoopLaneOmega& omega, const LoopDepthColumns& columns, Tensor& rows,
+                       cudaStream_t stream);
 
 // The workspace of loop_cd_logits for a call of T columns.
 [[nodiscard]] std::size_t loop_cd_logits_workspace_bytes(std::int32_t columns);

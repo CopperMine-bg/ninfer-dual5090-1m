@@ -88,7 +88,7 @@ TextConfig parse_text_config(const Json& value) {
             {"ple_embed_dim", "ple_conv_kernel_size", "ngram_size", "heads_per_ngram",
              "ngram_vocab_size_base", "make_ngram_vocab_size_divisible_by", "ngram_seed",
              "latent_moe", "fp32_direct", "norm_unit_offset", "hc_prefill_inject",
-             "gdn_a_is_log", "gdn_gate_silu", "expert_output_scales"},
+             "gdn_a_is_log", "gdn_gate_silu", "expert_output_scales", "expert_rotation"},
             "Qwen4Exp text config");
     }
     TextConfig out;
@@ -106,6 +106,10 @@ TextConfig parse_text_config(const Json& value) {
     out.gdn_a_is_log            = boolean("gdn_a_is_log", true);
     out.gdn_gate_silu           = boolean("gdn_gate_silu", false);
     out.expert_output_scales    = boolean("expert_output_scales", false);
+    out.expert_rotation         = boolean("expert_rotation", false);
+    if (out.expert_rotation && (out.expert_output_scales || value.contains("latent_moe"))) {
+        throw ArtifactError("expert_rotation requires ordinary experts without multipliers");
+    }
     out.hidden_size             = integer(value, "hidden_size");
     out.vocab_size              = integer(value, "vocab_size");
     out.num_hidden_layers       = integer(value, "num_hidden_layers");
@@ -337,7 +341,7 @@ void apply_loop(TextConfig& text, const Json& value, const LoopDepthOptions& opt
          "router_rank", "coda_router_rank", "lora_alpha", "mixer_rank", "entry_rank",
          "mixer_layers", "mixer_source", "entry_scale", "gate_slots", "trained_passes",
          "max_passes", "passes", "loop_cd"},
-        {}, "loop config");
+        {"delta_scale"}, "loop config");
     const auto& architectures = value.at("architectures");
     if (!architectures.is_array() || architectures.size() != 1 ||
         architectures[0] != "LoopedQwen4ExpAdapter") {
@@ -365,8 +369,9 @@ void apply_loop(TextConfig& text, const Json& value, const LoopDepthOptions& opt
     if (loop.core_begin >= loop.core_end || loop.coda_end > text.num_hidden_layers) {
         throw ArtifactError("loop core and coda layers lie outside the text model");
     }
-    // A rank of 0 leaves those updates out (an adapter without a coda router's, for instance).
-    loop.lora_rank        = integer(value, "lora_rank");
+    // A rank of 0 leaves those updates out (an adapter without a coda router's, for instance, or
+    // one whose updates are all zero: the converter stores none of them).
+    loop.lora_rank        = integer(value, "lora_rank", false);
     loop.coda_lora_rank   = integer(value, "coda_lora_rank", false);
     loop.router_rank      = integer(value, "router_rank", false);
     loop.coda_router_rank = integer(value, "coda_router_rank", false);
@@ -409,6 +414,14 @@ void apply_loop(TextConfig& text, const Json& value, const LoopDepthOptions& opt
         throw ArtifactError("loop entry_scale is reference_rms or rms_match");
     }
     loop.entry_rms_match = scale == "rms_match";
+    // An adapter trained without delta matching names no delta_scale.
+    if (value.contains("delta_scale")) {
+        const std::string delta = artifact::require_id(value.at("delta_scale"), "delta_scale");
+        if (delta != "raw" && delta != "rms_match") {
+            throw ArtifactError("loop delta_scale is raw or rms_match");
+        }
+        loop.delta_rms_match = delta == "rms_match";
+    }
     loop.gate_slots      = integer(value, "gate_slots");
     loop.trained_passes  = integer(value, "trained_passes");
     loop.max_passes      = integer(value, "max_passes");
@@ -525,22 +538,26 @@ DFlash2Config parse_dflash2_config(const Json& value, const TextConfig& text) {
     DFlash2Config out = qwen3_5::parse_draft_config(
         value, {text.hidden_size, text.vocab_size, text.num_hidden_layers}, true);
     const auto& extra = out.dflash2.value();
-    // The drafter's Ops: sliding-window attention of 32 query and 8 KV heads of 128 over a window
-    // of 2048 or 4096, the conditional selector's 16 candidates of rank 256 over this vocabulary,
-    // the dynamic convolution's two taps in groups of 16, and a ring per local layer.
+    // The drafter's Ops: sliding-window attention of 32 query and 8 KV heads of 128 (or 16 and 2,
+    // Qwen4-35B-A3B's drafter) over a window of 2048 or 4096, the conditional selector's 16
+    // candidates of rank 256 over this vocabulary, the dynamic convolution's two taps in groups of
+    // 16, and a ring per local layer.
     const bool local = std::all_of(out.layer_types.begin(), out.layer_types.end(), [](auto kind) {
         return kind == qwen3_5::DraftAttentionKind::SlidingAttention;
     });
     if (!local || !out.sliding_window ||
         (*out.sliding_window != 2048 && *out.sliding_window != 4096) ||
-        out.attention.head_dim != 128 || out.attention.num_attention_heads != 32 ||
-        out.attention.num_key_value_heads != 8 || extra.conv_kernel_size != 2 ||
-        extra.conv_group_size != 16 || extra.selector_rank != 256 || extra.selector_top_k != 16 ||
-        text.vocab_size != 248320 || out.num_hidden_layers == 0 || out.num_hidden_layers > 8) {
-        throw ArtifactError("Qwen4Exp DFlash2 config: the drafter's geometry is outside the one "
-                            "this engine implements (1-8 sliding-window layers of 32x8 heads of "
-                            "128 over 2048 or 4096 positions, 2-tap convolutions in groups of 16, "
-                            "a 16-candidate selector of rank 256)");
+        out.attention.head_dim != 128 ||
+        !((out.attention.num_attention_heads == 32 && out.attention.num_key_value_heads == 8) ||
+          (out.attention.num_attention_heads == 16 && out.attention.num_key_value_heads == 2)) ||
+        extra.conv_kernel_size != 2 || extra.conv_group_size != 16 || extra.selector_rank != 256 ||
+        extra.selector_top_k != 16 || text.vocab_size != 248320 || out.num_hidden_layers == 0 ||
+        out.num_hidden_layers > 8) {
+        throw ArtifactError(
+            "Qwen4Exp DFlash2 config: the drafter's geometry is outside the one "
+            "this engine implements (1-8 sliding-window layers of 32x8 or 16x2 heads of "
+            "128 over 2048 or 4096 positions, 2-tap convolutions in groups of 16, "
+            "a 16-candidate selector of rank 256)");
     }
     return out;
 }
