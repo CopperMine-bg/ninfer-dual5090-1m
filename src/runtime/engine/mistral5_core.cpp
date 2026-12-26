@@ -65,9 +65,6 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     if (options.fused_verify_head && !pipeline) {
         throw std::invalid_argument("Mistral 5 fused verification head requires PP2");
     }
-    const bool adaptive_context =
-        pipeline && spec.mtp_policy == MtpDraftPolicy::Adaptive &&
-        (spec.lookup_ngram != 0 || (mtp && spec.ngram_draft_tokens != 0));
     if (options.prefill_stall_budget_ms != 0) {
         throw std::invalid_argument("Mistral 5 sizes its own prefill steps; "
                                     "--prefill-stall-budget-ms applies to Qwen3.5-family models");
@@ -90,8 +87,7 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     }
     if ((!mtp && (spec.backend != SpeculativeBackend::None || spec.draft_tokens != 0)) ||
         (mtp && (spec.draft_tokens == 0 || spec.draft_tokens > 3)) ||
-        (!mtp && spec.mtp_policy != MtpDraftPolicy::Fixed && !adaptive_context) ||
-        spec.mtp_attention_window.value_or(0) ||
+        (!mtp && spec.mtp_policy != MtpDraftPolicy::Fixed) || spec.mtp_attention_window.value_or(0) ||
         (!mtp && spec.ngram_draft_tokens) || spec.ngram_archive_bytes || spec.draft_confidence ||
         spec.draft_experts || !spec.draft_model.empty() ||
         (!mtp && spec.proposal_head == ProposalHead::Optimized)) {
@@ -242,11 +238,6 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
         .record_profile     = hybrid.record_profile});
     front.complete();
     StartupPhaseScope program(options.startup_observer, StartupPhase::ProgramInitialize);
-    // PP2 table rows can use a wider verification than copies. The automatic copy width stays
-    // seven; an explicit --lookup-draft-tokens may widen both within this bound.
-    const auto lookup_width = lookup_widths(
-        spec, pipeline ? kAutomaticRowDrafts : 7, SpeculativeOptions::kAutomaticLookupDraftTokens,
-        "Mistral 5");
     Options run;
     run.max_context   = options.max_context;
     run.kv_form       = form;
@@ -262,10 +253,11 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     run.image_cells   = cells;
     run.sequences     = options.max_concurrency;
     run.mtp_tokens      = spec.draft_tokens;
-    run.lookup_tokens   = std::max(lookup_width.copies, lookup_width.rows);
+    run.lookup_tokens   = lookup_widths(spec, 7, SpeculativeOptions::kAutomaticLookupDraftTokens,
+                                        "Mistral 5")
+                              .rows;
     run.ngram_tokens    = pipeline ? spec.ngram_draft_tokens : 0;
     run.ngram_min_match = spec.ngram_min_match;
-    run.suffix_drafting = pipeline;
     run.trail_rows = verification_rows(
         run.sequences, std::max({run.lookup_tokens, run.mtp_tokens, run.ngram_tokens}));
     run.checkpoints = options.context_cache.enabled && options.purpose == EnginePurpose::Generation;
