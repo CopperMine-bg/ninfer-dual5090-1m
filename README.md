@@ -203,7 +203,8 @@ Known limits: STQ runtime still needs an STQ artifact for end-to-end GPU validat
 
 Trabalho desenvolvido desde o início no NInfer neste fork:
 
-- **PR #1461 (open)** — [Mistral 5 PP2: multi-rank execution and advanced features](https://github.com/iamwavecut/ninfer-all/pull/1461): PP2 Mistral, deadlock fixes, features advanced e reproducer concorrente.
+- **PR #1461 (open)** — [Mistral 5 PP2: multi-rank execution and advanced features](https://github.com/iamwavecut/ninfer-all/pull/1461): PP2 Mistral, deadlock fixes, features advanced e reproducer concorrente. O owner pediu split do disk writer e remoção de fused verify/STQ/CPU plan/suffix/KV sharing/docs; a limpeza está pendente de rebase com o upstream.
+- **PR #1508 (open)** — [fix(disk tier): keep eviction writes buffered and file-consistent](https://github.com/iamwavecut/ninfer-all/pull/1508): writer de evicções sem esperar pelo disco, consistências de ficheiros pendentes e `--no-disk-kv-write`.
 - **PR #617 (merged)** — [docs(qwen4): record the q8 safetensors conversion with vision](https://github.com/iamwavecut/ninfer-all/pull/617): documentação da conversão Qwen4 Q8 com visão.
 - **PR #327 (closed)** — [fix(rope): dispatch YaRN over 12/2 head shares for tensor parallelism](https://github.com/iamwavecut/ninfer-all/pull/327): fix de YaRN em tensor parallelism.
 
