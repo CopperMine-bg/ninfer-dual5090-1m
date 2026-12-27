@@ -656,8 +656,8 @@ public:
     // reading it from its file first when it is only on disk; the sequence of `lineage`, which it
     // is loaded into, holds its stable pages then. Returns its bytes, or nothing when the store no
     // longer holds it. When the driver refuses the copy (HostCopyRefused), the image leaves the
-    // host pages (for its file, with a disk tier), the sequence holds nothing of use and the
-    // request error says to try again.
+    // host pages (for its file, with a disk tier), its host pages are released, and this returns
+    // nothing so the caller recomputes the prompt as a cache miss instead of failing the request.
     template <class Load>
     std::optional<std::uint64_t> load(std::span<const TokenId> tokens,
                                       std::span<const ContextMediaMark> media, Lineage& lineage,
@@ -678,16 +678,13 @@ public:
         try {
             load(static_cast<const Header&>(image.header), std::span<std::byte* const>(pages),
                  kPageBytes);
-        } catch (const HostCopyRefused& refused) {
+        } catch (const HostCopyRefused&) {
             if (sync_) { sync_(); }
             write_file(image);
             give_back(image);
             drop_dead();
             give_back_pinned();
-            throw RequestError(RequestErrorKind::Unavailable,
-                               std::string("the prompt's stored prefix could not return to the "
-                                           "GPU, send the request again: ") +
-                                   refused.what());
+            return std::nullopt;
         }
         ++demand_;
         follow(lineage, image, stable_pages(image.header.position));

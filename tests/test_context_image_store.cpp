@@ -362,14 +362,12 @@ void check_refused_copies(const std::filesystem::path& root) {
     };
     const auto refused_load = [](Store& store, const std::vector<TokenId>& tokens) {
         try {
-            (void)store.load(tokens, {}, own(),
-                             [](const Header&, std::span<std::byte* const>, std::size_t) {
-                                 throw HostCopyRefused();
-                             });
-        } catch (const ninfer::RequestError& error) {
-            return error.kind() == ninfer::RequestErrorKind::Unavailable;
-        }
-        return false;
+            return !store.load(tokens, {}, own(),
+                               [](const Header&, std::span<std::byte* const>, std::size_t) {
+                                   throw HostCopyRefused();
+                               })
+                        .has_value();
+        } catch (...) { return false; }
     };
     std::vector<std::uint64_t> notices;
     const auto open = [&](Store& store, std::uint64_t pages, const std::filesystem::path& disk) {
@@ -404,7 +402,7 @@ void check_refused_copies(const std::filesystem::path& root) {
         open(store, 8, {});
         (void)store.put(a, {}, PrefixReusePath::PrivateEndpoint, 100, own(), save(100, 1));
         (void)store.put(b, {}, PrefixReusePath::PrivateEndpoint, 200, own(), save(200, 2));
-        check(refused_load(store, a), "a refused load ends as an error of the request");
+        check(refused_load(store, a), "a refused load falls back to a cache miss");
         check(!store.index(a, {}) && store.host_pinned() == 4 * kPage &&
                   store.host_budget() == 4 * kPage && notices.size() == 1 &&
                   loads(store, b, 200, 2),
