@@ -208,3 +208,10 @@ Trabalho desenvolvido desde o início no NInfer neste fork:
 - **PR #327 (closed)** — [fix(rope): dispatch YaRN over 12/2 head shares for tensor parallelism](https://github.com/iamwavecut/ninfer-all/pull/327): fix de YaRN em tensor parallelism.
 
 Trabalho local adicional sem PR: patches de disk tier (writer async, budget-safe, `--no-disk-kv-write`), configs/benchmarks Qwen4/Muse/Mistral, integração OpenCode, memory guard/timers e limpeza de caches.
+
+Estabilidade em produção (2026-12-27):
+
+- **Branch `dev/pp2-stall-fixes`** (commit `96705f1af`): `load()` do context store passa a devolver cache miss quando o driver recusa a cópia (`HostCopyRefused`) em vez de propagar HTTP 503; teste `ninfer_context_image_store_test` passou.
+- **Produção Mistral PP2 com `--no-disk-kv-write`**: elimina o writer de evicções durante o serviço. O NVMe sob churn sustentado cai para 78–200 MB/s e uma imagem de 2–6 GB levava 30–90 s (stalls de até ~8 min e 503 do watchdog de progresso de 120 s). O tier de disco continua apenas para restores (`--disk-kv-restore`), que restauram sessões grandes em ~2 s.
+- **`TimeoutStopSec=15`** no drop-in do systemd, para restart/reboot não ficarem 90 s à espera do drain.
+- Benchmarks locais: mantido `--prefill-chunk 8192` (8192 vs 4096: TTFT semelhante, decode ligeiramente superior com 4096 mas wall/TTFT pior; 8192 fica).
