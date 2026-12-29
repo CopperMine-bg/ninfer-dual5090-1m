@@ -249,7 +249,20 @@ fell from 7/7 to 6/7; one 650k-token session replayed from zero despite a nearby
 the catalog, increasing worst post-restart long TTFT from 16.84 to 92.25 s. It remains out
 of production. The follow-up branch
 [`dev/upstream-pp2-selective-kv-retained`](https://github.com/CopperMine-bg/ninfer-dual5090-1m/tree/dev/upstream-pp2-selective-kv-retained)
-tests preserving an exact retained checkpoint at clean shutdown.
+preserves exact retained checkpoints at clean shutdown and filters disk-prefetch eviction
+candidates before calculating how much RAM can be reclaimed. The checkpoint-only build
+still restored 6/7 sessions (103.17 s worst restart TTFT). With the prefetch change
+(`7804c4e0b`), the candidate-only repeat restored 7/7 (8.63 s worst restart TTFT).
+
+In the subsequent paired test against production (`e464b5295-dirty`), both arms completed
+45/45 requests with zero HTTP 503s. The candidate restored 7/7 long sessions versus 6/7
+for production, and worst long restart TTFT improved from 89.64 to 8.68 s. Runtime long
+median TTFT improved from 5.09 to 2.36 s, but runtime short median/max TTFT worsened
+from 2.32/5.58 to 2.39/10.58 s. Cgroup NVMe writes increased from 54.68 to 58.81 GiB
+in the main run and fell from 8.68 to 0 GiB in the restart phase (63.35 to 58.81 GiB
+combined, calculated before rounding). The context-store regression passed. The candidate
+was not promoted because of the short-request regression. This comparison measures the
+combined candidate, which includes the experimental upstream PP2 admission policy.
 Block-level incremental persistence is not implemented in these candidates.
 
 **Prefill/decode feasibility.** The MXFP4 memory plan passed on either RTX 5090 alone,
