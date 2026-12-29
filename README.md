@@ -243,6 +243,13 @@ returned zero HTTP 503s, and restored 7/7 long sessions. Neither was promoted:
 
 Both candidates include earlier experimental PP2 changes, so these runs compare complete
 candidate configurations rather than isolating the effect of each change.
+The same-base selective-write follow-up cut runtime NVMe writes from 110.10 to 55.57 GiB,
+with short TTFT median/max changing from 2.18/10.50 s to 2.26/10.58 s. Restore coverage
+fell from 7/7 to 6/7; one 650k-token session replayed from zero despite a nearby image in
+the catalog, increasing worst post-restart long TTFT from 16.84 to 92.25 s. It remains out
+of production. The follow-up branch
+[`dev/upstream-pp2-selective-kv-retained`](https://github.com/CopperMine-bg/ninfer-dual5090-1m/tree/dev/upstream-pp2-selective-kv-retained)
+tests preserving an exact retained checkpoint at clean shutdown.
 Block-level incremental persistence is not implemented in these candidates.
 
 **Prefill/decode feasibility.** The MXFP4 memory plan passed on either RTX 5090 alone,
