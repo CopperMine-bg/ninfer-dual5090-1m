@@ -19,7 +19,9 @@ Check [cache flags](https://iamwavecut.github.io/ninfer-all/docs/server-options.
 
 For long whole-sequence images, the disk writer skips a new full image if a compatible
 persisted prefix is at most 8,192 tokens behind it. This saves a write at the cost of
-recomputing the suffix after a disk restore. The format of the images on disk is unchanged.
+recomputing the suffix after a disk restore. On clean shutdown, the shared sequence engine
+can also persist the exact retained turn of each slot, even if an older image covers most
+of it. The format of the images on disk is unchanged.
 
 `--disk-kv-path DIR` adds a disk tier under the Host tier. When a private continuation is evicted,
 by pressure or by the catalog limit, it is written there before its memory is released: its KV pages

@@ -614,10 +614,14 @@ void check_selective_disk_write(const std::filesystem::path& root) {
                   !store.checkpoint(next, {}, {}), "a one-token continuation does not duplicate the file");
         (void)store.spill_to_disk();
         check(on_disk(dir) == 1, "a clean stop does not write a covered long prefix again");
+        check(store.checkpoint(next, {}, {}, true), "the retained turn can request its exact checkpoint");
+        store.settle_writes();
+        check(on_disk(dir) == 2, "the exact checkpoint survives independently of its older prefix");
     }
     Store reopened;
     configure(reopened, 8, dir, true);
     check(loads(reopened, prefix, 65536, 1), "the original checkpoint still restores bit for bit");
+    check(loads(reopened, next, 65537, 2), "the exact retained checkpoint restores bit for bit");
 }
 
 void check_disk_budget(const std::filesystem::path& root) {

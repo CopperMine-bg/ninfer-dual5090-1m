@@ -996,7 +996,9 @@ struct SequenceCore<Instance>::Impl {
                     const auto identity = state_identity(s, &slot.snapshot);
                     store_image(s, slot.anchor, slot.anchor_media, &slot.snapshot, slot.anchor_path,
                                 ImageAdmission::Required);
-                    if (store.checkpoint(slot.anchor, slot.anchor_media, identity)) {
+                    // Save the retained turn itself. An older frontier is not a substitute for
+                    // it on restart: other reads can consume the pages needed to restore it.
+                    if (store.checkpoint(slot.anchor, slot.anchor_media, identity, true)) {
                         store.settle_writes();
                     }
                 }

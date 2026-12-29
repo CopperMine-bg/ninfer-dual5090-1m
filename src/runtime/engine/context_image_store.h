@@ -860,12 +860,13 @@ public:
 
     // Selective write-ahead for a retained turn that may not otherwise be evicted.
     bool checkpoint(std::span<const TokenId> tokens, std::span<const ContextMediaMark> media,
-                    const ContextImageIdentity& identity) {
+                    const ContextImageIdentity& identity, bool exact = false) {
         if (!disk_write_ || tokens.size() < 65536) { return false; }
         const auto at = index(tokens, media, identity);
         if (!at) { return false; }
         Image& image = images_[*at];
-        if (image.pages.empty() || !image.file.empty() || image.write || covered_on_disk(image) ||
+        if (image.pages.empty() || !image.file.empty() || image.write ||
+            (!exact && covered_on_disk(image)) ||
             page_rounded(image.bytes) > std::min(host_budget_ / 4, std::uint64_t{5} << 30)) {
             return false;
         }
