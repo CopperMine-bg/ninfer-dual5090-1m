@@ -182,7 +182,7 @@ Community License 1.0 of their model.
 
 ## Mistral 5 PP2 (this fork)
 
-This fork adds Mistral 5 Nano pipeline parallelism (PP2) and related serving features that are not in the original NInfer upstream. See PR [#1461](https://github.com/iamwavecut/ninfer-all/pull/1461) and `docs/mistral5.md`.
+This fork developed Mistral 5 Nano pipeline parallelism (PP2) in [#1461](https://github.com/iamwavecut/ninfer-all/pull/1461). The core implementation and overlapped pipeline prefill are now upstream through [#1557](https://github.com/iamwavecut/ninfer-all/pull/1557). The features below describe the fork's development history; some are not in the upstream implementation.
 
 Highlights:
 
@@ -204,7 +204,8 @@ Known limits: STQ runtime still needs an STQ artifact for end-to-end GPU validat
 Trabalho desenvolvido desde o início no NInfer neste fork:
 
 - **PR #1461 (open)** — [Mistral 5 PP2: multi-rank execution and advanced features](https://github.com/iamwavecut/ninfer-all/pull/1461): PP2 Mistral, deadlock fixes, features advanced e reproducer concorrente. O owner pediu split do disk writer e remoção de fused verify/STQ/CPU plan/suffix/KV sharing/docs; a limpeza está pendente de rebase com o upstream.
-- **PR #1508 (open)** — [fix(disk tier): keep eviction writes buffered and file-consistent](https://github.com/iamwavecut/ninfer-all/pull/1508): writer de evicções sem esperar pelo disco, consistências de ficheiros pendentes e `--no-disk-kv-write`.
+- **PR #1508 (merged)** — [Disk tier eviction writer](https://github.com/iamwavecut/ninfer-all/pull/1508), including upstream write-ahead changes.
+- **PR #1584 (draft)** — [Reserve an interactive Mistral PP2 lane](https://github.com/iamwavecut/ninfer-all/pull/1584), with benchmark results and regressions.
 - **PR #617 (merged)** — [docs(qwen4): record the q8 safetensors conversion with vision](https://github.com/iamwavecut/ninfer-all/pull/617): documentação da conversão Qwen4 Q8 com visão.
 - **PR #327 (closed)** — [fix(rope): dispatch YaRN over 12/2 head shares for tensor parallelism](https://github.com/iamwavecut/ninfer-all/pull/327): fix de YaRN em tensor parallelism.
 
@@ -213,6 +214,23 @@ Trabalho local adicional sem PR: patches de disk tier (writer async, budget-safe
 Estabilidade em produção (2026-12-27):
 
 - **Branch `dev/pp2-stall-fixes`** (commit `96705f1af`): `load()` do context store passa a devolver cache miss quando o driver recusa a cópia (`HostCopyRefused`) em vez de propagar HTTP 503; teste `ninfer_context_image_store_test` passou.
-- **Produção Mistral PP2 com `--no-disk-kv-write`**: elimina o writer de evicções durante o serviço. O NVMe sob churn sustentado cai para 78–200 MB/s e uma imagem de 2–6 GB levava 30–90 s (stalls de até ~8 min e 503 do watchdog de progresso de 120 s). O tier de disco continua apenas para restores (`--disk-kv-restore`), que restauram sessões grandes em ~2 s.
+- **Historical mitigation:** the restore-only mode (`--disk-kv-restore --no-disk-kv-write`) avoided multi-minute stalls under sustained disk writes. The later production candidate uses bounded writing and asynchronous disk prefetch; the restore-only configuration is retained as a rollback.
 - **`TimeoutStopSec=15`** no drop-in do systemd, para restart/reboot não ficarem 90 s à espera do drain.
 - Benchmarks locais: mantido `--prefill-chunk 8192` (8192 vs 4096: TTFT semelhante, decode ligeiramente superior com 4096 mas wall/TTFT pior; 8192 fica).
+
+### Dual RTX 5090 validation, December 29, 2026
+
+The reference uses Mistral Nano MXFP4, four 1M slots, 20,000 MiB host cache,
+and a 512 GiB disk budget. Each side ran seven long sessions and interleaved
+short requests, including a restart phase. The upstream-based admission candidate
+completed 45/45 requests, returned zero HTTP 503s, and restored 7/7 sessions, as
+did the reference. The short-request time to first token (TTFT) rose from 1.21 s
+to 3.71 s at the median and from 4.67 s to 15.44 s at the maximum; median long
+TTFT rose from 4.23 s to 39.79 s. This candidate was not promoted.
+
+Independent candidates on the same experimental base are
+[`dev/upstream-pp2-interactive-prefill`](https://github.com/CopperMine-bg/ninfer-dual5090-1m/tree/dev/upstream-pp2-interactive-prefill)
+for pacing prefill next to streaming requests and
+[`dev/upstream-pp2-selective-kv`](https://github.com/CopperMine-bg/ninfer-dual5090-1m/tree/dev/upstream-pp2-selective-kv)
+for suppressing redundant whole-image writes. Block-level incremental persistence
+and separate prefill/decode GPU workers are not implemented in these candidates.
