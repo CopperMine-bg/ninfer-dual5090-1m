@@ -270,6 +270,17 @@ controlled production replay of a synthetic 177,540-token prompt reused 177,539 
 the first request after a clean restart. Client-observed TTFT went from 19.44 s cold to
 0.194 s on restore. This validates the disk restore path at the new budget; it does not
 measure the effect of the larger quota on the hit rate or cover real conversation replay.
+
+An isolated admission A/B compared production with
+[`2b0e6e99e`](https://github.com/CopperMine-bg/ninfer-dual5090-1m/commit/2b0e6e99e)
+with only the PP2 lane reservation removed. Both completed 45/45 requests, returned zero
+HTTP 503s, and restored 7/7 long sessions. With reservation off, runtime short median/max
+TTFT changed from 2.43/10.51 s to 2.35/70.05 s, long median from 2.37 to 2.21 s, and
+maximum streaming gap from 1.03 to 0.20 s. Worst long restart TTFT went from 8.76 to
+13.13 s and runtime NVMe writes fell from 50.85 to 46.74 GiB. The 70.05 s outlier was
+a 24-token prompt, so production kept the reservation. This was a single paired replay
+with the 20+24 split and isolated 1 TiB disk tiers.
+
 Block-level incremental persistence is not implemented in these candidates.
 
 **Prefill/decode feasibility.** The MXFP4 memory plan passed on either RTX 5090 alone,
