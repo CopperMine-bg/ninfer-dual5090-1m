@@ -281,6 +281,15 @@ maximum streaming gap from 1.03 to 0.20 s. Worst long restart TTFT went from 8.7
 a 24-token prompt, so production kept the reservation. This was a single paired replay
 with the 20+24 split and isolated 1 TiB disk tiers.
 
+The same `7804c4e0b` binary was then compared with automatic expert placement versus
+`--expert-dma-share 1` (copy all cache misses to the GPUs). Both arms completed 45/45,
+returned zero HTTP 503s, and restored 7/7. During mixed traffic, all-GPU copies increased
+short median/max TTFT from 2.26/10.59 s to 3.75/32.46 s, long median TTFT from 2.34 to
+48.19 s, and NVMe writes from 47.35 to 57.62 GiB. Cgroup CPU time in that phase fell
+from 4,318 to 3,804 CPU-seconds with 7,402 vs 7,395 output tokens. Worst long restart
+TTFT fell from 9.32 to 8.27 s. Production kept the automatic setting. Cgroup CPU time
+includes all server threads and does not isolate expert arithmetic or active waiting.
+
 Block-level incremental persistence is not implemented in these candidates.
 
 **Prefill/decode feasibility.** The MXFP4 memory plan passed on either RTX 5090 alone,
