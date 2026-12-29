@@ -230,7 +230,18 @@ TTFT rose from 4.23 s to 39.79 s. This candidate was not promoted.
 
 Independent candidates on the same experimental base are
 [`dev/upstream-pp2-interactive-prefill`](https://github.com/CopperMine-bg/ninfer-dual5090-1m/tree/dev/upstream-pp2-interactive-prefill)
-for pacing prefill next to streaming requests and
+for pacing prefill next to streaming requests ([upstream draft #1586](https://github.com/iamwavecut/ninfer-all/pull/1586)), and
 [`dev/upstream-pp2-selective-kv`](https://github.com/CopperMine-bg/ninfer-dual5090-1m/tree/dev/upstream-pp2-selective-kv)
-for suppressing redundant whole-image writes. Block-level incremental persistence
+for suppressing redundant whole-image writes ([upstream draft #1585](https://github.com/iamwavecut/ninfer-all/pull/1585)).
+In separate paired comparisons against the reference, each completed 45/45 requests,
+returned zero HTTP 503s, and restored 7/7 long sessions. Neither was promoted:
+
+| Candidate | Short TTFT median, reference → candidate | Short TTFT max, reference → candidate | Long TTFT median, reference → candidate | Runtime NVMe writes, reference → candidate |
+| --- | ---: | ---: | ---: | ---: |
+| Prefill pacing, 1,500 ms | 2.32 → 3.74 s | 4.62 → 23.95 s | 4.78 → 22.27 s | 49.42 → 134.64 GiB |
+| Selective disk writes | 0.11 → 3.67 s | 4.38 → 10.58 s | 5.48 → 2.45 s | 56.20 → 51.46 GiB |
+
+Both candidates include earlier experimental PP2 changes, so these runs compare complete
+candidate configurations rather than isolating the effect of each change.
+Block-level incremental persistence
 and separate prefill/decode GPU workers are not implemented in these candidates.
