@@ -261,8 +261,15 @@ median TTFT improved from 5.09 to 2.36 s, but runtime short median/max TTFT wors
 from 2.32/5.58 to 2.39/10.58 s. Cgroup NVMe writes increased from 54.68 to 58.81 GiB
 in the main run and fell from 8.68 to 0 GiB in the restart phase (63.35 to 58.81 GiB
 combined, calculated before rounding). The context-store regression passed. The candidate
-was not promoted because of the short-request regression. This comparison measures the
+was not initially promoted because of the short-request regression. This comparison measures the
 combined candidate, which includes the experimental upstream PP2 admission policy.
+
+The operator subsequently selected `7804c4e0b` for production to prioritize long-session
+recovery. With the disk budget increased to 1 TiB and the 20+24 PP2 split unchanged, a
+controlled production replay of a synthetic 177,540-token prompt reused 177,539 tokens on
+the first request after a clean restart. Client-observed TTFT went from 19.44 s cold to
+0.194 s on restore. This validates the disk restore path at the new budget; it does not
+measure the effect of the larger quota on the hit rate or cover real conversation replay.
 Block-level incremental persistence is not implemented in these candidates.
 
 **Prefill/decode feasibility.** The MXFP4 memory plan passed on either RTX 5090 alone,
