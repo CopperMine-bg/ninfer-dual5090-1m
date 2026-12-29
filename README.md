@@ -243,5 +243,14 @@ returned zero HTTP 503s, and restored 7/7 long sessions. Neither was promoted:
 
 Both candidates include earlier experimental PP2 changes, so these runs compare complete
 candidate configurations rather than isolating the effect of each change.
-Block-level incremental persistence
-and separate prefill/decode GPU workers are not implemented in these candidates.
+Block-level incremental persistence is not implemented in these candidates.
+
+**Prefill/decode feasibility.** The MXFP4 memory plan passed on either RTX 5090 alone,
+with one or four 1M slots, but reported 50.8 GiB of pinned weights per worker. Two full
+host copies exceed the test host's 91.3 GiB of RAM. Two one-slot workers ran together with
+a 24,000 MiB pinned expert limit per worker and no additional locked experts. A 21,628-token
+session transferred through the existing slot snapshot API, reused 21,627 tokens, and produced
+the same greedy continuation. In this single comparison the 249 MiB snapshot took 0.112 s to
+save and 0.087 s to restore; client-observed continuation TTFT was 0.342 s on the original
+worker versus 3.045 s after transfer, excluding those save and restore calls. This is a file-based
+proof of compatibility, not a disaggregated serving implementation or a throughput result.
