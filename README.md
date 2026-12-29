@@ -290,7 +290,22 @@ from 4,318 to 3,804 CPU-seconds with 7,402 vs 7,395 output tokens. Worst long re
 TTFT fell from 9.32 to 8.27 s. Production kept the automatic setting. Cgroup CPU time
 includes all server threads and does not isolate expert arithmetic or active waiting.
 
-Block-level incremental persistence is not implemented in these candidates.
+A second paired replay compared automatic placement with a fixed `--expert-dma-share 0.5`.
+Both arms again completed 45/45 with zero HTTP 503s and restored 7/7. The fixed split
+changed runtime short median/max TTFT from 2.54/10.62 s to 2.79/10.65 s and long median
+TTFT from 2.36 to 2.38 s. It used 4,469 vs 4,332 CPU-seconds for 7,380 vs 7,412 output
+tokens and wrote 50.85 vs 46.74 GiB in the main run. The maximum streaming gap after
+restart improved from 0.240 to 0.059 s, while worst long restart TTFT went from 8.37 to
+8.68 s. Production kept automatic placement.
+
+Block-level incremental persistence is not implemented. The test host's ext4 mount did
+not support file reflinks. The existing RAM image store shares unchanged leading pages
+and the explicit multi-image export can reference pages from earlier records, but the
+live disk tier still stores standalone images. An incremental live format needs to
+retain shared pages while any committed checkpoint references them, publish checkpoints
+only after their pages are ready, and recover safely after interrupted writes. A paired
+test should measure bytes written and restore latency separately, including after eviction
+and restart.
 
 **Prefill/decode feasibility.** The MXFP4 memory plan passed on either RTX 5090 alone,
 with one or four 1M slots, but reported 50.8 GiB of pinned weights per worker. Two full
