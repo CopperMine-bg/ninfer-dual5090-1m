@@ -667,12 +667,9 @@ public:
         if (reading_) { return true; }
         const auto guard = protect(at);
         Image read = images_[at];
-        const auto order = victims(page_rounded(read.bytes), ImageAdmission::Required);
-        if (!order || std::ranges::any_of(*order, [&](std::size_t victim) {
-                return images_[victim].write || (disk_write_ && images_[victim].file.empty());
-            })) {
-            return false;
-        }
+        const auto order = victims(page_rounded(read.bytes), ImageAdmission::Required,
+                                   /*ready_to_evict=*/true);
+        if (!order) { return false; }
         for (const auto victim : *order) { give_back(images_[victim]); }
         drop_dead();
         read.pages = take_pages(read.bytes);
@@ -1453,13 +1450,17 @@ private:
     // including pages held by the incoming branch. A restore already has a reader and may displace
     // a hot image when necessary.
     [[nodiscard]] std::optional<std::vector<std::size_t>> victims(std::uint64_t bytes,
-                                                                  ImageAdmission admission) const {
+                                                                  ImageAdmission admission,
+                                                                  bool ready_to_evict = false) const {
         if (bytes > host_budget_) { return std::nullopt; }
         std::vector<std::size_t> order;
         if (host_used_ + bytes <= host_budget_) { return order; }
         for (std::size_t i = 0; i < images_.size(); ++i) {
             const auto& image = images_[i];
             if (image.pages.empty() || image.anchor.use_count() > 1) { continue; }
+            if (ready_to_evict && (image.write || (disk_write_ && image.file.empty()))) {
+                continue;
+            }
             if (admission == ImageAdmission::BestEffort && (forks(image) || heat(image))) {
                 continue;
             }

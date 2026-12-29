@@ -624,6 +624,42 @@ void check_selective_disk_write(const std::filesystem::path& root) {
     check(loads(reopened, next, 65537, 2), "the exact retained checkpoint restores bit for bit");
 }
 
+void check_prefetch_with_unsaved_victim(const std::filesystem::path& root) {
+    const auto dir = root / "prefetch-victims";
+    const auto requested = prompt(65536, 11);
+    const auto durable = prompt(65536, 21);
+    const auto unsaved = prompt(400, 31);
+    {
+        Store store;
+        configure(store, 16, dir, true);
+        (void)store.put(requested, {}, PrefixReusePath::PrivateEndpoint, 65536, own(), save(65536, 1));
+        check(store.checkpoint(requested, {}, {}), "the requested image is stored on disk");
+        store.settle_writes();
+        (void)store.put(durable, {}, PrefixReusePath::PrivateEndpoint, 65536, own(), save(65536, 2));
+        check(store.checkpoint(durable, {}, {}), "a resident image has a durable copy");
+        store.settle_writes();
+    }
+    Store reopened;
+    configure(reopened, 8, dir, true);
+    (void)reopened.put(unsaved, {}, PrefixReusePath::PrivateEndpoint, 400, own(), save(400, 3));
+    check(loads(reopened, durable, 65536, 2), "the durable victim is resident beside an unsaved one");
+    const auto at = reopened.index(requested, {});
+    const auto can_prefetch = at && reopened.prefetch(*at);
+    check(can_prefetch && reopened.index(unsaved, {}),
+          "prefetch skips an unsaved victim and reclaims pages with a durable copy");
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    const auto resident = [&] {
+        const auto index = reopened.index(requested, {});
+        return index && !reopened.images()[*index].pages.empty();
+    };
+    while (can_prefetch && !resident() && std::chrono::steady_clock::now() < deadline) {
+        reopened.finish_prefetch();
+        std::this_thread::yield();
+    }
+    check(resident() && loads(reopened, requested, 65536, 1),
+          "the requested image restores exactly without waiting for a disk write");
+}
+
 void check_disk_budget(const std::filesystem::path& root) {
     const auto dir        = root / "budget";
     const auto configured = [&](Store& store, std::uint64_t disk_pages) {
@@ -1555,6 +1591,7 @@ int main() {
         check_refused_copies(root);
         check_disk_tier(root);
         check_selective_disk_write(root);
+        check_prefetch_with_unsaved_victim(root);
         check_disk_budget(root);
         check_write_ahead(root);
 #ifndef _WIN32
