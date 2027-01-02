@@ -226,7 +226,8 @@ __device__ __forceinline__ void project_rows(const Projection& part, int first,
         for (int t = 0; t < N; ++t) {
             const float z = warp_sum(sum[r][t]);
             if (lane || first + r >= part.rows) { continue; }
-            const std::int64_t at = std::int64_t(t) * part.rows + first + r;
+            const std::int64_t at =
+                std::int64_t(t) * (part.stride ? part.stride : part.rows) + first + r;
             if (part.fp32) {
                 static_cast<float*>(part.out)[at] = z;
             } else {
@@ -303,6 +304,49 @@ void project(const Projection* list, int count, const B* x, int cols, int n, cud
         return std::array{launch_projection<N + 1>...};
     }(std::make_integer_sequence<int, projection_tokens>{});
     launches[std::size_t(n - 1)](parts, x, cols, stream);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+namespace {
+
+struct Placements {
+    Placement at[projection_parts];
+};
+
+__global__ void place_kernel(Placements list, int count, int n) {
+    std::int64_t at = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x; // eights of values
+    for (int i = 0; i < count; ++i) {
+        const Placement& p = list.at[i];
+        const int eights   = p.rows / 8;
+        const auto values  = std::int64_t(eights) * n;
+        if (at >= values) {
+            at -= values;
+            continue;
+        }
+        reinterpret_cast<uint4*>(p.to + at / eights * p.stride)[at % eights] =
+            reinterpret_cast<const uint4*>(p.from)[at];
+        return;
+    }
+}
+
+} // namespace
+
+void place(std::span<const Placement> list, int n, cudaStream_t stream) {
+    for (std::size_t first = 0; first < list.size(); first += projection_parts) {
+        Placements parts;
+        const auto some = list.subspan(first, std::min<std::size_t>(projection_parts,
+                                                                    list.size() - first));
+        std::int64_t eights = 0;
+        for (std::size_t i = 0; i < some.size(); ++i) {
+            if (some[i].rows % 8 || some[i].stride % 8) {
+                throw std::logic_error("Mistral 5 placement: rows in eights");
+            }
+            parts.at[i] = some[i];
+            eights += std::int64_t(some[i].rows / 8) * n;
+        }
+        if (eights == 0) { continue; }
+        place_kernel<<<unsigned((eights + 255) / 256), 256, 0, stream>>>(parts, int(some.size()), n);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 

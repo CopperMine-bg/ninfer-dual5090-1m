@@ -43,6 +43,7 @@ add_library(ninfer_core STATIC
   fast_decode_exchange.cu
   graph_branch.cpp
   stage_link.cu
+  word_link.cu
   tensor_split.cpp
   dtype.cpp
   gpu_clock_floor.cpp

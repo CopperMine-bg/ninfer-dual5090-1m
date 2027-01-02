@@ -10,6 +10,8 @@
 // The dense form (vector_product, vector_swiglu) at one, three and eight columns and in its wide
 // form at 9, 20 and 64: FP32 rows and fused BF16 middles; gguf_project within GgufColumnsAlone at
 // 9, 32 and 64 columns, which takes the wide form.
+// Ranges of a matrix's rows, multiplied apart as the devices of tensor parallelism do, in calls of
+// one to 16 columns: whole tiles of 128 rows give the whole matrix's rows to the bit.
 // K covers whole lane passes (K/32 a multiple of 32) and K whose last pass leaves lanes idle, whose
 // last slices the kernels spread over the lanes in one to three rounds (K 640, 704, 1152, 1280,
 // 1792, 2304, 2560, 2816); the row counts end in part of a warp's rows.
@@ -455,6 +457,59 @@ void alone_case(const char* name, QType format, int rows, int k, int columns, st
     require(wrong == 0, "a projection within GgufColumnsAlone differs from the CPU's rows");
 }
 
+// gguf_project of rows [0, 640) and [640, 1024) of a matrix against the whole matrix's.
+void ranges_case(const char* name, QType format, int k, int columns, std::mt19937& rng) {
+    constexpr int rows = 1024, split = 640;
+    const auto block             = gguf_block_shape(format);
+    const std::int64_t row_bytes = std::int64_t(k / block.elements) * block.bytes;
+    const auto host              = random_blocks(format, rows, k, rng);
+    DeviceBuffer d_weight(host.size() + 512);
+    check(cudaMemset(d_weight.p, 0, host.size() + 512), "zero the weight");
+    d_weight.copy_from_host(host.data(), host.size());
+    std::normal_distribution<float> normal(0.0f, 1.0f);
+    std::vector<__nv_bfloat16> x(std::size_t(k) * columns);
+    for (auto& v : x) { v = __float2bfloat16(2.0f * normal(rng)); }
+    DeviceBuffer d_x(x.size() * 2);
+    d_x.copy_from_host(x.data(), x.size() * 2);
+    const Tensor input(d_x.p, DType::BF16, {k, columns});
+    const auto product = [&](int first, int count) {
+        Weight w;
+        w.qtype  = format;
+        w.layout = QuantLayout::GgufBlocks;
+        w.qdata = w.payload = static_cast<const std::uint8_t*>(d_weight.p) + first * row_bytes;
+        w.n = w.shape[0] = w.padded_shape[0] = count;
+        w.k = w.shape[1] = w.padded_shape[1] = k;
+        w.ndim       = 2;
+        w.group_size = static_cast<std::uint32_t>(block.elements);
+        w.group      = block.elements;
+        DeviceBuffer d_y(std::size_t(count) * columns * 2);
+        Tensor out(d_y.p, DType::BF16, {count, columns});
+        const ops::detail::GgufProduct one{.weight = &w, .out = &out};
+        const ops::detail::GgufShape shape{format, count, k};
+        WorkspaceArena workspace(
+            ops::detail::gguf_project_workspace_bytes(std::span(&shape, 1), 1, columns) +
+            (1U << 20));
+        ops::detail::gguf_project(input, std::span(&one, 1), workspace, nullptr);
+        check(cudaDeviceSynchronize(), "the projection of a range of rows");
+        std::vector<std::uint16_t> got(std::size_t(count) * columns);
+        d_y.copy_to_host(got.data(), got.size() * 2);
+        return got;
+    };
+    const auto whole = product(0, rows), upper = product(0, split),
+               lower = product(split, rows - split);
+    std::size_t wrong = 0;
+    for (std::size_t c = 0; c < std::size_t(columns); ++c) {
+        for (std::size_t r = 0; r < rows; ++r) {
+            const auto got = r < split ? upper[c * split + r]
+                                       : lower[c * (rows - split) + r - split];
+            wrong += got != whole[c * rows + r] ? 1 : 0;
+        }
+    }
+    std::cout << "  ranges " << name << " k " << k << " columns " << columns << ": " << wrong
+              << " BF16 values differ\n";
+    require(wrong == 0, "ranges of rows differ from the whole matrix's");
+}
+
 // A GeGLU's middles from a gate and an up matrix stored apart, each in its own format:
 // gguf_vector_project of gate into an FP32 plane, then of up with the GateProduct epilogue (the
 // Gemma 4 MLP of a mixed-format GGUF), against the CPU's rows of each format and its GeGLU. In one
@@ -590,6 +645,9 @@ int main() {
             }
             const int k = 2048 % gguf_block_shape(format).elements == 0 ? 2048 : 2304;
             for (const int columns : {9, 32, 64}) { alone_case(name, format, 70, k, columns, rng); }
+            for (const int columns : {1, 8, 9, 16}) {
+                ranges_case(name, format, k, columns, rng);
+            }
         }
 
         // The other formats of routed experts.

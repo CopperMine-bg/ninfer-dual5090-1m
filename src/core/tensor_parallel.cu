@@ -3,6 +3,7 @@
 #include "core/device_buffer.h"
 #include "core/device_poll.cuh"
 #include "core/device_wait.h"
+#include "core/epoch_words.cuh"
 
 #include <algorithm>
 #include <cstring>
@@ -310,41 +311,11 @@ struct WordsArgs {
     int contributors;
 };
 
-__device__ __forceinline__ unsigned long long words_clock() {
-    unsigned long long now;
-    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now));
-    return now;
-}
-
 // The startup measurement's stand-in for the computation that produces a partial: one thread that
 // keeps its stream busy for `nanoseconds`.
 __global__ void busy_kernel(unsigned long long nanoseconds) {
     const unsigned long long begun = words_clock();
     while (words_clock() - begun < nanoseconds) {}
-}
-
-// The value of a word once it carries `epoch`.
-__device__ __forceinline__ std::uint32_t await_word(const unsigned long long* word,
-                                                    std::uint32_t epoch,
-                                                    unsigned long long begun) {
-    unsigned long long seen = *reinterpret_cast<const volatile unsigned long long*>(word);
-    for (std::uint32_t spins = 0; static_cast<std::uint32_t>(seen >> 32U) != epoch;) {
-        if ((++spins & 1023U) == 0 &&
-            words_clock() - begun > TensorParallelExchange::kWordsTimeoutNs) {
-            printf("ninfer: a tensor-parallel exchange waited %llu s for epoch %u\n",
-                   TensorParallelExchange::kWordsTimeoutNs / 1'000'000'000ULL, epoch);
-            __trap();
-        }
-        seen = *reinterpret_cast<const volatile unsigned long long*>(word);
-    }
-    return static_cast<std::uint32_t>(seen);
-}
-
-// The epoch of the exchange after one of `epoch`. Rows start zeroed, as if every word carried
-// epoch 0, so after 2^32 - 1 exchanges the count goes on at 2: a word nobody stored never matches,
-// and the parity, the row's slot, still alternates.
-__device__ __forceinline__ std::uint32_t next_words_epoch(std::uint32_t epoch) {
-    return epoch == 0xFFFFFFFFU ? 2U : epoch + 1U;
 }
 
 // One rank's words exchange: stores its words into every row of `targets` (its own host row, or
@@ -386,15 +357,7 @@ __global__ void tensor_parallel_words_kernel(WordsArgs a) {
             if (r != a.rank) { (void)await_word(a.sources[r] + base, epoch, begun); }
         }
     }
-    // Every block read the count before it finished, so the last one to finish advances it.
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        __threadfence();
-        if (atomicAdd(a.epoch + 1, 1U) + 1U == gridDim.x) {
-            a.epoch[1] = 0;
-            a.epoch[0] = epoch;
-        }
-    }
+    finish_words(a.epoch, epoch);
 }
 
 // The blocks of a scatter-flags kernel, at every size: on four RTX 5060 Ti without peer access
@@ -461,9 +424,9 @@ __device__ __forceinline__ void await_flags(unsigned char* const* areas, std::in
             // (41.0-41.9 us at 80 KiB against 42.5-43.0 without the pause).
             core::device_poll_pause(200);
             if ((++spins & 1023U) == 0 &&
-                words_clock() - begun > TensorParallelExchange::kWordsTimeoutNs) {
+                words_clock() - begun > kWordsTimeoutNs) {
                 printf("ninfer: a tensor-parallel exchange waited %llu s for epoch %u\n",
-                       TensorParallelExchange::kWordsTimeoutNs / 1'000'000'000ULL, epoch);
+                       kWordsTimeoutNs / 1'000'000'000ULL, epoch);
                 __trap();
             }
         }
@@ -619,15 +582,7 @@ __global__ void tensor_parallel_scatter_flags_kernel(ScatterFlagsArgs a) {
         block_fetch<kSize>(static_cast<unsigned char*>(a.out),
                            flags_finished_row(a.areas[o], a.row, slot), from, to, a.vector);
     }
-    // As in the words kernel: the last block to finish advances the count.
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        __threadfence();
-        if (atomicAdd(a.epoch + 1, 1U) + 1U == gridDim.x) {
-            a.epoch[1] = 0;
-            a.epoch[0] = epoch;
-        }
-    }
+    finish_words(a.epoch, epoch);
 }
 
 // The most blocks of a peer scatter-flags kernel: its stores and reads cross the links from as
@@ -701,9 +656,9 @@ __device__ __forceinline__ void await_peer_flags(unsigned char* area, std::int64
         const unsigned long long begun = words_clock();
         for (std::uint32_t spins = 0; *flag != epoch;) {
             if ((++spins & 1023U) == 0 &&
-                words_clock() - begun > TensorParallelExchange::kWordsTimeoutNs) {
+                words_clock() - begun > kWordsTimeoutNs) {
                 printf("ninfer: a tensor-parallel exchange waited %llu s for epoch %u\n",
-                       TensorParallelExchange::kWordsTimeoutNs / 1'000'000'000ULL, epoch);
+                       kWordsTimeoutNs / 1'000'000'000ULL, epoch);
                 __trap();
             }
         }
@@ -831,15 +786,7 @@ __global__ void tensor_parallel_peer_flags_kernel(PeerFlagsArgs a) {
                                from, to, a.vector);
         }
     }
-    // As in the words kernel: the last block to finish advances the count.
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        __threadfence();
-        if (atomicAdd(a.epoch + 1, 1U) + 1U == gridDim.x) {
-            a.epoch[1] = 0;
-            a.epoch[0] = epoch;
-        }
-    }
+    finish_words(a.epoch, epoch);
 }
 
 // Values [begin, end).

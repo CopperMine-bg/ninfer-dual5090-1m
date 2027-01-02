@@ -51,10 +51,13 @@ DividedHead::DividedHead(const DeviceContext& device, const Weight& head, std::i
             rank.piece.qdata = rows_begin;
             rank.own         = DeviceBuffer(std::size_t(columns) * count * 2);
         } else {
-            rank.storage = DeviceBuffer(count * std::uint64_t(row_bytes));
+            // The vector kernels read words past the last row, as from the loader's row tail.
+            constexpr std::size_t tail = 512;
+            const std::size_t bytes    = count * std::uint64_t(row_bytes);
+            rank.storage               = DeviceBuffer(bytes + tail);
+            CUDA_CHECK(cudaMemset(static_cast<std::byte*>(rank.storage.p) + bytes, 0, tail));
             CUDA_CHECK(ninfer::copy_between_devices_and_wait(
-                rank.storage.p, device.rank(r).device, rows_begin, device.rank(0).device,
-                count * std::uint64_t(row_bytes)));
+                rank.storage.p, device.rank(r).device, rows_begin, device.rank(0).device, bytes));
             rank.piece.qdata = rank.storage.p;
         }
         rank.piece.payload = rank.piece.qdata;

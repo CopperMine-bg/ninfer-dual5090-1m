@@ -672,6 +672,13 @@ GPU holds the other weights, the context and the head. It routes each call and s
 of their pairs. The first GPU combines a token's ten rows in the order one GPU uses, so the answers
 are those of one GPU, bit for bit. The start log names each GPU's experts.
 
+Where the other GPUs have room, they also multiply part of the largest dense matrices in the calls
+of one request, or of two of equal width, of up to 16 tokens: the output head, the draft head in
+GGUF blocks, and the query, key, value and gate projections of the gated delta product layers. Each
+GPU computes a range of a matrix's output rows with the kernels one GPU uses, so the answers stay
+those of one GPU, bit for bit. Longer calls, those of more requests and those without CUDA
+graphs use the first GPU's whole matrices.
+
 With host or disk experts the other GPUs also take weights that the first one has no room for: the
 output matrix, then the dense MLPs, then the shared experts, as many as it must give away. A call's
 rows go to the GPU that holds the matrices and its products come back. On GPUs of one model the
@@ -733,6 +740,27 @@ answers (128 new tokens, one run each):
 |---|---:|---:|
 | default (even) | 152.7 | 139.9 |
 | `1,4` | 155.6 | 150.5 |
+
+Two RTX A5000 cards at 230 W on PCIe gen4 x16 with peer access, experts in RAM, six greedy answers
+of 400 tokens, the harmonic mean of their decode speeds, one run each, 2027-01-02:
+
+| GPUs | Dense matrices | Decode tok/s | Two MTP drafts, tok/s |
+|---:|---|---:|---:|
+| 1 | on it | 76.5 | 101.3 |
+| 2 | on the first | 79.1 | 117.8 |
+| 2 | divided | 102.7 | 144.6 |
+
+Two RTX A40 cards at 300 W on PCIe gen4 x16 with peer access hold every expert; the same prompts:
+
+| Dense matrices | Decode tok/s | Two MTP drafts, tok/s |
+|---|---:|---:|
+| on the first | 90.1 | 134.5 |
+| divided | 100.7 | 145.4 |
+
+The answers over two cards are the same with the matrices divided and on the first. They are those of
+one card whose prompt runs in the same steps (`--expert-dma-share 1`, which leaves the CPU no
+experts). One card that shares its misses with the CPU splits a prompt of up to 128 tokens into other
+steps, so its later digits, and after a while its words, differ.
 
 ## Pipeline stages
 
