@@ -13,6 +13,9 @@
 
 namespace ninfer::models::whisper {
 
+// The frames that an output of either convolution reads.
+inline constexpr std::int32_t kKernel = 3;
+
 // Matrices are row-major [out,in], a convolution [out,in,kernel], the positions [position,hidden].
 struct CpuWeights {
     struct Layer {

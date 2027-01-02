@@ -6,8 +6,8 @@
 namespace desktop {
 namespace {
 string missingTower(const string& key) {
-    return t(key == "audio" ? "В этой модели нет модуля обработки звука."
-                            : "В этой модели нет модуля обработки изображений.");
+    return key == "audio" ? "В этой модели нет модуля обработки звука."
+                          : "В этой модели нет модуля обработки изображений.";
 }
 
 const Strings pages                   = {"Запуск сервера", "Изменения",   "Каталог моделей",
@@ -440,7 +440,7 @@ void App::row(const Option& o, bool first, bool last) {
         else if (o.kind == "unsupported")
             original = t("Обновите приложение");
         else if (noTower)
-            original = missingTower(k);
+            original = t(missingTower(k));
         else if (disabled)
             original = t("Параметр несовместим с моделью.");
         scene.text(left + 17 + shift, y + 51, x - left - 24 - shift,
@@ -453,7 +453,7 @@ void App::row(const Option& o, bool first, bool last) {
         bool showDefault = changed || inherited || (over && !unavailable);
         if (pinned) original = t("Закреплено") + "   ·   " + pretty(base);
         if (k == "host" && value != "127.0.0.1") desc = t("Адрес сервера");
-        if (noTower) desc = missingTower(k);
+        if (noTower) desc = t(missingTower(k));
         if (problem) {
             desc        = original;
             showDefault = false;
