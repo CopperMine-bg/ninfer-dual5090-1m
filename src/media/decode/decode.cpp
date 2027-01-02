@@ -1,12 +1,9 @@
 #include "media/decode/decode.h"
 #include "media/decode/png_decode.h"
+#include "media/decode/stream_decoder.h"
 
 extern "C" {
-#include <libavcodec/avcodec.h>
-#include <libavformat/avformat.h>
 #include <libavutil/display.h>
-#include <libavutil/error.h>
-#include <libavutil/frame.h>
 #include <libavutil/imgutils.h>
 #include <libavutil/log.h>
 #include <libavutil/opt.h>
@@ -36,24 +33,6 @@ extern "C" {
 
 namespace ninfer::media::decode {
 namespace {
-
-std::string av_error(int code) {
-    std::array<char, AV_ERROR_MAX_STRING_SIZE> text{};
-    av_strerror(code, text.data(), text.size());
-    return text.data();
-}
-
-[[noreturn]] void throw_invalid_media(std::string message) {
-    throw Error(ErrorKind::InvalidInput, std::move(message));
-}
-
-void validate_input(std::span<const std::uint8_t> bytes, const Policy& policy) {
-    if (policy.max_bytes == 0) { throw std::invalid_argument("media byte limit must be positive"); }
-    if (bytes.empty()) { throw_invalid_media("media bytes are empty"); }
-    if (bytes.size() > policy.max_bytes) {
-        throw Error(ErrorKind::BudgetExceeded, "media bytes exceed byte limit");
-    }
-}
 
 // The orientation (1 to 8) of the TIFF block an Exif payload holds, 1 without one.
 int tiff_orientation(std::span<const std::uint8_t> tiff) {
@@ -204,22 +183,6 @@ Image oriented(Image image, int orientation) {
         }
     }
     return rotated;
-}
-
-struct BufferCursor {
-    const std::uint8_t* data = nullptr;
-    std::size_t size         = 0;
-    std::size_t offset       = 0;
-};
-
-int read_packet(void* opaque, std::uint8_t* output, int size) {
-    auto& cursor = *static_cast<BufferCursor*>(opaque);
-    if (cursor.offset == cursor.size) { return AVERROR_EOF; }
-    const std::size_t amount =
-        std::min<std::size_t>(static_cast<std::size_t>(size), cursor.size - cursor.offset);
-    std::memcpy(output, cursor.data + cursor.offset, amount);
-    cursor.offset += amount;
-    return static_cast<int>(amount);
 }
 
 struct FrameDeleter {
@@ -374,175 +337,10 @@ private:
     Conversion conversion_;
 };
 
-std::int64_t seek_packet(void* opaque, std::int64_t offset, int whence) {
-    auto& cursor = *static_cast<BufferCursor*>(opaque);
-    if (whence == AVSEEK_SIZE) { return static_cast<std::int64_t>(cursor.size); }
-    const int base_kind = whence & ~AVSEEK_FORCE;
-    std::int64_t base   = 0;
-    if (base_kind == SEEK_CUR) {
-        base = static_cast<std::int64_t>(cursor.offset);
-    } else if (base_kind == SEEK_END) {
-        base = static_cast<std::int64_t>(cursor.size);
-    } else if (base_kind != SEEK_SET) {
-        return AVERROR(EINVAL);
-    }
-    if (offset < -base || base + offset < 0 ||
-        static_cast<std::uint64_t>(base + offset) > cursor.size) {
-        return AVERROR(EINVAL);
-    }
-    cursor.offset = static_cast<std::size_t>(base + offset);
-    return static_cast<std::int64_t>(cursor.offset);
-}
-
-// The demuxers a request may reach, by libavformat's names: files that hold their own pixels. The
-// Linux build has only those of cmake/NinferFFmpeg.cmake; an FFmpeg with every format also reads
-// texts that name other files or addresses (playlists, stream descriptions), which stay out.
-constexpr const char* kFormats =
-    "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,flv,asf,ogg,mpegts,mpeg,mpegvideo,m4v,h264,hevc,av1,"
-    "obu,ivf,yuv4mpegpipe,gif,apng,jpeg_pipe,jpegls_pipe,jpegxl_pipe,jpegxl_anim,j2k_pipe,png_pipe,"
-    "webp_pipe,webp_anim,bmp_pipe,tiff_pipe,ppm_pipe,pgm_pipe,pbm_pipe,pam_pipe,qoi_pipe,ico,exr_"
-    "pipe,"
-    "hdr_pipe,psd_pipe,sgi_pipe,sunrast_pipe,xbm_pipe,xpm_pipe";
-
-class Decoder {
+class Decoder : public StreamDecoder {
 public:
     Decoder(std::span<const std::uint8_t> input, std::uint64_t max_decoded_pixels)
-        : max_decoded_pixels_(max_decoded_pixels) {
-        try {
-            format_ = avformat_alloc_context();
-            if (format_ == nullptr) { throw std::bad_alloc(); }
-            cursor_              = BufferCursor{input.data(), input.size(), 0};
-            std::uint8_t* buffer = static_cast<std::uint8_t*>(av_malloc(32'768));
-            if (buffer == nullptr) { throw std::bad_alloc(); }
-            io_ =
-                avio_alloc_context(buffer, 32'768, 0, &cursor_, read_packet, nullptr, seek_packet);
-            if (io_ == nullptr) {
-                av_free(buffer);
-                throw std::bad_alloc();
-            }
-            format_->pb = io_;
-            format_->flags |= AVFMT_FLAG_CUSTOM_IO;
-            // No protocol is allowed either: a listed format opens nothing beside these bytes.
-            format_->format_whitelist   = av_strdup(kFormats);
-            format_->protocol_whitelist = av_strdup("");
-            if (format_->format_whitelist == nullptr || format_->protocol_whitelist == nullptr) {
-                throw std::bad_alloc();
-            }
-            AVFormatContext* raw = format_;
-            int rc               = avformat_open_input(&raw, nullptr, nullptr, nullptr);
-            format_              = raw;
-            if (rc < 0) { throw_invalid_media("failed to open media: " + av_error(rc)); }
-            if ((rc = avformat_find_stream_info(format_, nullptr)) < 0) {
-                throw_invalid_media("failed to inspect media: " + av_error(rc));
-            }
-            stream_index_ = av_find_best_stream(format_, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
-            if (stream_index_ < 0) { throw_invalid_media("media has no decodable video stream"); }
-            stream_              = format_->streams[stream_index_];
-            const AVCodec* codec = avcodec_find_decoder(stream_->codecpar->codec_id);
-            if (codec == nullptr) { throw_invalid_media("media codec is not supported"); }
-            codec_ = avcodec_alloc_context3(codec);
-            if (codec_ == nullptr) { throw std::bad_alloc(); }
-            if ((rc = avcodec_parameters_to_context(codec_, stream_->codecpar)) < 0 ||
-                (rc = avcodec_open2(codec_, codec, nullptr)) < 0) {
-                throw_invalid_media("failed to open media codec: " + av_error(rc));
-            }
-            packet_ = av_packet_alloc();
-            frame_  = av_frame_alloc();
-            if (packet_ == nullptr || frame_ == nullptr) { throw std::bad_alloc(); }
-        } catch (...) {
-            cleanup();
-            throw;
-        }
-    }
-
-    ~Decoder() { cleanup(); }
-
-    Decoder(const Decoder&)            = delete;
-    Decoder& operator=(const Decoder&) = delete;
-
-    [[nodiscard]] AVStream* stream() const noexcept { return stream_; }
-
-    [[nodiscard]] double duration_seconds() const noexcept {
-        if (stream_->duration > 0) {
-            return static_cast<double>(stream_->duration) * av_q2d(stream_->time_base);
-        }
-        if (format_->duration > 0) { return static_cast<double>(format_->duration) / AV_TIME_BASE; }
-        return 0.0;
-    }
-
-    // Whether the container displays other frames than it stores: a clip cut without encoding it
-    // again keeps the frames from the key frame before the cut and hides them by its edit list.
-    [[nodiscard]] bool edited() const noexcept {
-        const int entries = avformat_index_get_entries_count(stream_);
-        if (entries <= 0) { return false; }
-        if (entries != stream_->nb_frames) { return true; }
-        for (int i = 0; i < entries; ++i) {
-            const AVIndexEntry* entry = avformat_index_get_entry(stream_, i);
-            if (entry != nullptr && (entry->flags & AVINDEX_DISCARD_FRAME) != 0) { return true; }
-        }
-        return false;
-    }
-
-    // Reads the media to its end and calls back for each packet of a displayed frame.
-    template <typename Callback>
-    void displayed_packets(Callback&& callback) {
-        while (true) {
-            const int rc = av_read_frame(format_, packet_);
-            if (rc == AVERROR_EOF) { return; }
-            if (rc < 0) { throw_invalid_media("failed while reading media: " + av_error(rc)); }
-            const bool displayed = packet_->stream_index == stream_index_ &&
-                                   (packet_->flags & AV_PKT_FLAG_DISCARD) == 0;
-            av_packet_unref(packet_);
-            if (displayed) { callback(); }
-        }
-    }
-
-    template <typename Callback>
-    void frames(Callback&& callback) {
-        int index    = 0;
-        auto receive = [&] {
-            while (true) {
-                const int rc = avcodec_receive_frame(codec_, frame_);
-                if (rc == AVERROR(EAGAIN) || rc == AVERROR_EOF) { return true; }
-                if (rc < 0) {
-                    throw_invalid_media("failed to decode media frame: " + av_error(rc));
-                }
-                if (frame_->crop_top != 0 || frame_->crop_bottom != 0 || frame_->crop_left != 0 ||
-                    frame_->crop_right != 0) {
-                    const int crop = av_frame_apply_cropping(frame_, 0);
-                    if (crop < 0) {
-                        throw_invalid_media("failed to apply media display crop: " +
-                                            av_error(crop));
-                    }
-                }
-                const bool keep_decoding = callback(index++, frame_);
-                av_frame_unref(frame_);
-                if (!keep_decoding) { return false; }
-            }
-        };
-        while (true) {
-            const int rc = av_read_frame(format_, packet_);
-            if (rc == AVERROR_EOF) { break; }
-            if (rc < 0) { throw_invalid_media("failed while reading media: " + av_error(rc)); }
-            if (packet_->stream_index == stream_index_) {
-                const int send = avcodec_send_packet(codec_, packet_);
-                if (send < 0 && send != AVERROR(EAGAIN)) {
-                    av_packet_unref(packet_);
-                    throw_invalid_media("failed to submit media packet: " + av_error(send));
-                }
-                if (!receive()) {
-                    av_packet_unref(packet_);
-                    return;
-                }
-            }
-            av_packet_unref(packet_);
-        }
-        const int flush = avcodec_send_packet(codec_, nullptr);
-        if (flush < 0 && flush != AVERROR_EOF) {
-            throw_invalid_media("failed to flush media decoder: " + av_error(flush));
-        }
-        (void)receive();
-    }
+        : StreamDecoder(input, AVMEDIA_TYPE_VIDEO), max_decoded_pixels_(max_decoded_pixels) {}
 
     // The frame as upright RGB, a transparent one over white: the color that a file stores under
     // its clear pixels is none of the picture. png_decode.cpp does the same.
@@ -593,27 +391,7 @@ public:
     }
 
 private:
-    void cleanup() noexcept {
-        av_frame_free(&frame_);
-        av_packet_free(&packet_);
-        avcodec_free_context(&codec_);
-        if (format_ != nullptr) { avformat_close_input(&format_); }
-        if (io_ != nullptr) {
-            // The buffer is the caller's to free, and may not be the one that it allocated.
-            av_freep(&io_->buffer);
-            avio_context_free(&io_);
-        }
-    }
-
-    AVFormatContext* format_ = nullptr;
-    AVIOContext* io_         = nullptr;
-    AVCodecContext* codec_   = nullptr;
-    AVPacket* packet_        = nullptr;
-    AVFrame* frame_          = nullptr;
-    AVStream* stream_        = nullptr;
     RgbConverter colors_;
-    BufferCursor cursor_;
-    int stream_index_                 = -1;
     std::uint64_t max_decoded_pixels_ = 0;
 };
 

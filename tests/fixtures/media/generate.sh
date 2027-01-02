@@ -2,7 +2,8 @@
 set -euo pipefail
 
 # Writes the media fixtures that tests/test_media_decode.cpp decodes. Needs python3 and an FFmpeg
-# with the encoders named below (libx264, libx265, libaom-av1, libvpx, libwebp, libopus); FFMPEG
+# with the encoders named below (libx264, libx265, libaom-av1, libvpx, libwebp, libopus, libvorbis,
+# libmp3lame, libopencore_amrnb); FFMPEG
 # names another ffmpeg executable. The test checks the decoded pixels against the colors written
 # here, not against this encoder's output.
 #
@@ -12,6 +13,10 @@ set -euo pipefail
 #   trimmed:   frames 3 to 5 of the clip, cut without encoding it again
 #   stripes:   one 31x23 image of stripes 3 pixels wide, red and blue above, green and magenta below
 #   gray:      one 64x48 luma plane, black (16) on its left half and white (235) on its right
+#   tone:      half a second of two channels at 24 kHz, a sine of 300 Hz at 0.5 in the left and one
+#              of 1200 Hz at 0.25 in the right (the test computes their mean)
+#   seconds:   three pictures a second apart over 2.5 s of sound
+#   late:      the clip with a track of the tone that starts 0.5 s after its first picture
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 ffmpeg=("${FFMPEG:-ffmpeg}" -hide_banner -loglevel error -y)
@@ -31,6 +36,12 @@ elif kind == 'pixels':
                      1, 2, 3, 250, 251, 252, 7, 8, 9, 200, 150, 100]))
 elif kind == 'gray':
     out.write(bytes([16] * 32 + [235] * 32) * 48)
+elif kind == 'tone':
+    import math, struct
+    for n in range(12000):
+        left = 0.5 * math.sin(2 * math.pi * 300 * n / 24000)
+        right = 0.25 * math.sin(2 * math.pi * 1200 * n / 24000)
+        out.write(struct.pack('<2f', left, right))
 elif kind == 'stripes':
     stripes = [(220, 30, 30), (30, 30, 220), (30, 190, 30), (210, 40, 210)]
     for y in range(23):
@@ -85,3 +96,32 @@ raw stripes | "${ffmpeg[@]}" "${stripes[@]}" -c:v mjpeg -q:v 2 -pix_fmt yuvj420p
 raw clip | "${ffmpeg[@]}" "${clip[@]}" -c:v mjpeg -q:v 4 -pix_fmt yuvj420p "${bitexact[@]}" mjpeg.avi
 raw clip | "${ffmpeg[@]}" "${clip[@]}" -c:v ffv1 -pix_fmt yuv420p "${bitexact[@]}" ffv1.mkv
 raw pixels | "${ffmpeg[@]}" "${pixels[@]}" -c:v tiff "${bitexact[@]}" pixels.tiff
+
+# Sound: each listed container and codec.
+sound=(-f f32le -ar 24000 -ac 2 -i -)
+raw tone > tone.f32
+encode() { local out=$1; shift; "${ffmpeg[@]}" "${sound[@]}" "$@" "${bitexact[@]}" "$out" < tone.f32; }
+encode tone-s16.wav -c:a pcm_s16le
+encode tone-s24.wav -c:a pcm_s24le
+encode tone-f32.wav -c:a pcm_f32le
+encode tone-u8.wav -c:a pcm_u8
+encode tone-alaw.wav -c:a pcm_alaw
+encode tone-mulaw.au -c:a pcm_mulaw
+encode tone-s16be.aiff -c:a pcm_s16be
+encode tone-alac.m4a -c:a alac
+encode tone.caf -c:a pcm_s16be
+encode tone.w64 -c:a pcm_s16le
+encode tone.flac -c:a flac
+encode tone.mp3 -c:a libmp3lame -b:a 128k
+encode tone.aac -c:a aac -b:a 128k
+encode tone.m4a -c:a aac -b:a 128k
+encode tone-vorbis.ogg -c:a libvorbis -q:a 6
+encode tone-opus.ogg -c:a libopus -b:a 128k
+encode tone-opus.webm -c:a libopus -b:a 128k
+encode tone.amr -ar 8000 -ac 1 -c:a libopencore_amrnb -b:a 12.2k
+"${ffmpeg[@]}" -i mpeg4.mp4 -itsoffset 0.5 -i tone.m4a -map 0:v -map 1:a -c copy "${bitexact[@]}" late.mp4
+"${ffmpeg[@]}" -f lavfi -i testsrc=size=64x48:rate=1:duration=3 -f lavfi -i sine=440:duration=2.5 \
+    -c:v libx264 -pix_fmt yuv420p -c:a aac -b:a 32k "${bitexact[@]}" seconds.mp4
+# Outside the list: a codec in a listed container.
+encode tone-adpcm.wav -c:a adpcm_ms
+rm tone.f32

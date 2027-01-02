@@ -293,7 +293,7 @@ jobs:
           Expand-Archive -Path "$deps\ffmpeg.zip" -DestinationPath $deps
           $ffmpeg = Get-ChildItem -Path $deps -Directory -Filter 'ffmpeg-*' | Select-Object -First 1
           Copy-Item -Recurse -Path "$($ffmpeg.FullName)\include", "$($ffmpeg.FullName)\lib" -Destination $tree
-          foreach ($lib in 'avformat', 'avcodec', 'avutil', 'swscale') {
+          foreach ($lib in 'avformat', 'avcodec', 'avutil', 'swscale', 'swresample') {
             if (-not (Test-Path -LiteralPath "$tree\lib\$lib.lib")) { New-Item -ItemType File -Path "$tree\lib\$lib.lib" | Out-Null }
           }
           & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install --classic zlib:x64-windows zstd:x64-windows

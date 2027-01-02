@@ -111,7 +111,7 @@ def classify(paths):
         # CI compiles developer tools, benchmarks and test targets in addition to release products.
         ci_source = path.startswith(('tests/', 'bench/', 'tools/')) and path.endswith(COMPILED_INPUTS)
         result['native'] |= product
-        # tests/test_media_decode.cpp decodes the media fixtures.
+        # tests/test_media_decode.cpp and test_media_sound.cpp decode the media fixtures.
         result['changed'] |= product or ci_source or path.startswith('tests/fixtures/media/')
         host = product or ci_source or path == 'scripts/check-host-compile.py'
         result['host'] |= host
