@@ -255,10 +255,38 @@ memory of the model without the adapter, and the adapter cannot be switched off 
   result.
 - The converter stops without an artifact when the adapter updates a tensor the conversion never
   read: one of a component left out of `--components`, or one the recipe takes from another source,
-  such as a GGUF or an NVFP4 checkpoint given with `--source`.
+  such as a GGUF or an NVFP4 checkpoint given with `--source`. A Qwen4 or Flash-Next GGUF takes the
+  updated matrices [as an edit](#edit-a-gguf-of-qwen4-or-flash-next).
 
 The server's [`--lora`](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#lora-adapters-and-control-vectors) is another mechanism: a
 llama.cpp adapter that removes one direction from the residual, scaled per request.
+
+## Edit a GGUF of Qwen4 or Flash-Next
+
+With `qwen3_8_flash_next_gguf`, `--source edit=FILE` names a safetensors file with matrices of the
+checkpoint that replace the GGUF's. `--source lora=DIR` then merges into those matrices. The file
+holds the output head (`lm_head.weight`) or a text block's outputs (`self_attn.o_proj.weight`,
+`linear_attn.out_proj.weight`, `mlp.shared_expert.down_proj.weight`) under the checkpoint's names,
+the full ones of the release (`model.language_model.layers.16.…`). `fetch_tensors` reads them from
+Hugging Face without the rest of the shards:
+
+```bash
+python3 -m tools.convert.fetch_tensors Agnes-AI/Agnes-3.1-Flash \
+  --revision 1dee682a8f3fd044fe6fc58c4306cb39124db1e5 \
+  --match lm_head.weight --out models/agnes-head.safetensors
+
+python3 -m tools.convert --model models/Agnes-3.1-Flash \
+  --recipe qwen3_8_flash_next_gguf --components text,vision,mtp \
+  --source gguf=MODEL.gguf --source vision=MMPROJ.gguf --source ngram=TABLE.ninfer \
+  --source edit=models/agnes-head.safetensors --source lora=ADAPTER/peft \
+  --device cpu --proposal --out models/edited.ninfer
+```
+
+- A replaced matrix is stored in ggml Q8_0 blocks. An output head that the GGUF holds in fewer than
+  8 bits becomes Q6, and the `--proposal` head comes from the edited one.
+- Every other matrix keeps the GGUF's blocks.
+- An edited checkpoint (an abliterated one, for example) works the same way: fetch the matrices it
+  changed.
 
 ## Write a conversion method
 
