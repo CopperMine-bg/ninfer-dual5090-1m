@@ -32,7 +32,8 @@
 // bytes of one a slot holds, or of the coldest one outside the cache, and one that the CPU reads from
 // the files is read there. So each expert of the two memories is in one of them, and a later miss on
 // it reads pinned memory. An expert leaves ahead of the misses that need its slot, beside the next
-// pass. The draft may run while a round ends, so the MTP block's experts stay out of this.
+// pass. The draft may run while a round ends, so the MTP block's experts stay out of this. So does a
+// pinned expert that several layers read (an artifact may store repeated blocks once).
 //
 // An expert may live in device memory for good (ExpertBank::fixed: TernaryNet's experts whose gate
 // and up are P5_1, beside a layer's T3_2 ones). It counts as cached and takes no slot. The other
@@ -358,6 +359,7 @@ private:
     std::vector<cudaStream_t> back_; // by rank: the copies to host memory
     std::vector<Leaving> leaving_, keeping_;
     std::vector<std::vector<std::uint32_t>> group_; // [layer][expert]: who can take whose place
+    std::vector<std::vector<unsigned char>> shared_; // [layer][expert]: another layer reads its place
     // By group: experts in slots whose places may go, the last admitted last, and places without an
     // expert. entered_: admitted since the last adapt, whose copies may still read their places.
     std::vector<std::vector<std::pair<std::uint32_t, std::int32_t>>> givers_;

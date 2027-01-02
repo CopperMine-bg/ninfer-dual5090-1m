@@ -805,10 +805,11 @@ void located(DeviceContext& device) {
 
 // A pinned block that holds a third of the experts: with the exchange the slots and the block hold
 // different ones, and both hold what the files do. The misses' part is played here: a miss enters a
-// slot, or the CPU reads it. The block ends inside expert kPartly. Returns how many misses only the
-// files could serve.
-int exchange_passes(DeviceContext& device, bool exchanged, bool lent) {
-    constexpr int kPartly = 4;
+// slot, or the CPU reads it. Both layers read the first kShared experts of the last `shared` banks
+// from the same bytes, as in an artifact that stores repeated blocks once. The block ends inside
+// expert kPartly. Returns how many misses only the files could serve.
+int exchange_passes(DeviceContext& device, bool exchanged, bool lent, int shared = 0) {
+    constexpr int kShared = 21, kPartly = 4;
     const auto path = std::filesystem::current_path() /
                       ("ninfer_expert_exchange_" + std::to_string(std::random_device{}()) + ".experts");
     struct Remove {
@@ -824,6 +825,10 @@ int exchange_passes(DeviceContext& device, bool exchanged, bool lent) {
         *to = Bank(bytes, model.random);
     }
     Bank* banks[2][3] = {{&model.g0, &model.u0, &model.d0}, {&model.g1, &model.u1, &model.d1}};
+    for (int k = 3 - shared; k < 3; ++k) {
+        std::memcpy(banks[1][k]->host->data(), banks[0][k]->host->data(),
+                    std::size_t(kShared * banks[0][k]->bytes));
+    }
     std::vector<std::vector<std::uint8_t>> bytes; // [layer * 3 + k]: what the files hold
     {
         std::ofstream file(path, std::ios::binary);
@@ -839,11 +844,20 @@ int exchange_passes(DeviceContext& device, bool exchanged, bool lent) {
     }
     for (auto& layer : banks) {
         for (int k = 0; k < 2; ++k) {
-            Bank& bank                   = *layer[k];
+            Bank& bank = *layer[k];
             bank.homes[kPartly]          = bank.pointers[kPartly];
             bank.located[kPartly].pinned = static_cast<const std::byte*>(bank.pointers[kPartly]);
             bank.table.copy_from_host(bank.homes.data(), bank.homes.size() * sizeof(void*));
         }
+    }
+    for (int k = 3 - shared; k < 3; ++k) {
+        Bank& first = *banks[0][k];
+        Bank& again = *banks[1][k];
+        for (int e = 0; e < kShared; e += 3) {
+            again.pointers[std::size_t(e)] = again.homes[std::size_t(e)] = first.pointers[std::size_t(e)];
+            again.located[std::size_t(e)].pinned = first.located[std::size_t(e)].pinned;
+        }
+        again.table.copy_from_host(again.homes.data(), again.homes.size() * sizeof(void*));
     }
     const std::vector<std::filesystem::path> paths{path};
     ExpertFiles files(device, paths, {});
@@ -969,7 +983,12 @@ int exchange_passes(DeviceContext& device, bool exchanged, bool lent) {
         held = check("the end");
     }
     const auto stats = cache.stats();
-    std::cout << "experts exchanged=" << exchanged << " lent=" << lent << " files=" << from_files
+    for (int e = 0; shared != 0 && e < kShared; e += 3) {
+        require(pinned(0, e, "shared") && pinned(1, e, "shared"),
+                "an expert that two layers read keeps its place");
+    }
+    std::cout << "experts exchanged=" << exchanged << " lent=" << lent << " shared=" << shared
+              << " files=" << from_files
               << " returned=" << stats.returned << " kept=" << stats.kept << " pinned=" << held << '\n';
     require(held == 44, "the pinned block keeps its experts");
     require(exchanged == (stats.returned != 0) && exchanged == (stats.kept != 0),
@@ -983,6 +1002,7 @@ void exchanged(DeviceContext& device) {
         const int apart = exchange_passes(device, false, lent);
         const int both  = exchange_passes(device, true, lent);
         require(4 * both < 3 * apart, "the exchange spares more than a quarter of the reads");
+        for (const int shared : {1, 3}) { exchange_passes(device, true, lent, shared); }
     }
 }
 

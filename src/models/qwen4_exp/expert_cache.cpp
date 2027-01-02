@@ -838,6 +838,22 @@ void ExpertCache::exchange() {
             of[e]          = groups.try_emplace(key, std::uint32_t(groups.size())).first->second;
         }
     }
+    // Layers that an artifact stores once read one pinned place each expert, which stays theirs: in
+    // the slot of one layer, the expert may still miss in another. They may share one bank alone.
+    std::map<const void*, std::pair<std::size_t, std::size_t>> readers;
+    for (const Layer& layer : layers_) { shared_.emplace_back(layer.experts(), 0); }
+    for (std::size_t index = 0; index < layers_.size(); ++index) {
+        const Layer& layer = layers_[index];
+        for (int k = 0; k < 3; ++k) {
+            const auto& located = layer.bank(k).located;
+            for (std::size_t e = 0; e < located.size(); ++e) {
+                if (located[e].pinned == nullptr) { continue; }
+                const auto reader = std::pair{index, e};
+                const auto first  = readers.try_emplace(located[e].pinned, reader).first->second;
+                if (first != reader) { shared_[first.first][first.second] = shared_[index][e] = 1; }
+            }
+        }
+    }
     tier_->group_places(group_);
     givers_.resize(groups.size());
     spare_places_.resize(groups.size());
@@ -850,7 +866,7 @@ void ExpertCache::exchange() {
             // Every miss on an expert in the files brings it to one of the two memories, so the files
             // hold the coldest: a round that weighed their reads would bring those back.
             if (in_files(layer, e)) { tier_->weigh(index, e, 1.0F); }
-            tier_->keep(index, e, in_place(layer, e));
+            tier_->keep(index, e, in_place(layer, e) && !shared_[index][std::size_t(e)]);
             offer(index, e);
         }
     }
@@ -898,7 +914,9 @@ bool ExpertCache::gives(std::size_t index, std::int32_t expert) const {
     const Layer& layer = layers_[index];
     const auto e       = std::size_t(expert);
     const auto slot    = layer.slot_of[e];
-    if (index == mtp_ || slot < 0 || layer.pending[e] || layer.fresh[e]) { return false; }
+    if (index == mtp_ || slot < 0 || layer.pending[e] || layer.fresh[e] || shared_[index][e]) {
+        return false;
+    }
     if (std::uint32_t(slot) >= layer.lent_first && std::uint32_t(slot) < layer.lent_end()) { return false; }
     return in_place(layer, expert);
 }
