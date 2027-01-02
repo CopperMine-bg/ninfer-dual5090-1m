@@ -13,6 +13,7 @@ import sys
 from collections.abc import Mapping
 
 from tools.artifact.cli import add_artifact_version
+from tools.artifact.reader import Artifact
 
 from .official_recipes import RECIPES
 from .pipeline import convert, describe
@@ -117,6 +118,8 @@ def usable_cpus(
 
 
 def _open_named_source(name: str, path: Path, block_sources: frozenset[str]):
+    if name == "ngram" and path.suffix == ".ninfer":
+        return Artifact(path)
     if path.suffix == ".gguf":
         # The ternary and GGUF block recipes read their block formats themselves, without gguf-py.
         if name in block_sources:
@@ -246,7 +249,8 @@ def main(argv=None):
         help="named source such as quantized, dflash, dflash2, mtp (replaces the base MTP head) or "
         "loop (a loop adapter's safetensors, its metadata in the .json of the same name); "
         "lora=DIR, a PEFT LoRA adapter merged into the weights of --model while they convert "
-        "(the Qwen3.5 core, Qwen3.8-Flash-Next and Qwen4); "
+        "(the Qwen3.5 core, Qwen3.8-Flash-Next and Qwen4); edit=FILE, a safetensors file of the "
+        "release's matrices that replace a Qwen4 or Flash-Next GGUF's, with lora= merged into them; "
         "for Qwen3.8-Flash-Next pack=FOLDER, an Edge0 release folder, whose skeleton, n-gram table "
         "and MTP block are the defaults of gguf, ngram and mtp; for Hy4-Flash experts=FOLDER, the "
         "routed experts of an OrbitQuant calibration in place of the GGUF's, or orbitquant=FOLDER, "
@@ -430,7 +434,12 @@ def main(argv=None):
             if architectures[0] not in {*QWEN3_5_ARCHITECTURES, *QWEN4_EXP_ARCHITECTURES}:
                 raise ValueError("--source lora merges into a Qwen3.5-core, Qwen3.8-Flash-Next or "
                                  "Qwen4 safetensors checkpoint")
-            base = adapter = stack.enter_context(LoraSource(base, paths.pop("lora")))
+            if "edit" in paths:
+                # The adapter updates the release's matrices that replace a GGUF's.
+                edit = stack.enter_context(SafetensorsSource(paths["edit"]))
+                adapter = stack.enter_context(LoraSource(edit, paths.pop("lora")))
+            else:
+                base = adapter = stack.enter_context(LoraSource(base, paths.pop("lora")))
         if args.ngram_sha256 is not None and (architectures[0] not in QWEN4_EXP_ARCHITECTURES
                                               or not qwen4_has_ple(base.config)):
             raise ValueError("--ngram-sha256 requires Qwen3.8-Flash-Next or Qwen4 MoE with PLE")
@@ -721,7 +730,10 @@ def main(argv=None):
                              "layout of it exists")
         # Flash-Next's MTP GGUF is read block by block, as its model shard is.
         block_sources = frozenset(("ternary", "gguf", "ngram") + (("mtp",) if flash_next else ()))
-        opened = {}
+        opened = {"edit": adapter} if adapter is not None and "edit" in paths else {}
+        if "edit" in paths and args.recipe != "qwen3_8_flash_next_gguf":
+            raise ValueError("--source edit replaces matrices of the GGUF that --recipe "
+                             "qwen3_8_flash_next_gguf reads")
         if "pack" in paths:
             if not flash_next:
                 raise ValueError("--source pack names an Edge0 release of Qwen3.8-Flash-Next")

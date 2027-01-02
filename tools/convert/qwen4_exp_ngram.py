@@ -12,6 +12,7 @@ import numpy as np
 import torch
 
 from tools.artifact.codecs.fp8_row import encode_fp8_row_interleaved
+from tools.artifact.reader import Artifact
 from .gguf_blocks import dequantize_q8_0, quantize_q8_0
 from .methods import fp8_row_maxabs, import_encoded
 from .quantization.fp8_row import quantize_bf16_rows
@@ -227,11 +228,29 @@ def encoded_table_digest(source: LogicalSource, *, rows_per_chunk: int = 1 << 18
     return digest.hexdigest()
 
 
+def name_table(model, table: Artifact) -> None:
+    """Describe the rows of a table artifact in a model that is stored without them."""
+    if "ngram/table" in model.parameters:
+        raise ValueError(f"{table.path}: a table artifact gives a model the name of its table; "
+                         "convert --components without ngram")
+    descriptor = model.components["ngram"]["config"]
+    stored = table.directory.components.get("ngram", {}).get("config", {})
+    different = sorted(key for key in descriptor if stored.get(key) != descriptor[key])
+    if different or not {"format", "table_sha256"} <= stored.keys():
+        raise ValueError(f"{table.path}: not a table of this model's n-gram hash "
+                         f"({', '.join(different) or 'its rows have no name'})")
+    descriptor.update(format=stored["format"], table_sha256=stored["table_sha256"])
+
+
 def configure_ngram(model, recipe, table) -> None:
-    """Select HF FP8 rows, Strata's FP8 table or a GGUF's stored rows for either text recipe."""
+    """Select HF FP8 rows, Strata's FP8 table or a GGUF's stored rows for either text recipe, or
+    name the rows of a table artifact."""
     from .qwen4_exp_gguf import configure_ngram_gguf
     from .sources.gguf import GGUFFile
 
+    if isinstance(table, Artifact):
+        name_table(model, table)
+        return
     if isinstance(table, GGUFFile) and is_strata_fp8_table(table):
         descriptor = model.components["ngram"]["config"]
         source, counter = strata_fp8_source(table, descriptor)
@@ -248,8 +267,8 @@ def configure_ngram(model, recipe, table) -> None:
         configure_ngram_gguf(model, recipe, table)
         return
     if not isinstance(table, SafetensorsSource):
-        raise ValueError("--source ngram must name an HF safetensors table or a "
-                         "GGUF")
+        raise ValueError("--source ngram must name an HF safetensors table, a GGUF or a table "
+                         "artifact")
     descriptor = model.components["ngram"]["config"]
     if any(name.endswith("ngram_embedding.weight_scale") for name in table.weight_map):
         source = nvidia_q8_ngram_source(table, descriptor)

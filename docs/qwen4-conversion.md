@@ -121,9 +121,9 @@ and to a LoRA that merges during conversion.
 
 The model mixes Chinese and English words into answers in other languages. LPFchan's
 [Multilingual Fix](https://huggingface.co/LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA) (Apache-2.0),
-made for Qwen4-35B-A3B, changes the output head alone and
-[merges during a conversion from the safetensors](https://iamwavecut.github.io/ninfer-all/docs/custom-conversion.html#merge-a-lora-adapter):
-`--source lora=` with its `peft` folder. With `qwen3_8_flash_next` it removed most of the Chinese and
+made for Qwen4-35B-A3B, changes the output head alone and merges during a conversion:
+`--source lora=` with its `peft` folder, [from the safetensors](https://iamwavecut.github.io/ninfer-all/docs/custom-conversion.html#merge-a-lora-adapter)
+or [into the head of a GGUF](https://iamwavecut.github.io/ninfer-all/docs/custom-conversion.html#edit-a-gguf-of-qwen4-or-flash-next). With `qwen3_8_flash_next` it removed most of the Chinese and
 few of the English words, and it costs perplexity (RTX 5000 Ada, 2027-01-02, temperature 0.7, top-p
 0.95, top-k 20, half of the answers with low reasoning):
 

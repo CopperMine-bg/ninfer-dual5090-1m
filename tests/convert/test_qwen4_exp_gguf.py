@@ -11,10 +11,11 @@ import numpy as np
 import pytest
 import torch
 
-from tools.convert import gguf_blocks, qwen4_exp, qwen4_exp_gguf, ternarynet
+from tools.convert import (gguf_blocks, qwen4_exp, qwen4_exp_gguf, qwen4_exp_ngram, ternarynet)
 from tools.convert.sources.gguf import (TYPE_BF16, TYPE_F32, TYPE_I32, TYPE_U27_1, TYPE_U81_1, GGUFFile,
                                         u27_1_as_q5_0, u81_1_as_q8_0, write_gguf)
 
+TYPE_Q8_0 = 8
 TYPE_Q2_0 = 42
 TYPE_IQ4_NL = 20
 
@@ -156,6 +157,18 @@ def test_the_table_artifact_stores_the_rows_and_their_digest(
         assert descriptor["rows"] == rows and descriptor["row_width"] == 160
         stored = directory.bindings["ngram/table"]["object"]
         assert hashlib.sha256(artifact.read_object(stored)).hexdigest() == expected
+        # The table artifact names the rows for a model stored without them, unread.
+        config = qwen4_exp.ngram_config(Base.config)
+        bare = SimpleNamespace(components={"ngram": {"config": dict(config)}}, parameters={})
+        qwen4_exp_ngram.configure_ngram(bare, None, artifact)
+        assert bare.components["ngram"]["config"] == config | {"format": format_name,
+                                                               "table_sha256": expected}
+        other = SimpleNamespace(
+            components={"ngram": {"config": config | {"eos_token_id": 1}}}, parameters={})
+        with pytest.raises(ValueError, match=r"n-gram hash \(eos_token_id\)"):
+            qwen4_exp_ngram.configure_ngram(other, None, artifact)
+        with pytest.raises(ValueError, match="--components without ngram"):
+            qwen4_exp_ngram.configure_ngram(model, None, artifact)
 
 
 @pytest.mark.parametrize("type_name", ["F8_E4M3", "F16", "F32"])
@@ -398,12 +411,14 @@ def _a3b_like_config():
 
 
 def _a3b_like_gguf(path, config, fused: bool, row_vectors: bool = False, extra=None,
-                   stored=lambda name, shape: None, divide=lambda values: values):
+                   stored=lambda name, shape: None, divide=lambda values: values,
+                   stored_vectors=None):
     """The model's two layers and its MTP block (block 2) in one GGUF, as Unsloth's Qwen4 releases
     store them; `fused` writes llama.cpp's concatenated matrices from the same values, and
     `row_vectors` the shared-expert gate vectors as one-row matrices (as UD-Q8_K_XL stores them).
-    `extra` adds metadata, `stored` gives a tensor's type and bytes in place of BF16 words, and
-    `divide` returns the tensors by name as the file has them."""
+    `extra` adds metadata, `stored` gives a tensor's type and bytes in place of BF16 words,
+    `divide` returns the tensors by name as the file has them, and `stored_vectors` holds Q8_0
+    bytes of direct vectors."""
 
     kv = {
         "general.architecture": "qwen4exp", "qwen4exp.block_count": 3,
@@ -448,7 +463,9 @@ def _a3b_like_gguf(path, config, fused: bool, row_vectors: bool = False, extra=N
     values = divide(values)
     tensors = []
     for name, array in values.items():
-        if name.endswith("ssm_a") or expected.get(name, (None, "matrix"))[1] == "direct":
+        if name in (stored_vectors or {}):
+            tensors.append((name, array.shape, TYPE_Q8_0, stored_vectors[name]))
+        elif name.endswith("ssm_a") or expected.get(name, (None, "matrix"))[1] == "direct":
             tensors.append((name, array.shape, qwen4_exp_gguf.TYPE_F32, array.tobytes()))
         elif (given := stored(name, array.shape)) is not None:
             tensors.append((name, array.shape, *given))
@@ -485,6 +502,165 @@ def test_shared_gate_vectors_stored_as_one_row_matrices(tmp_path):
     assert set(found[True]) == set(found[False])
     for name, expected in found[False].items():
         assert torch.equal(found[True][name], expected), name
+
+
+def test_shared_gate_vectors_stored_in_blocks(tmp_path):
+    # GSQ-RCO's builds quantize the shared expert's gate, the MTP block's too: both validators take
+    # the blocks and the parameter holds their values in BF16. Any other vector stays words.
+    config = _a3b_like_config()
+    gates = {f"blk.{block}.ffn_gate_inp_shexp.weight" for block in range(3)}
+    blocks = {name: np.random.default_rng(index).integers(0, 256, size=(1, 34), dtype=np.uint8)
+              for index, name in enumerate(sorted(gates))}
+    for value in blocks.values():
+        value[:, :2] = np.array([0.01], dtype="<f2").view(np.uint8)
+    path = tmp_path / "gates.gguf"
+    _a3b_like_gguf(path, config, False, stored=lambda name, shape: (
+        (TYPE_Q8_0, blocks[name].tobytes()) if name in gates else None))
+    with GGUFFile(path) as gguf:
+        qwen4_exp_gguf.validate(gguf, config)
+        qwen4_exp_gguf.validate_mtp(gguf, 4, config)
+        found = (qwen4_exp_gguf.text_sources(gguf, config)
+                 | qwen4_exp_gguf.mtp_sources(gguf, 4, config=config))
+        for block, name in enumerate(("text/layers/0/", "text/layers/1/", "mtp/layer/")):
+            source, encoded = found[name + "moe/shared_score"]
+            expected = torch.from_numpy(gguf_blocks.dequantize_q8_0(
+                blocks[f"blk.{block}.ffn_gate_inp_shexp.weight"]))
+            assert not encoded and source.shape == (1, 32)
+            assert torch.equal(source.values(0, 32).reshape(1, 32), expected.to(torch.bfloat16))
+    norm = bytes(2 * 34)  # the two streams' 64 values
+    _a3b_like_gguf(path, config, False, stored_vectors={"blk.0.hc_attn_norm.weight": norm})
+    with GGUFFile(path) as gguf, pytest.raises(ValueError, match="hc_attn_norm.weight is Q8_0"):
+        qwen4_exp_gguf.validate(gguf, config)
+
+
+def _edit_fixture(root):
+    """A checkpoint of the small model (its config and resources), its GGUF, an edit of four
+    matrices and a LoRA adapter of the output head and one of them."""
+    from safetensors.torch import save_file
+
+    from tests.convert.test_qwen4_exp import _tiny_config
+
+    small = _a3b_like_config() | {"linear_key_head_dim": 8, "linear_value_head_dim": 8}
+    config = _tiny_config()
+    text = config["text_config"]
+    text.update({key: small[key] for key in text if key in small})
+    text.update(indexer_kv_heads=1, ple_layer_ids=[])
+    for name in ("hf", "lora"):
+        (root / name).mkdir()
+    for name, value in {"config.json": config, "tokenizer_config.json": {},
+                        "tokenizer.json": {"model": {"vocab": {str(i): i for i in range(16)}}},
+                        "generation_config.json": {}}.items():
+        (root / "hf" / name).write_text(json.dumps(value))
+    (root / "hf" / "chat_template.jinja").write_text("{{ messages }}")
+    _a3b_like_gguf(root / "model.gguf", small, False,
+                   extra={"qwen4exp.ssm.state_size": 8, "qwen4exp.ssm.inner_size": 32})
+    generator = torch.Generator().manual_seed(4)
+    layer = "model.language_model.layers."
+    edit = {name: torch.randn(shape, generator=generator).to(torch.bfloat16) for name, shape in (
+        ("lm_head.weight", (16, 32)), (layer + "1.self_attn.o_proj.weight", (32, 32)),
+        (layer + "0.linear_attn.out_proj.weight", (32, 32)),
+        (layer + "0.mlp.shared_expert.down_proj.weight", (32, 32)))}
+    save_file(edit, root / "edit.safetensors")
+    factors = {}
+    for module, outputs in (("lm_head", 16), ("model.language_model.layers.1.self_attn.o_proj", 32)):
+        factors[f"base_model.model.{module}.lora_A.weight"] = torch.randn(2, 32, generator=generator)
+        factors[f"base_model.model.{module}.lora_B.weight"] = torch.randn(outputs, 2,
+                                                                         generator=generator)
+    save_file(factors, root / "lora" / "adapter_model.safetensors")
+    (root / "lora" / "adapter_config.json").write_text(
+        json.dumps({"peft_type": "LORA", "r": 2, "lora_alpha": 1, "bias": "none"}))
+    merged = {name: value.float() for name, value in edit.items()}
+    for module in ("lm_head", "model.language_model.layers.1.self_attn.o_proj"):
+        merged[module + ".weight"] += 0.5 * (factors[f"base_model.model.{module}.lora_B.weight"]
+                                             @ factors[f"base_model.model.{module}.lora_A.weight"])
+    return merged
+
+
+@pytest.mark.parametrize("narrow_head", [False, True])
+def test_an_edit_of_the_release_replaces_the_ggufs_matrices(tmp_path, narrow_head):
+    # The edit's matrices, with the adapter merged into them, take the place of the GGUF's; a head
+    # the GGUF holds in fewer than 8 bits becomes Q6 rows. Every other parameter stays the GGUF's.
+    from tools.convert.recipe import Recipe
+    from tools.convert.sources.lora import LoraSource
+    from tools.convert.sources.safetensors import SafetensorsSource
+
+    merged = _edit_fixture(tmp_path)
+    places = {"text/output_head": "lm_head.weight",
+              "text/layers/1/attention/output": "model.language_model.layers.1.self_attn.o_proj.weight",
+              "text/layers/0/gdn/output": "model.language_model.layers.0.linear_attn.out_proj.weight",
+              "text/layers/0/moe/shared/down":
+                  "model.language_model.layers.0.mlp.shared_expert.down_proj.weight"}
+    with (SafetensorsSource(tmp_path / "hf") as base, GGUFFile(tmp_path / "model.gguf") as gguf,
+          SafetensorsSource(tmp_path / "edit.safetensors") as edit,
+          LoraSource(edit, tmp_path / "lora") as adapter):
+        recipes = []
+        for sources in ({"gguf": gguf}, {"gguf": gguf, "edit": adapter}):
+            model = qwen4_exp.build_model(base, components=("text",))
+            recipe = Recipe(model)
+            if narrow_head and "edit" in sources:
+                formats = {name: "gguf_q5_k" for name in places}
+                assert qwen4_exp_gguf.assign_edit(recipe, model, adapter, formats) == set(places)
+                assert formats["text/output_head"] == "q6_g64_fp16"
+                head, = recipe.selections["text/output_head"]
+                assert torch.equal(head.source.rows(0, 16), merged["lm_head.weight"])
+                adapter.require_read()
+                return
+            qwen4_exp_gguf.qwen3_8_flash_next_gguf(model, recipe, sources)
+            recipes.append(recipe)
+        plain, edited = recipes
+        assert set(plain.selections) == set(edited.selections)
+        for name in plain.selections:
+            before, = plain.selections[name]
+            after, = edited.selections[name]
+            if name not in places:
+                assert (after.format, after.source.label) == (before.format, before.source.label)
+                continue
+            expected, rows = merged[places[name]], after.source.read_encoded(0, after.source.shape[0])
+            assert after.format == rows.format == "gguf_q8_0"
+            # The checkpoint's column order, not the GGUF's tiled heads.
+            assert rows.input_columns is None
+            found = torch.from_numpy(gguf_blocks.dequantize_q8_0(rows.codes.numpy()))
+            step = expected.reshape(-1, 32).abs().amax(dim=1).repeat_interleave(32) / 127
+            assert torch.all((found - expected).abs().reshape(-1) <= 0.52 * step)
+        adapter.require_read()
+
+
+@pytest.mark.parametrize("name,shape,message", [
+    ("model.language_model.layers.0.mlp.gate.weight", (4, 32), "is not lm_head.weight or a text block's"),
+    ("model.language_model.layers.2.self_attn.o_proj.weight", (32, 32), "is not lm_head.weight"),
+    ("model.language_model.layers.0.self_attn.o_proj.weight", (32, 32), "has no place in this model"),
+])
+def test_an_edit_outside_the_models_outputs_is_refused(tmp_path, name, shape, message):
+    from safetensors.torch import save_file
+
+    from tools.convert.__main__ import main
+
+    _edit_fixture(tmp_path)
+    save_file({name: torch.zeros(shape)}, tmp_path / "other.safetensors")
+    with pytest.raises(ValueError, match=message):
+        main(["--model", str(tmp_path / "hf"), "--recipe", "qwen3_8_flash_next_gguf",
+              "--components", "text", "--source", f"gguf={tmp_path / 'model.gguf'}",
+              "--source", f"edit={tmp_path / 'other.safetensors'}", "--device", "cpu",
+              "--out", str(tmp_path / "other.ninfer")])
+
+
+def test_the_command_line_merges_an_adapter_into_an_edit(tmp_path):
+    from tools.artifact.reader import Artifact
+    from tools.convert.__main__ import main
+
+    _edit_fixture(tmp_path)
+    command = ["--model", str(tmp_path / "hf"), "--recipe", "qwen3_8_flash_next_gguf",
+               "--components", "text", "--source", f"gguf={tmp_path / 'model.gguf'}",
+               "--source", f"edit={tmp_path / 'edit.safetensors'}",
+               "--source", f"lora={tmp_path / 'lora'}", "--device", "cpu"]
+    main([*command, "--out", str(tmp_path / "edited.ninfer")])
+    with Artifact(tmp_path / "edited.ninfer") as artifact:
+        sources = artifact.directory.provenance["sources"]
+        assert sources["edit"]["path"] == str(tmp_path / "edit.safetensors")
+        assert sources["lora"] == {"path": str(tmp_path / "lora"), "updated_tensors": 2}
+    command[3] = "qwen3_8_flash_next"
+    with pytest.raises(ValueError, match="--source edit replaces matrices of the GGUF"):
+        main([*command, "--out", str(tmp_path / "refused.ninfer")])
 
 
 def test_llama_cpp_concatenated_matrices_read_as_their_parts(tmp_path):

@@ -38,6 +38,7 @@ layouts.
 from __future__ import annotations
 
 from math import prod
+import re
 
 import numpy as np
 import torch
@@ -52,6 +53,7 @@ from .gguf_blocks import (
     assign_matrix,
     block_format,
     block_source,
+    dequantize_blocks,
     dequantize_q8_0,
     q2_native_source,
     q8_native_source,
@@ -143,6 +145,8 @@ EXPECTED_HEADER = {
 
 # What a tensor may be stored as: a ggml block matrix or BF16 ("matrix"), or a direct vector.
 MATRIX = "matrix"
+# The shared expert's gate, a vector: words, or blocks (GSQ-RCO's builds), whose values it takes.
+SHARED_GATE = "shared gate"
 DIRECT = (TYPE_F32, TYPE_F16, TYPE_BF16)
 
 # The MTP block of an MTP GGUF (Unsloth's `MTP/mtp-Qwen3.8-Flash-Next-shared-*.gguf`): the trailing
@@ -352,7 +356,7 @@ def expected_tensors(
             n_exp, e_w, s_w = g["experts"], g["expert_width"], g["shared_width"]
             out |= {
                 p + "ffn_gate_inp.weight": ((n_exp, hidden), MATRIX),
-                p + "ffn_gate_inp_shexp.weight": ((hidden,), "direct"),
+                p + "ffn_gate_inp_shexp.weight": ((hidden,), SHARED_GATE),
                 p + "ffn_gate_shexp.weight": ((s_w, hidden), MATRIX),
                 p + "ffn_up_shexp.weight": ((s_w, hidden), MATRIX),
                 p + "ffn_down_shexp.weight": ((hidden, s_w), MATRIX),
@@ -457,7 +461,7 @@ def _qsa_layer(p: str, experts: int, g: dict | None = None,
         p + "indexer.q_norm.weight": ((idx_dim,), "direct"),
         p + "indexer.k_norm.weight": ((idx_dim,), "direct"),
         p + "ffn_gate_inp.weight": ((experts, hidden), MATRIX),
-        p + "ffn_gate_inp_shexp.weight": ((hidden,), "direct"),
+        p + "ffn_gate_inp_shexp.weight": ((hidden,), SHARED_GATE),
         p + "ffn_gate_exps.weight": ((experts, expert_width, hidden), MATRIX),
         p + "ffn_up_exps.weight": ((experts, expert_width, hidden), MATRIX),
         p + "ffn_down_exps.weight": ((experts, hidden, expert_width), MATRIX),
@@ -491,7 +495,7 @@ def expected_mtp_tensors(experts: int = EXPERTS, *, config: dict | None = None,
 def _stored(info, kind: str) -> bool:
     if kind == "words":
         return info.type_id == TYPE_I32
-    if kind == MATRIX:
+    if kind in (MATRIX, SHARED_GATE):
         return info.type_id in GGUF_FORMATS_BY_TYPE or info.type_id in DIRECT
     return info.type_id in DIRECT
 
@@ -626,7 +630,7 @@ def validate(gguf: GGUFFile, config: dict, source_layers: tuple[int, ...] | None
     for name, (shape, kind) in expected.items():
         info = gguf.tensors[name]
         # A vector may be stored as a one-row matrix (Strata's skeleton keeps ffn_gate_inp_shexp so).
-        vector = kind == "direct" and len(shape) == 1 and info.shape == (1, *shape)
+        vector = kind != MATRIX and len(shape) == 1 and info.shape == (1, *shape)
         if (info.shape != shape and not vector) or not _stored(info, kind):
             raise ValueError(f"{gguf.path}: {name} is {info.type_name} {info.shape}")
     rotations = read_rotations(gguf)
@@ -698,7 +702,7 @@ def validate_mtp(gguf: GGUFFile, experts: int, config: dict | None = None) -> No
         info = gguf.tensors[name]
         # A vector may be stored as a one-row matrix, as in the text layers (Unsloth's UD-Q8_K_XL
         # stores the MTP block's ffn_gate_inp_shexp so).
-        vector = kind == "direct" and len(shape) == 1 and info.shape == (1, *shape)
+        vector = kind != MATRIX and len(shape) == 1 and info.shape == (1, *shape)
         if (info.shape != shape and not vector) or not _stored(info, kind):
             raise ValueError(f"{gguf.path}: {name} is {info.type_name} {info.shape}")
     if gguf.truncated():
@@ -744,6 +748,15 @@ def _words(gguf: GGUFFile, tensor: str) -> np.ndarray:
 
 def _direct(values: np.ndarray, dtype: torch.dtype, label: str) -> LogicalSource:
     return array_source(torch.from_numpy(np.array(values, copy=True)).to(dtype), label)
+
+
+def _shared_gate(gguf: GGUFFile, tensor: str, hidden: int) -> np.ndarray:
+    """The shared expert's gate as one row: its words, or the values of its blocks."""
+
+    if gguf.info(tensor).type_id in DIRECT:
+        return _words(gguf, tensor).reshape(1, hidden)
+    refuse_rotated(gguf.kv, tensor)
+    return dequantize_blocks(gguf.info(tensor).type_id, gguf.tensor_bytes(tensor).reshape(1, -1)).numpy()
 
 
 def _norm(gguf: GGUFFile, tensor: str, zero_centred: bool) -> LogicalSource:
@@ -931,7 +944,7 @@ def _moe_sources(out: dict, gguf: GGUFFile, g: str, m: str, experts: int,
                  rotations: Rotations | None = None) -> None:
     out[m + "router"] = matrix_source(gguf, g + "ffn_gate_inp.weight", (experts, hidden), rows())
     out[m + "shared_score"] = (
-        _direct(_words(gguf, g + "ffn_gate_inp_shexp.weight").reshape(1, hidden),
+        _direct(_shared_gate(gguf, g + "ffn_gate_inp_shexp.weight", hidden),
                 torch.bfloat16, g + "ffn_gate_inp_shexp.weight"),
         False,
     )
@@ -1091,6 +1104,56 @@ def _assign(recipe, name: str, source: LogicalSource, encoded: bool, model) -> s
     return format
 
 
+# The checkpoint's matrices that `--source edit` may hold, by their place in a block, and the
+# parameters they become.
+EDIT_MATRICES = {"self_attn.o_proj": "attention/output", "linear_attn.out_proj": "gdn/output",
+                 "mlp.shared_expert.down_proj": "moe/shared/down"}
+EDIT_NAME = re.compile(r"model\.language_model\.layers\.(\d+)\.(.+)\.weight")
+EDIT_HEAD = "lm_head.weight"
+
+
+def edited_parameters(edit, config: dict, source_layers: tuple[int, ...] | None) -> dict[str, str]:
+    """The parameters whose matrices `edit` replaces, each with its tensor there."""
+
+    layers = (tuple(range(config["num_hidden_layers"])) if source_layers is None
+              else tuple(source_layers))
+    found = {}
+    for name in edit.weight_map:
+        match = EDIT_NAME.fullmatch(name)
+        if name == EDIT_HEAD:
+            found["text/output_head"] = name
+        elif match is None or match[2] not in EDIT_MATRICES or int(match[1]) not in layers:
+            raise ValueError(f"{edit.path}: {name} is not {EDIT_HEAD} or a text block's "
+                             + ", ".join(EDIT_MATRICES))
+        else:
+            layer = layers.index(int(match[1]))
+            found[f"text/layers/{layer}/{EDIT_MATRICES[match[2]]}"] = name
+    if not found:
+        raise ValueError(f"{edit.path}: the edit holds no tensors")
+    return found
+
+
+def assign_edit(recipe, model, edit, formats: dict[str, str]) -> set[str]:
+    """Take the matrices `edit` holds (tensors of the checkpoint under its names, with the updates
+    of a LoRA adapter merged into them) in place of the GGUF's, as ggml Q8_0 blocks. An output head
+    that the GGUF stores in fewer than 8 bits takes the recipes' Q6 rows."""
+    from .official_recipes import Q6, _assign as assign_grid, _q8_0_source
+
+    found = edited_parameters(edit, model.config, model.source_layers)
+    for name, tensor in found.items():
+        if name not in formats:
+            raise ValueError(f"{edit.path}: {tensor} has no place in this model")
+        source = model.source(name, edit)
+        if name == "text/output_head" and formats[name] not in ("gguf_q8_0", "bf16"):
+            assign_grid(recipe, name, Q6, source=source)
+            recipe.assign(name, activation_policy="AllowA8")
+            formats[name] = Q6
+        else:
+            formats[name] = _assign(recipe, name, _q8_0_source(model.parameters[name], source), True,
+                                    model)
+    return set(found)
+
+
 def _group_same_format(recipe, names: list[str], formats: dict[str, str]) -> None:
     if len({formats[name] for name in names}) == 1:
         recipe.group(names)
@@ -1148,7 +1211,9 @@ def qwen3_8_flash_next_gguf(model, recipe, sources, *, preserve=False, compat_bf
     tower comes from the release's BF16 `mmproj` GGUF (`--source vision=mmproj.gguf`) and stays
     BF16; the MTP block from an MTP GGUF (`--source mtp=mtp-*.gguf`) or, without one, from the
     model's GGUF when it stores the block (nextn_block); its matrices keep their blocks. Every
-    hyper-connection matrix is stored as ggml Q8_0 rows (hc_matrix_source)."""
+    hyper-connection matrix is stored as ggml Q8_0 rows (hc_matrix_source). `--source edit=FILE`
+    holds matrices of the release that replace the GGUF's (assign_edit), with `--source lora=DIR`
+    merged into them."""
 
     from .qwen4_exp_ngram import configure_ngram
 
@@ -1172,6 +1237,12 @@ def qwen3_8_flash_next_gguf(model, recipe, sources, *, preserve=False, compat_bf
              else text_sources(gguf, config, model.source_layers, rotated_inputs=rotated_inputs))
     for name, (text_source, encoded) in found.items():
         formats[name] = _assign(recipe, name, text_source, encoded, model)
+    if "edit" in sources:
+        if preserve or dense:
+            raise ValueError("--source edit replaces matrices of a Qwen4 MoE GGUF, with the recipe "
+                             "qwen3_8_flash_next_gguf")
+        for name in assign_edit(recipe, model, sources["edit"], formats):
+            rotated_inputs.pop(name, None)
     signs = read_rotations(gguf).signs
     auxiliaries = {(width, block): sign_auxiliary(torch.from_numpy(signs[width]), block)
                    for width, block in set(rotated_inputs.values())}
