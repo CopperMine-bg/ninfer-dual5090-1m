@@ -3,6 +3,7 @@
 #include "core/device.h"
 #include "core/device_buffer.h"
 #include "core/stage_link.h"
+#include "core/word_link.h"
 
 #include <cuda_runtime.h>
 
@@ -44,6 +45,13 @@ namespace ninfer {
 // reuses a slot only after rank 0 has collected the call before it, which is after every peer
 // drained that call's input.
 //
+// In a graph that DecodeGraphDefinition captures, with every rank on its own card, an input or reply
+// of up to kWordBytes (kPeerWordBytes between cards that reach each other's memory) goes as words
+// that the receiver polls (WordLink), without a fence between the cards: a peer's stream forks from
+// rank 0's at the pass's first call and rejoins it at the capture's end, and rank 0's stream reads
+// the replies at `collect`. What follows describes the copies, which larger payloads, eager calls,
+// other captures and ranks that share a card take.
+//
 // A call captured into a graph that also waits on the device for a host service (`graph_waits`)
 // differs: rank 0's stream receives the replies itself, at `collect`. The driver spreads a graph's
 // branches over a few work queues that every stream of the device shares, and the copies the graph
@@ -68,6 +76,9 @@ public:
 
     [[nodiscard]] std::size_t ranks() const noexcept { return peers_.size(); }
 
+    // Rank 0: whether a decode graph records `stream`, whose calls may pass words.
+    [[nodiscard]] bool records(cudaStream_t stream) const;
+
     // Rank 0: queues `bytes` of device memory at `source` to every other rank. Returns the call's
     // slot, which the other halves of the call take.
     std::size_t send(const void* source, std::size_t bytes, cudaStream_t stream);
@@ -88,6 +99,15 @@ public:
     // until the next call.
     [[nodiscard]] std::vector<void*> collect(cudaStream_t stream);
 
+    // The largest input or reply that travels as words, through host memory and into the other
+    // card's. They double its bytes on the bus and spare it two copies and the fences between the
+    // cards: on two RTX A5000 with peer access a call with a 2 KiB input took 6 us against 15 with a
+    // reply of 2 KiB, 10 against 35 with 64 KiB, 29 against 49 with 256 KiB and 53 against 61 with
+    // 512 KiB. Inputs as large as the replies cost as much as the copies at 512 KiB, and at 64 KiB
+    // where the words cross host memory.
+    static constexpr std::size_t kWordBytes     = std::size_t(64) << 10;
+    static constexpr std::size_t kPeerWordBytes = std::size_t(256) << 10;
+
     // Device bytes the exchange holds on `rank`.
     [[nodiscard]] std::size_t device_bytes(std::size_t rank) const;
 
@@ -105,10 +125,17 @@ private:
         std::array<std::array<unsigned long long, kLinkPipelineDepth>, 2> drained_capture{};
         DeviceBuffer input, part; // on the peer
         DeviceBuffer received;    // on rank 0
+        std::unique_ptr<WordLink> up_words;
+        cudaEvent_t joined         = nullptr; // the end of its work in a capture
+        unsigned long long capture = 0;       // the one that joins it at its end
+        bool reply_words           = false;   // the reply went as words
         bool reply_waits        = false;             // for `collect` to receive it
         std::size_t reply_bytes = 0, reply_slot = 0; // of that reply
     };
 
+    // Keeps the rank's stream in rank 0's capture to its end.
+    void stay_in_capture(Peer& peer, cudaStream_t stream);
+    void release_words() noexcept;
     void release_download() noexcept;
     void release_receipt() noexcept;
 
@@ -119,6 +146,10 @@ private:
     std::array<DownSlot, 2> down_slots_{};
     std::vector<Peer> peers_; // by rank; rank 0's is empty
     std::size_t next_slot_ = 0;
+    std::unique_ptr<WordLink> down_words_; // to every rank on another card
+    std::array<bool, 2> slot_words_{};     // whether the slot's call sent its input as words
+    cudaEvent_t forked_        = nullptr;  // rank 0's stream before the call's input
+    unsigned long long capture_ = 0;       // the last call's, if it takes joins
     // Rank 0's receipt of the replies: its stream and the fence past a call's copies.
     cudaStream_t receipt_    = nullptr;
     cudaEvent_t parts_ready_ = nullptr;

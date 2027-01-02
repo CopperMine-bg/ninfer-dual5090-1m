@@ -9,9 +9,12 @@
 #include "core/replay_observation.h"
 
 #include <cstdio>
+#include <functional>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace ninfer {
 namespace {
@@ -37,6 +40,9 @@ void destroy_graph(cudaGraph_t& graph) noexcept {
     }
 }
 
+// The open capture's joins, one list a thread, as captures are thread-local.
+thread_local std::vector<std::function<void(cudaStream_t)>>* capture_joins = nullptr;
+
 void check_graph_allocation(cudaError_t status, const char* op) {
     if (status == cudaErrorMemoryAllocation) {
         (void)cudaGetLastError();
@@ -52,6 +58,13 @@ void discard_capture(cudaStream_t stream) noexcept {
 }
 
 } // namespace
+
+void join_at_capture_end(std::function<void(cudaStream_t)> join) {
+    if (!capture_joins) { throw std::logic_error("a stream joins no open capture"); }
+    capture_joins->push_back(std::move(join));
+}
+
+bool capture_takes_joins() noexcept { return capture_joins != nullptr; }
 
 DecodeGraphDefinition::~DecodeGraphDefinition() { reset(); }
 
@@ -83,15 +96,20 @@ void DecodeGraphDefinition::capture(cudaStream_t stream, const std::function<voi
                            "cudaStreamBeginCapture");
 
     auto* previous = std::exchange(WorkObserver::capture, trace ? &*trace : nullptr);
+    std::vector<std::function<void(cudaStream_t)>> joins;
+    auto* const outer = std::exchange(capture_joins, &joins);
     try {
         body();
+        for (const auto& join : joins) { join(stream); }
     } catch (...) {
         WorkObserver::capture = previous;
+        capture_joins         = outer;
         discard_capture(stream);
         throw;
     }
 
     WorkObserver::capture = previous;
+    capture_joins         = outer;
     cudaGraph_t graph = nullptr;
 
     cudaError_t err = cudaStreamEndCapture(stream, &graph);

@@ -321,11 +321,22 @@ struct Projection {
     void* out = nullptr;
     int rows  = 0;
     bool fp32 = false;
+    int stride = 0; // values from a token's products to the next one's in `out`; 0: `rows`
 };
 
 inline constexpr int projection_parts = 6;
 static_assert(piece_tokens >= projection_tokens);
 void project(const Projection* list, int count, const B* x, int cols, int n, cudaStream_t stream);
+
+// Products that arrived from another device, [n][rows] at `from`, to their places in a call's rows
+// of `stride` values at `to`; rows and strides in eights.
+struct Placement {
+    const B* from = nullptr;
+    B* to         = nullptr;
+    int rows = 0, stride = 0;
+};
+
+void place(std::span<const Placement> list, int n, cudaStream_t stream);
 
 // The bytes of `rows` rows of a matrix (an MXFP8 one's codes), and the BF16 words of rows
 // [first, first + rows) of an encoded one, for the products of a wide call.

@@ -16,6 +16,14 @@ struct GraphMemoryExhausted : DeviceMemoryExhausted {
     using DeviceMemoryExhausted::DeviceMemoryExhausted;
 };
 
+// Within DecodeGraphDefinition::capture(): `join` runs once after the body, before the capture
+// ends, with the stream that captures. It joins a stream that the body took into the capture and
+// left open.
+void join_at_capture_end(std::function<void(cudaStream_t)> join);
+
+// Whether this thread is inside that capture, so that a stream may join at its end.
+[[nodiscard]] bool capture_takes_joins() noexcept;
+
 class DecodeGraphDefinition {
 public:
     DecodeGraphDefinition() = default;
