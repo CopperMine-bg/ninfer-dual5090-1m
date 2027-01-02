@@ -68,8 +68,12 @@ public:
     void route(std::size_t layer, std::span<const std::int32_t> ids);
     void route(std::size_t layer, std::int32_t expert, float pairs);
 
-    // What a miss on the expert costs, 1 by default; before the first route. reset() keeps it.
+    // What a miss on the expert costs, 1 by default. reset() keeps it. A held expert's stays as it is
+    // until it leaves: a pass lists the coldest by score.
     void weigh(std::size_t layer, std::int32_t expert, float cost);
+
+    // Whether host memory holds the expert; no by default. reset() keeps it.
+    void keep(std::size_t layer, std::int32_t expert, bool kept);
 
     void set(std::size_t layer, std::int32_t expert, State state);
     [[nodiscard]] State state(std::size_t layer, std::int32_t expert) const;
@@ -97,6 +101,14 @@ public:
     // pool that `busy` (a flag per expert of `layer`, the call's routes) does not mark.
     [[nodiscard]] Victim admission_victim(std::size_t layer, std::int32_t expert,
                                           std::span<const unsigned char> busy);
+
+    // groups[l][e]: the group expert e of layer l takes places in host memory from. By default a
+    // pool's experts are a group.
+    void group_places(const std::vector<std::vector<std::uint32_t>>& groups);
+    // The coldest expert of `group` that host memory holds and the cache does not (`keep`), and that
+    // `busy` does not mark as above, by the scores at the pass's first such question.
+    [[nodiscard]] Victim coldest_kept(std::uint32_t group, std::size_t layer,
+                                      std::span<const unsigned char> busy);
 
     // `experts` misses entered the owner's slots of `pool` with their calls' copies.
     void admitted(std::uint32_t pool, std::uint32_t experts) {
@@ -147,9 +159,14 @@ private:
     // (cold_ordered_), so the order is a whole sort's at the cost of a selection.
     std::vector<std::vector<std::pair<float, std::size_t>>> cold_;
     std::vector<std::size_t> cold_next_, cold_ordered_;
+    // The same of the experts coldest_kept chooses from, listed when a pass first asks: the coldest
+    // kColdOrdered, the coldest last, and the pass they were listed in.
+    std::vector<unsigned char> kept_; // by entry
+    std::vector<std::vector<std::pair<float, std::size_t>>> cold_kept_;
+    std::vector<std::uint32_t> kept_listed_;
     static constexpr std::size_t kColdOrdered = 512;
     void order_cold(std::uint32_t pool, std::size_t at);
-    std::vector<std::uint32_t> layer_of_, pool_of_; // by entry
+    std::vector<std::uint32_t> layer_of_, pool_of_, place_group_; // by entry
     std::vector<unsigned char> admits_;   // by pool: whether a miss entered it since the last round
     std::uint32_t pass_ = 0, admitted_ = 0; // admitted_: since the last round
 };

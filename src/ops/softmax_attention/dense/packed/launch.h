@@ -19,4 +19,8 @@ void packed_attention_uniform_launch_with_tile(const Tensor& q, const Tensor& k,
                                                std::int32_t segment_length, std::int32_t tile_size,
                                                Tensor& out, cudaStream_t stream);
 
+void block_causal_attention_launch(const Tensor& q, const Tensor& k, const Tensor& v,
+                                   std::int32_t block, std::int32_t first_query, Tensor& out,
+                                   cudaStream_t stream);
+
 } // namespace ninfer::ops::detail

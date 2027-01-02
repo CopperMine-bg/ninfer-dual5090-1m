@@ -27,15 +27,20 @@ set(NINFER_DAV1D_OPTIONS
 set(NINFER_FFMPEG_OPTIONS
   --enable-static --disable-shared --enable-pic --disable-autodetect --disable-programs
   --disable-doc --disable-debug --disable-network --disable-avdevice --disable-avfilter
-  --disable-swresample --disable-everything --enable-zlib --enable-libdav1d
+  --disable-everything --enable-zlib --enable-libdav1d
   --enable-demuxer=mov,matroska,gif,image_jpeg_pipe,image_png_pipe,image_webp_pipe,image_bmp_pipe
   --enable-demuxer=image_ppm_pipe,image_pgm_pipe,image_pbm_pipe
+  --enable-demuxer=wav,w64,aiff,au,caf,mp3,flac,ogg,aac,amr
   --enable-decoder=h264,hevc,libdav1d,vp8,vp9,mpeg4,mjpeg,png,webp,gif,bmp,ppm,pgm,pbm
-  --enable-parser=h264,hevc,av1,vp8,vp9,mpeg4video,mjpeg,png,webp,gif,bmp,pnm)
+  --enable-decoder=aac,alac,amrnb,amrwb,flac,mp1float,mp2float,mp3float,opus,vorbis
+  --enable-decoder=pcm_alaw,pcm_mulaw,pcm_u8,pcm_s8,pcm_s16le,pcm_s16be,pcm_s24le,pcm_s24be
+  --enable-decoder=pcm_s32le,pcm_s32be,pcm_f32le,pcm_f32be,pcm_f64le,pcm_f64be
+  --enable-parser=h264,hevc,av1,vp8,vp9,mpeg4video,mjpeg,png,webp,gif,bmp,pnm
+  --enable-parser=aac,amr,flac,mpegaudio,opus,vorbis)
 
 find_package(ZLIB REQUIRED)
 set(_ninfer_media "${CMAKE_BINARY_DIR}/third_party/media")
-set(_ninfer_ffmpeg_libraries avformat avcodec swscale avutil)
+set(_ninfer_ffmpeg_libraries avformat avcodec swscale swresample avutil)
 if(NINFER_CI_MEDIA)
   set(_ninfer_media_prefix "${NINFER_CI_MEDIA}/third_party/media/install")
   file(MAKE_DIRECTORY "${_ninfer_media}")
@@ -116,9 +121,10 @@ foreach(_ninfer_library IN LISTS _ninfer_ffmpeg_libraries)
     IMPORTED_LOCATION "${_ninfer_media_prefix}/lib/lib${_ninfer_library}.a")
 endforeach()
 set_target_properties(ninfer_ffmpeg_avutil PROPERTIES INTERFACE_LINK_LIBRARIES "Threads::Threads;m")
-set_target_properties(ninfer_ffmpeg_swscale PROPERTIES INTERFACE_LINK_LIBRARIES ninfer_ffmpeg_avutil)
+set_target_properties(ninfer_ffmpeg_swscale ninfer_ffmpeg_swresample PROPERTIES
+  INTERFACE_LINK_LIBRARIES ninfer_ffmpeg_avutil)
 set_target_properties(ninfer_ffmpeg_avcodec PROPERTIES
-  INTERFACE_LINK_LIBRARIES "ninfer_ffmpeg_avutil;ninfer_dav1d;ZLIB::ZLIB")
+  INTERFACE_LINK_LIBRARIES "ninfer_ffmpeg_swresample;ninfer_ffmpeg_avutil;ninfer_dav1d;ZLIB::ZLIB")
 set_target_properties(ninfer_ffmpeg_avformat PROPERTIES
   INTERFACE_LINK_LIBRARIES "ninfer_ffmpeg_avcodec;ninfer_ffmpeg_avutil;ZLIB::ZLIB")
 add_library(ninfer_ffmpeg INTERFACE)

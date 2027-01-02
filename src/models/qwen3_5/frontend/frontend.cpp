@@ -20,6 +20,7 @@
 #include "models/qwen3_5/frontend/tool_call_parser.h"
 #include "models/qwen3_5/frontend/ngram_sources.h"
 #include "models/qwen3_5/program/prefix/block_keys.h"
+#include "runtime/contract/context_length.h"
 #include "runtime/engine/diagnostics.h"
 #include "text/unicode.h"
 #include "text/bad_words.h"
@@ -162,9 +163,42 @@ void validate_pixel_pipeline(const Json& config, std::string_view resource) {
     }
 }
 
+// The release's MiniCPMVImageProcessor: normalization to [-1, 1], 16 patches a prompt position, and
+// `patch_features` values a patch row of the artifact's tower.
+fi::MiniCpmMediaOptions minicpm_media_options(const Json& config) {
+    constexpr std::string_view kResource = "preprocessor_config.json";
+    fi::MiniCpmMediaOptions out;
+    out.patch      = static_cast<int>(require_integer(config, "patch_size", kResource));
+    out.scale      = static_cast<int>(require_integer(config, "scale_resolution", kResource));
+    out.max_slices = static_cast<int>(require_integer(config, "max_slice_nums", kResource));
+    out.image_ids  = config.value("use_image_id", true);
+    if (!config.value("slice_mode", true)) { out.max_slices = 1; }
+    if (out.patch != 14 || out.scale <= 0 || out.scale > 980 || out.max_slices <= 0 ||
+        out.max_slices > 64 || config.value("downsample_mode", std::string("16x")) != "16x") {
+        throw std::invalid_argument(
+            "preprocessor_config.json does not match the compiled MiniCPM-o patch geometry");
+    }
+    for (const char* field : {"norm_mean", "norm_std"}) {
+        const Json& values = config.at(field);
+        if (!values.is_array() || values.size() != 3 ||
+            std::any_of(values.begin(), values.end(), [](const Json& value) {
+                return !value.is_number() || value.get<double>() != 0.5;
+            })) {
+            throw std::invalid_argument(
+                "preprocessor_config.json normalization does not match the compiled pixels");
+        }
+    }
+    return out;
+}
+
 fi::ProcessorOptions processor_options(const FrontendResources& resources) {
     const Json image =
         parse_resource_json(resources.preprocessor_config_json, "preprocessor_config.json");
+    if (image.contains("scale_resolution")) {
+        fi::ProcessorOptions options;
+        options.minicpm = minicpm_media_options(image);
+        return options;
+    }
     const Json video = parse_resource_json(resources.video_preprocessor_config_json,
                                            "video_preprocessor_config.json");
     validate_pixel_pipeline(image, "preprocessor_config.json");
@@ -282,6 +316,41 @@ fi::DeepSeekMediaOptions deepseek_media_options(const FrontendResources& resourc
     return out;
 }
 
+// Hy4-Flash's processor_config.json (the converter's description of the release's image
+// processing): patches of 16 merged 2 x 2, the pixel bounds and aspect bound of an image, the
+// Lanczos resize, values (x / 255 - 0.5) / 0.5.
+fi::HyMediaOptions hy_media_options(const FrontendResources& resources) {
+    constexpr std::string_view kResource = "processor_config.json";
+    const Json config = parse_resource_json(resources.processor_config_json, kResource);
+    const Json& image = require_object(config, "image_processor", kResource);
+    fi::HyMediaOptions out;
+    const auto halves = [&](const char* field) {
+        const Json& v = image.contains(field) ? image.at(field) : Json();
+        return v.is_array() && v.size() == 3 &&
+               std::all_of(v.begin(), v.end(), [](const Json& x) {
+                   return x.is_number() && x.get<double>() == 0.5;
+               });
+    };
+    if (require_integer(image, "patch_size", kResource) != out.patch ||
+        require_integer(image, "merge_size", kResource) != out.merge ||
+        require_integer(image, "max_aspect_ratio", kResource) != out.max_ratio ||
+        require_integer(image, "resample", kResource) != 1 || !halves("image_mean") ||
+        !halves("image_std") ||
+        image.value("image_token", std::string()) != fi::kHyMediaPads.image) {
+        throw std::invalid_argument(
+            "processor_config.json does not match the compiled Hy4-Flash image processing");
+    }
+    out.min_pixels = positive_u64(require_integer(image, "min_pixels", kResource), "min_pixels");
+    const std::uint64_t most =
+        positive_u64(require_integer(image, "max_pixels", kResource), "max_pixels");
+    // max_tokens holds every span within the compiled bound.
+    if (most > out.max_pixels || out.min_pixels > most) {
+        throw std::invalid_argument("processor_config.json max_pixels is out of range");
+    }
+    out.max_pixels = most;
+    return out;
+}
+
 // Inkling 2's processor_config.json (the converter's description of the release's image
 // processing): patches of 20 merged 2 x 2, the cell budget of an image, padding -1, values
 // (x / 255 - 0.5) / 0.5.
@@ -377,7 +446,8 @@ fi::MuseMediaOptions muse_media_options(const FrontendResources& resources) {
 void validate_tokenizer_config(const FrontendResources& resources) {
     const Json tokenizer_config =
         parse_resource_json(resources.tokenizer_config_json, "tokenizer_config.json");
-    if (tokenizer_config.value("add_bos_token", true) ||
+    // Qwen's tokenizer class adds no BOS unless told to, so a release may leave the field out.
+    if (tokenizer_config.value("add_bos_token", false) ||
         tokenizer_config.value("add_prefix_space", true)) {
         throw std::invalid_argument(
             "tokenizer_config.json does not match Qwen3.5 tokenizer prefix semantics");
@@ -461,9 +531,9 @@ fi::CompiledChatTemplate compile_chat_template(const FrontendResources& resource
     throw std::logic_error("unknown Qwen3.5 processor error kind");
 }
 
-[[noreturn]] void throw_context_length_exceeded(std::uint32_t max_context) {
+[[noreturn]] void throw_context_length_exceeded(std::size_t tokens, std::uint32_t max_context) {
     throw RequestError(RequestErrorKind::ContextLengthExceeded,
-                       "prepared prompt exceeds Engine max_context " + std::to_string(max_context));
+                       runtime::prompt_too_long(tokens, max_context));
 }
 
 std::vector<fi::ChatMessage> convert_messages(std::vector<ChatMessage> messages) {
@@ -498,12 +568,16 @@ std::vector<fi::ChatMessage> convert_messages(std::vector<ChatMessage> messages)
                 media.bytes               = std::move(part.media.bytes);
                 media.image_resize_policy = part.media.image_resize_policy;
                 media.image_detail        = part.media.image_detail;
+                media.use_audio_in_video  = part.media.use_audio_in_video;
                 switch (part.media.kind) {
                 case MediaKind::Image:
                     target.parts.push_back(fi::ChatPart::image(std::move(media)));
                     break;
                 case MediaKind::Video:
                     target.parts.push_back(fi::ChatPart::video(std::move(media)));
+                    break;
+                case MediaKind::Audio:
+                    target.parts.push_back(fi::ChatPart::audio(std::move(media)));
                     break;
                 default:
                     throw std::invalid_argument("frontend media kind is invalid");
@@ -693,14 +767,20 @@ void apply_direct_graft(const PromptGraft& graft, PreparedPromptData& prompt,
     for (std::optional<std::uint32_t>& boundary : cache_boundaries) {
         if (boundary) { boundary = shifted(*boundary); }
     }
+    // A short sequence of placeholder ids can also occur in ordinary text. Tag every block,
+    // including the first one, with the injected state. The same adapter identity protects
+    // tail-only matches and persisted sessions. Direct injection excludes LoRA and LoopCD.
+    prompt.lora_key = {0x47524146544b5601ULL, n_slots};
+    for (const unsigned char byte : graft.payload_sha256) {
+        prompt.lora_key[1] = (prompt.lora_key[1] ^ byte) * 0x100000001b3ULL;
+    }
     prompt.graft_name     = graft.name;
     prompt.graft_frontier = static_cast<std::uint32_t>(n_slots);
 }
 
 VisionItem convert_vision_item(fi::VisionItem item) {
     VisionItem result;
-    result.modality =
-        item.modality == fi::Modality::Image ? PromptModality::Image : PromptModality::Video;
+    result.modality = static_cast<PromptModality>(item.modality);
     result.grid = VisionGrid{.temporal = item.grid.t, .height = item.grid.h, .width = item.grid.w};
     result.patch_begin    = item.patch_begin;
     result.patch_count    = item.patch_count;
@@ -713,24 +793,52 @@ VisionItem convert_vision_item(fi::VisionItem item) {
     return result;
 }
 
-void append_vision_execution_items(PreparedPromptData& result, VisionItem item,
-                                   std::shared_ptr<const PreparedMediaPayload> payload,
-                                   std::uint32_t batch_tokens) {
-    if (batch_tokens == 0 || item.modality != PromptModality::Video) {
+// The tower's units: patches a prompt position, values a patch, and the most positions one run of
+// temporal groups takes (0: a video whole).
+struct VisionUnits {
+    std::uint64_t patches_per_token = kRawPatchesPerVisionToken;
+    std::size_t patch_features      = kPreparedVisionPatchFeatures;
+    std::uint32_t batch_tokens      = 0;
+};
+
+// `count` values of `payload` from the value `first` on.
+std::shared_ptr<const PreparedMediaPayload>
+value_view(const std::shared_ptr<const PreparedMediaPayload>& payload, std::size_t first,
+           std::size_t count) {
+    auto view            = std::make_shared<PreparedMediaPayload>();
+    view->backing        = payload->backing ? payload->backing : payload;
+    view->backing_offset = payload->backing_offset + first;
+    view->patch_elements = count;
+    return view;
+}
+
+// `patches` patches of `payload` from the patch `first` on.
+std::shared_ptr<const PreparedMediaPayload>
+payload_view(const std::shared_ptr<const PreparedMediaPayload>& payload, std::size_t first,
+             std::size_t patches, const VisionUnits& units) {
+    return value_view(payload, first * units.patch_features, patches * units.patch_features);
+}
+
+// The item in runs of its temporal groups, which the tower encodes apart.
+void append_vision_groups(PreparedPromptData& result, VisionItem item,
+                          std::shared_ptr<const PreparedMediaPayload> payload,
+                          const VisionUnits& units) {
+    if (units.batch_tokens == 0 || item.grid.temporal == 1) {
         result.vision_items.push_back(std::move(item));
         result.media_payloads.push_back(std::move(payload));
         return;
     }
     const std::size_t groups        = item.grid.temporal;
     const std::size_t group_patches = std::size_t(item.grid.height) * item.grid.width;
-    const std::size_t group_tokens  = group_patches / kRawPatchesPerVisionToken;
-    if (!group_tokens || group_tokens > batch_tokens || !payload ||
-        item.token_spans.size() != groups || item.timestamps.size() != groups ||
+    const std::size_t group_tokens  = group_patches / units.patches_per_token;
+    if (!group_tokens || group_tokens > units.batch_tokens || !payload ||
+        item.token_spans.size() != groups ||
+        (!item.timestamps.empty() && item.timestamps.size() != groups) ||
         item.patch_count != groups * group_patches ||
-        payload->patch_elements != item.patch_count * kPreparedVisionPatchFeatures) {
+        payload->patch_elements != item.patch_count * units.patch_features) {
         throw std::logic_error("invalid native video execution geometry");
     }
-    const std::size_t per_batch = batch_tokens / group_tokens;
+    const std::size_t per_batch = units.batch_tokens / group_tokens;
     if (groups <= per_batch) {
         result.vision_items.push_back(std::move(item));
         result.media_payloads.push_back(std::move(payload));
@@ -745,17 +853,126 @@ void append_vision_execution_items(PreparedPromptData& result, VisionItem item,
         slice.patch_begin    = item.patch_begin + first * group_patches;
         slice.patch_count    = count * group_patches;
         slice.content_digest = item.content_digest;
-        slice.timestamps.assign(item.timestamps.begin() + first,
-                                item.timestamps.begin() + first + count);
+        if (!item.timestamps.empty()) {
+            slice.timestamps.assign(item.timestamps.begin() + first,
+                                    item.timestamps.begin() + first + count);
+        }
         slice.token_spans.assign(item.token_spans.begin() + first,
                                  item.token_spans.begin() + first + count);
-        auto view            = std::make_shared<PreparedMediaPayload>();
-        view->backing        = payload;
-        view->backing_offset = first * group_patches * kPreparedVisionPatchFeatures;
-        view->patch_elements = slice.patch_count * kPreparedVisionPatchFeatures;
+        auto view = payload_view(payload, first * group_patches, slice.patch_count, units);
         result.vision_items.push_back(std::move(slice));
         result.media_payloads.push_back(std::move(view));
     }
+}
+
+// The towers' items of an input with sound, in the prompt's order: each picture of a video and the
+// sound behind it, or a sound alone, with an item for the part of each window.
+void append_sound_execution_items(PreparedPromptData& result, const fi::VisionItem& input,
+                                  const std::shared_ptr<const PreparedMediaPayload>& payload,
+                                  const VisionUnits& units, const whisper::Config& tower) {
+    const bool pictures       = input.modality != fi::Modality::Audio;
+    const std::size_t patches = std::size_t(input.grid.h) * input.grid.w;
+    const std::size_t frames  = pictures ? std::size_t(input.grid.t) : 0;
+    const std::size_t values  = patches * units.patch_features;
+    if (!payload || input.sound_spans.size() != input.sound.runs.size() ||
+        input.token_spans.size() != frames ||
+        (pictures && (input.sound.runs.size() != frames || input.slices.count() != 0)) ||
+        payload->patch_elements != frames * values + input.sound.frames() * tower.mel_bins) {
+        throw std::logic_error("invalid execution geometry of an input with sound");
+    }
+    std::size_t begin = input.patch_begin;
+    // The window the next part is in: its first patch, the mel values before it, its rows taken.
+    std::size_t window       = 0;
+    std::size_t window_begin = 0;
+    std::size_t window_value = frames * values;
+    std::uint32_t taken      = 0;
+    const auto append        = [&](VisionItem item, std::size_t first, std::size_t count) {
+        item.content_digest = input.content_digest;
+        result.vision_items.push_back(std::move(item));
+        result.media_payloads.push_back(value_view(payload, first, count));
+    };
+    for (std::size_t index = 0; index < input.sound.runs.size(); ++index) {
+        if (pictures) {
+            VisionItem picture;
+            picture.modality    = static_cast<PromptModality>(input.modality);
+            picture.grid        = {.temporal = 1, .height = input.grid.h, .width = input.grid.w};
+            picture.patch_begin = begin;
+            picture.patch_count = patches;
+            if (!input.timestamps.empty()) { picture.timestamps = {input.timestamps.at(index)}; }
+            picture.token_spans = {{.begin = input.token_spans[index].begin,
+                                    .count = input.token_spans[index].count}};
+            append(std::move(picture), index * values, values);
+            begin += patches;
+        }
+        std::size_t position = input.sound_spans[index].begin;
+        for (std::uint32_t left = input.sound.runs[index]; left != 0;) {
+            const std::uint32_t mel_frames = input.sound.windows.at(window);
+            const std::uint32_t rows       = tower.tokens(mel_frames);
+            if (taken == 0) {
+                window_begin = begin;
+                begin += mel_frames;
+            }
+            VisionItem part;
+            part.modality    = PromptModality::Audio;
+            part.grid        = {.temporal = 1,
+                                .height   = 1,
+                                .width    = static_cast<std::int32_t>(mel_frames)};
+            part.patch_begin = window_begin;
+            part.patch_count = mel_frames;
+            part.row_begin   = taken;
+            const std::uint32_t count = std::min(left, rows - taken);
+            part.token_spans          = {{.begin = position, .count = count}};
+            append(std::move(part), window_value, std::size_t{mel_frames} * tower.mel_bins);
+            position += count;
+            left -= count;
+            taken += count;
+            if (taken == rows) {
+                window_value += std::size_t{mel_frames} * tower.mel_bins;
+                taken = 0;
+                ++window;
+            }
+        }
+    }
+    if (window != input.sound.windows.size()) {
+        throw std::logic_error("a prompt leaves a part of its sound out");
+    }
+}
+
+// The tower's items of one input: itself, or a MiniCPM-o picture's thumbnail and then its slices,
+// which share a grid of their own.
+void append_vision_execution_items(PreparedPromptData& result, fi::VisionItem input,
+                                   std::shared_ptr<const PreparedMediaPayload> payload,
+                                   const VisionUnits& units,
+                                   const std::optional<whisper::Config>& tower) {
+    if (!input.sound.empty()) {
+        append_sound_execution_items(result, input, payload, units, tower.value());
+        return;
+    }
+    const fi::SliceGrid slices = input.slices;
+    VisionItem item            = convert_vision_item(std::move(input));
+    if (slices.count() == 0) {
+        append_vision_groups(result, std::move(item), std::move(payload), units);
+        return;
+    }
+    const std::size_t thumbnail_patches = std::size_t(item.grid.height) * item.grid.width;
+    const std::size_t slice_patches =
+        std::size_t(slices.count()) * std::size_t(slices.h) * std::size_t(slices.w);
+    if (item.grid.temporal != 1 || !payload ||
+        item.patch_count != thumbnail_patches + slice_patches ||
+        item.token_spans.size() != std::size_t(slices.count()) + 1) {
+        throw std::logic_error("invalid sliced picture execution geometry");
+    }
+    VisionItem tiles = item;
+    item.patch_count = thumbnail_patches;
+    item.token_spans.resize(1);
+    tiles.grid = {.temporal = slices.count(), .height = slices.h, .width = slices.w};
+    tiles.patch_begin += thumbnail_patches;
+    tiles.patch_count = slice_patches;
+    tiles.token_spans.erase(tiles.token_spans.begin());
+    append_vision_groups(result, std::move(item), payload_view(payload, 0, thumbnail_patches, units),
+                         units);
+    append_vision_groups(result, std::move(tiles),
+                         payload_view(payload, thumbnail_patches, slice_patches, units), units);
 }
 
 StopPolicy merge_stop_policy(const fi::Tokenizer& tokenizer, const StopPolicy& caller) {
@@ -819,7 +1036,7 @@ prepare_context_cache(ContextCacheHints hints, std::size_t message_count,
                       std::span<const VisionItem> vision_items,
                       std::optional<std::size_t> engine_tool_marker_index,
                       std::optional<std::uint32_t> leading_boundary,
-                      std::uint32_t full_prompt_frontier, std::uint32_t automatic_long_anchors,
+                      std::uint32_t full_prompt_frontier, std::uint32_t message_anchor_limit,
                       std::uint32_t long_anchor_min_spacing, std::uint32_t progress_anchor_tokens,
                       std::uint32_t graft_frontier, std::uint32_t direct_graft_slots) {
     if (hints.markers.size() > kMaximumExplicitPromptCacheMarkers) {
@@ -907,13 +1124,13 @@ prepare_context_cache(ContextCacheHints hints, std::size_t message_count,
             ? 0U
             : (full_prompt_frontier - 1U) / progress_anchor_tokens;
     out.opportunities.reserve(8U + (hints.allow_engine_prefix_grid ? kPrefixGridCandidates : 0U) +
-                              automatic_long_anchors + progress_anchors);
+                              message_anchor_limit + progress_anchors);
     const auto add_opportunity = [&](PromptCacheMarkerKind kind, SharedCandidateEvidence evidence,
                                      std::uint32_t frontier, std::uint32_t input_order) {
         // A direct graft's positions are restored whole from its pinned slot, so nothing at or
         // below its end is worth capturing: the slot already is that prefix.
         if (frontier <= direct_graft_slots || !exact_vision_frontier(frontier, vision_items)) {
-            return;
+            return false;
         }
         const auto duplicate = std::find_if(
             out.opportunities.begin(), out.opportunities.end(), [&](const auto& existing) {
@@ -927,6 +1144,7 @@ prepare_context_cache(ContextCacheHints hints, std::size_t message_count,
         } else if (kind == PromptCacheMarkerKind::SharedStablePrefix) {
             duplicate->evidence |= evidence;
         }
+        return true;
     };
 
     for (std::size_t index = 0; index < hints.markers.size(); ++index) {
@@ -988,9 +1206,14 @@ prepare_context_cache(ContextCacheHints hints, std::size_t message_count,
         // share that prefix.
         std::uint32_t stride = kPrefixGridPageTokens;
         while (full_prompt_frontier / stride > kPrefixGridCandidates) { stride *= 2U; }
-        for (std::uint32_t frontier = stride; frontier <= full_prompt_frontier; frontier += stride) {
-            add_opportunity(PromptCacheMarkerKind::SharedStablePrefix,
-                            SharedCandidateEvidence::EngineObserved, frontier, engine_order++);
+        if (out.session_key) { out.grid.identify(out.session_key->view()); }
+        std::size_t count = 0;
+        for (std::uint32_t i = 1; i <= full_prompt_frontier / stride; ++i) {
+            const auto frontier = i * stride;
+            if (add_opportunity(PromptCacheMarkerKind::SharedStablePrefix,
+                                SharedCandidateEvidence::EngineObserved, frontier, engine_order++)) {
+                out.grid.points[count++] = frontier;
+            }
         }
     }
     // Automatic private long anchors: message boundaries are where history rewrites diverge, so a
@@ -1003,16 +1226,12 @@ prepare_context_cache(ContextCacheHints hints, std::size_t message_count,
     // candidate) keeps it and still occupies its grid position; the full prompt frontier is the
     // session endpoint's.
     std::uint32_t grid_positions = 0;
-    std::uint32_t grid_point     = full_prompt_frontier;
-    std::uint64_t spacing        = long_anchor_min_spacing;
+    runtime::prefix_cache::MessageGrid grid{full_prompt_frontier, long_anchor_min_spacing};
     for (std::size_t index = message_boundaries.size();
-         index > 0 && grid_positions < automatic_long_anchors; --index) {
+         index > 0 && grid_positions < message_anchor_limit; --index) {
         const std::optional<std::uint32_t> boundary = message_boundaries[index - 1];
-        if (!boundary || *boundary == 0 || *boundary >= full_prompt_frontier) { continue; }
-        if (static_cast<std::uint64_t>(grid_point - *boundary) < spacing) { continue; }
+        if (!boundary || !grid.take(*boundary)) { continue; }
         ++grid_positions;
-        grid_point = *boundary;
-        spacing = std::min<std::uint64_t>(spacing * 2U, std::numeric_limits<std::uint32_t>::max());
         if (std::any_of(out.opportunities.begin(), out.opportunities.end(),
                         [&](const auto& existing) { return existing.frontier == *boundary; })) {
             continue;
@@ -1046,9 +1265,7 @@ PreparedTapHints prepare_tap_hints(const ContextCacheHints& hints,
                                    const std::optional<RewriteCheckpointSpec>& rewrite_checkpoint) {
     using runtime::prefix_cache::TapHint;
     using runtime::prefix_cache::TapHintKind;
-    // Protocol write-policy hints (OpenAI explicit mode, Anthropic cache_control) govern Legacy
-    // shared-prefix publication. Hybrid taps are cheap and content-deduplicated, so explicit
-    // markers only add taps; automatic placement is never suppressed.
+    // Protocol markers add taps. Automatic placement remains available.
     PreparedTapHints out;
     out.disposable = hints.retention == CacheRetentionHint::Disposable;
     out.hints.reserve(message_boundaries.size() + hints.markers.size() + 3U);
@@ -1258,8 +1475,9 @@ public:
                     : options.architecture == Architecture::Hy4Flash    ? fi::ProcessorOptions{}
                     : options.architecture == Architecture::MuseGlimmer ? fi::ProcessorOptions{}
                                                                         : processor_options(resources)),
-          vision_enabled(options.vision_enabled), max_context(options.max_context),
-          automatic_long_anchors(options.automatic_long_anchors),
+          vision_enabled(options.vision_enabled), audio_enabled(options.audio_enabled),
+          max_context(options.max_context),
+          message_anchor_limit(options.message_anchor_limit),
           long_anchor_min_spacing_tokens(options.long_anchor_min_spacing_tokens),
           progress_anchor_tokens(options.progress_anchor_tokens),
           grafts(std::move(options.grafts)), steering(std::move(options.steering)),
@@ -1268,13 +1486,27 @@ public:
             throw std::invalid_argument("progress anchors need a stride of at least " +
                                         std::to_string(kMinimumProgressAnchorTokens) + " tokens");
         }
+        if (audio_enabled) {
+            if (!resources.audio) {
+                throw std::invalid_argument("audio is enabled for a model without an audio tower");
+            }
+            processor.audio = resources.audio;
+            // Sound alone takes the placeholders and positions of the pictures' dialect.
+            if (!processor.minicpm) { processor.minicpm.emplace(); }
+        }
         const bool gemma_media = options.architecture == Architecture::Gemma4 && vision_enabled;
         const bool deepseek_media =
             options.architecture == Architecture::DeepSeekV41 && vision_enabled;
         const bool pixtral = options.architecture == Architecture::Mistral5;
         const bool grid_media = (options.architecture == Architecture::Inkling2 || pixtral) && vision_enabled;
         const bool muse_media = options.architecture == Architecture::MuseGlimmer && vision_enabled;
-        if (muse_media) {
+        const bool hy_media = options.architecture == Architecture::Hy4Flash && vision_enabled;
+        if (hy_media) {
+            fi::HyMediaOptions& k = processor.hy.emplace(hy_media_options(resources));
+            if (options.vision_max_merged_tokens != 0) {
+                k.max_tokens = std::min(k.max_tokens, options.vision_max_merged_tokens);
+            }
+        } else if (muse_media) {
             fi::MuseMediaOptions& m = processor.muse.emplace(muse_media_options(resources));
             if (options.vision_max_merged_tokens != 0) {
                 m.image_tokens = std::min(m.image_tokens, options.vision_max_merged_tokens);
@@ -1306,6 +1538,16 @@ public:
             }
             g.image_tokens = std::min(g.image_tokens, g.max_tokens);
             g.video_tokens = std::min(g.video_tokens, g.max_tokens);
+        } else if (processor.minicpm && vision_enabled) {
+            fi::MiniCpmMediaOptions& k = *processor.minicpm;
+            k.patch_features           = static_cast<int>(resources.vision_patch_features);
+            if (options.vision_max_merged_tokens != 0) {
+                k.max_tokens   = std::min(k.max_tokens, options.vision_max_merged_tokens);
+                k.frame_tokens = std::min(k.frame_tokens, options.vision_max_merged_tokens);
+            }
+            vision_units.batch_tokens = std::max(k.max_tokens, k.frame_tokens);
+            // Each sampled frame becomes its patches as it is decoded; bound the source work apart.
+            processor.max_decoded_video_pixels = 8ULL << 30;
         } else {
             fi::bound_merged_tokens(processor, options.vision_max_merged_tokens);
         }
@@ -1318,10 +1560,11 @@ public:
         if (options.vision_adaptive_video && vision_enabled &&
             (options.architecture == Architecture::Qwen4Exp ||
              options.architecture == Architecture::Qwen4)) {
-            video_batch_tokens = options.vision_max_merged_tokens == 0
+            vision_units.batch_tokens = options.vision_max_merged_tokens == 0
                                      ? static_cast<std::uint32_t>(kMaximumVisionItemTokens)
                                      : options.vision_max_merged_tokens;
-            processor.video_group_tokens = std::max<std::uint32_t>(1, video_batch_tokens / 2);
+            processor.video_group_tokens =
+                std::max<std::uint32_t>(1, vision_units.batch_tokens / 2);
             // Bound source work separately from retained frames (each is resized immediately).
             processor.max_decoded_video_pixels = 8ULL << 30;
         }
@@ -1343,24 +1586,34 @@ public:
             muse_media ? std::uint64_t(processor.muse->merge) * processor.muse->merge
             : grid_media       ? std::uint64_t(processor.image_grid->merge) * processor.image_grid->merge
             : deepseek_media ? std::uint64_t(processor.deepseek->merge) * processor.deepseek->merge
+            : hy_media       ? std::uint64_t(processor.hy->merge) * processor.hy->merge
             : gemma_media  ? std::uint64_t(processor.gemma->pooling) * processor.gemma->pooling
-                           : kRawPatchesPerVisionToken;
+            : processor.minicpm
+                ? std::uint64_t(processor.minicpm->cell) * processor.minicpm->cell
+                : kRawPatchesPerVisionToken;
         const std::uint64_t patch_features =
             muse_media ? std::uint64_t(6) * processor.muse->patch * processor.muse->patch
             : grid_media       ? std::uint64_t(3) * processor.image_grid->patch * processor.image_grid->patch
             : deepseek_media ? std::uint64_t(3) * processor.deepseek->patch * processor.deepseek->patch
+            : hy_media       ? std::uint64_t(3) * processor.hy->patch * processor.hy->patch
             : gemma_media  ? std::uint64_t(3) * processor.gemma->patch * processor.gemma->patch
-                           : kPreparedVisionPatchFeatures;
+            : processor.minicpm ? std::uint64_t(processor.minicpm->patch_features)
+                                : kPreparedVisionPatchFeatures;
+        vision_units.patches_per_token = patches_per_token;
+        vision_units.patch_features    = patch_features;
         processor.max_vision_tokens = vision_tokens;
         processor.max_raw_patches =
             vision_tokens * std::max(patches_per_token, muse_video_side * muse_video_side);
-        if (vision_enabled) {
+        if (vision_enabled || audio_enabled) {
             processor.max_patch_bytes = options.media_live_bytes;
             const std::uint64_t token_bytes =
                 patches_per_token * patch_features * sizeof(std::uint16_t);
-            const std::uint64_t item_tokens =
-                std::min<std::uint64_t>(vision_tokens, kMaximumVisionItemTokens);
-            if (item_tokens * token_bytes > options.media_live_bytes) {
+            const std::uint64_t item_tokens = std::min<std::uint64_t>(
+                vision_tokens, processor.minicpm
+                                   ? std::uint64_t(processor.minicpm->frame_tokens) *
+                                         std::uint64_t(processor.minicpm->frames)
+                                   : kMaximumVisionItemTokens);
+            if (vision_enabled && item_tokens * token_bytes > options.media_live_bytes) {
                 throw std::invalid_argument(
                     "the media live-byte capacity (--media-live-mib) cannot hold one Vision item "
                     "of " + std::to_string(item_tokens) + " merged tokens (" +
@@ -1382,6 +1635,18 @@ public:
                                                      : std::string_view{};
             },
             [&](std::string_view text) { return tokenizer->encode(text); });
+        token_text = std::make_shared<const runtime::TokenText>(
+            [tokens = tokenizer](TokenId id) {
+                return tokens->is_valid_token(id) && !tokens->is_special_token(id) &&
+                               !tokens->is_added_token(id)
+                           ? tokens->decode_token_bytes(id)
+                           : std::string_view{};
+            },
+            [tokens = tokenizer](std::string_view bytes) {
+                return tokens->encode(
+                    bytes.substr(0, text::unicode_internal::whole_characters(bytes)),
+                    {.parse_added_tokens = false});
+            });
         ngram_sources_enabled = options.ngram_sources_enabled;
         ngram_archive_enabled = options.ngram_archive_enabled;
         if (ngram_archive_enabled) {
@@ -1397,6 +1662,9 @@ public:
         if (options.architecture == Architecture::Inkling2) {
             sampling = artifact_sampling(sampling, resources);
         }
+        // Gemma 4 thinks only when asked, whatever its template says.
+        sampling.thinks_by_default = options.architecture != Architecture::Gemma4 &&
+                                     chat_template.thinks_by_default();
         for (const int token : tokenizer->default_stop_token_ids()) {
             if (!tokenizer->is_valid_token(token)) {
                 throw std::invalid_argument(
@@ -1595,6 +1863,12 @@ public:
                           : fi::ToolCallSyntax::Qwen;
     }
 
+    // Gemma 4, Flint and Hy4-Flash write calls in markup that has no grammar for a schema's
+    // arguments here.
+    [[nodiscard]] bool markup_without_strict_calls() const noexcept {
+        return gemma || hy4 || (flint && !mistral5);
+    }
+
     // The graft a request names, or null for none.
     [[nodiscard]] const PromptGraft* find_graft(const std::string& name) const {
         if (name.empty()) { return nullptr; }
@@ -1617,10 +1891,11 @@ public:
     fi::CompiledChatTemplate chat_template;
     std::shared_ptr<const fi::Tokenizer> tokenizer;
     std::shared_ptr<const runtime::DigitTokens> digits;
+    std::shared_ptr<const runtime::TokenText> token_text;
     // The tokens of recent replies (ContextCacheHints::keep_sampled_tokens).
     std::shared_ptr<fi::SampledRuns> sampled_runs = std::make_shared<fi::SampledRuns>();
     fi::ProcessorOptions processor;
-    std::uint32_t video_batch_tokens = 0;
+    VisionUnits vision_units;
     std::shared_ptr<fi::MediaPreprocessCache> media_cache;
     StopPolicy defaults;
     ModelSamplingDefaults sampling;
@@ -1644,13 +1919,14 @@ public:
     std::vector<TokenId> ngram_think_open, ngram_think_close;
     std::vector<TokenId> ngram_boundaries;
     bool vision_enabled                          = true;
+    bool audio_enabled                           = false;
     std::uint32_t max_context                    = 0;
     // Startup-fixed, published once through Frontend::publish_long_anchor_limit while the Engine
     // is still single-threaded; atomic so the request threads that read it see the published value
     // without a data race on a const shared implementation.
-    mutable std::atomic<std::uint32_t> automatic_long_anchors{0};
+    mutable std::atomic<std::uint32_t> message_anchor_limit{0};
     std::uint32_t long_anchor_min_spacing_tokens = 0;
-    std::uint32_t progress_anchor_tokens         = 0;
+    mutable std::atomic<std::uint32_t> progress_anchor_tokens{0};
     std::vector<PromptGraft> grafts;
     std::shared_ptr<const Steering> steering;
     bool loop_cd = false;
@@ -1668,6 +1944,21 @@ public:
 
     // The request's adapter scales and their cache identity; before the prompt's block keys,
     // which carry that identity.
+    // Refuses media whose tower the Engine did not load.
+    void require_towers(std::span<const fi::ChatMessage> messages) const {
+        for (const fi::ChatMessage& message : messages) {
+            if (!vision_enabled && message.has_pictures()) {
+                throw std::invalid_argument("Vision is disabled for this Engine");
+            }
+            if (!audio_enabled && message.has_media() &&
+                std::any_of(message.parts.begin(), message.parts.end(), [](const fi::ChatPart& part) {
+                    return part.kind == fi::ChatPartKind::Audio;
+                })) {
+                throw std::invalid_argument("audio input is disabled for this Engine");
+            }
+        }
+    }
+
     void assign_lora(PreparedPromptData& prompt,
                      const std::optional<std::vector<LoraScale>>& lora) const {
         static const Steering kNone;
@@ -1715,6 +2006,7 @@ PromptPreparationStats PreparedPrompt::preparation_stats() const noexcept {
         .media_bytes                   = stats.media_bytes,
         .raw_patches                   = stats.raw_patches,
         .vision_tokens                 = stats.vision_tokens,
+        .audio_tokens                  = stats.audio_tokens,
         .patch_bytes                   = stats.patch_bytes,
         .media_cache_hits              = stats.media_cache_hits,
         .media_cache_misses            = stats.media_cache_misses,
@@ -1749,9 +2041,10 @@ const ModelSamplingDefaults& Frontend::sampling_defaults() const noexcept {
 }
 
 void Frontend::publish_long_anchor_limit(std::uint32_t anchors) noexcept {
-    // Only a frontend that anchors automatically offers the grid the resolved count sizes.
-    if (impl_->automatic_long_anchors.load(std::memory_order_relaxed) == 0) { return; }
-    impl_->automatic_long_anchors.store(anchors, std::memory_order_relaxed);
+    // The hybrid tree and a disabled catalog have no private checkpoint capacity.
+    if (impl_->message_anchor_limit.load(std::memory_order_relaxed) == 0) { return; }
+    if (!anchors) { impl_->progress_anchor_tokens.store(0, std::memory_order_relaxed); }
+    impl_->message_anchor_limit.store(anchors, std::memory_order_relaxed);
 }
 
 Frontend make_frontend(const FrontendResources& resources, FrontendOptions options) {
@@ -1855,13 +2148,14 @@ BranchedPrompt split_branches(std::vector<PreparedPrompt> prompts) {
     if (data.graft_frontier > prefix) {
         data.graft_name.clear();
         data.graft_frontier = 0;
+        data.lora_key = {};
     }
     // A read drafts nothing: it takes no n-gram index or archive views.
     data.ngram_archive_sources.clear();
     data.ngram_snapshot.reset();
     data.ngram_sources.clear();
     data.ngram_index.reset();
-    detail::prompt_block_keys(data, data.block_hashes, data.block_extras);
+    detail::prompt_block_keys(data);
     out.prefix = PreparedPrompt(std::make_unique<PreparedPromptData>(std::move(data)));
     return out;
 }
@@ -1892,7 +2186,8 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
     message_roles.reserve(input.messages.size());
     for (const ChatMessage& message : input.messages) { message_roles.push_back(message.role); }
     const auto tool_call_output = fi::build_tool_call_output_contract(
-        options.tool_jsons, !options.tool_jsons.empty(), options.forced_tool_name);
+        options.tool_jsons, !options.tool_jsons.empty(), options.forced_tool_name,
+        impl_->markup_without_strict_calls() ? StrictTools::Declared : options.strict_tools);
     const std::optional<std::uint32_t> leading_boundary =
         leading_instruction_boundary(message_roles);
     std::vector<PromptCacheMarker> rendered_markers = cache_hints.markers;
@@ -1911,13 +2206,12 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
     const bool has_media =
         std::any_of(messages.begin(), messages.end(),
                     [](const fi::ChatMessage& message) { return message.has_media(); });
-    if (has_media && !impl_->vision_enabled) {
-        throw std::invalid_argument("Vision is disabled for this Engine");
-    }
+    impl_->require_towers(messages);
 
     auto prepared              = std::make_unique<PreparedPromptData>();
     PreparedPromptData& result = *prepared;
     result.digits              = impl_->digits;
+    result.token_text          = impl_->token_text;
     result.tool_call_output    = tool_call_output;
     impl_->assign_lora(result, options.lora);
     // A request that does not draft reads one token: it needs no proposal sources or index.
@@ -1972,13 +2266,15 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
         }
         for (std::size_t i = 0; i < processed.vision_items.size(); ++i) {
             append_vision_execution_items(
-                result, convert_vision_item(std::move(processed.vision_items[i])),
-                std::move(processed.media_payloads[i]), impl_->video_batch_tokens);
+                result, std::move(processed.vision_items[i]),
+                std::move(processed.media_payloads[i]), impl_->vision_units,
+                impl_->processor.audio);
         }
         result.prepare.media_items              = processed.stats.media_items;
         result.prepare.media_bytes              = processed.stats.media_bytes;
         result.prepare.raw_patches              = processed.stats.raw_patches;
         result.prepare.vision_tokens            = processed.stats.vision_tokens;
+        result.prepare.audio_tokens             = processed.stats.audio_tokens;
         result.prepare.attention_pairs          = processed.stats.attention_pairs;
         result.prepare.patch_bytes              = processed.stats.patch_bytes;
         result.prepare.media_cache_hits         = processed.stats.media_cache_hits;
@@ -2012,7 +2308,10 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
             std::chrono::duration<double>(Clock::now() - tokenize_started).count();
         fi::check_preparation_control(control, "tokenization");
         if (encoded.input_ids.size() > prompt_context) {
-            throw_context_length_exceeded(impl_->max_context);
+            try {
+                fi::throw_prompt_too_long(*impl_->tokenizer, rendered, fi::kQwenMediaPads,
+                                          prompt_context, impl_->max_context);
+            } catch (const fi::ProcessorError& error) { throw_processor_error(error); }
         }
         result.token_ids                   = std::move(encoded.input_ids);
         result.prepare.sampled_tokens      = encoded.sampled_tokens;
@@ -2107,7 +2406,7 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
         std::move(cache_hints), message_count, message_boundaries, rendered_markers,
         cache_boundaries, result.vision_items, engine_tool_marker_index, leading_boundary,
         checked_token_count(result.token_ids.size()),
-        impl_->automatic_long_anchors.load(std::memory_order_relaxed),
+        impl_->message_anchor_limit.load(std::memory_order_relaxed),
         impl_->long_anchor_min_spacing_tokens, impl_->progress_anchor_tokens,
         (graft && !is_direct_graft) ? graft_context_slots(*graft) : 0U,
         is_direct_graft ? graft_context_slots(*graft) : 0U);
@@ -2115,7 +2414,7 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
         fi::check_preparation_control(control, "ngram index");
         build_ngram_index(result);
     }
-    detail::prompt_block_keys(result, result.block_hashes, result.block_extras);
+    detail::prompt_block_keys(result);
     result.prepare.seconds = std::chrono::duration<double>(Clock::now() - start).count();
     return PreparedPrompt(std::move(prepared));
 }
@@ -2133,9 +2432,7 @@ std::uint32_t Frontend::count_tokens(PromptInput input, const PreparationControl
     const bool has_media =
         std::any_of(messages.begin(), messages.end(),
                     [](const fi::ChatMessage& message) { return message.has_media(); });
-    if (has_media && !impl_->vision_enabled) {
-        throw std::invalid_argument("Vision is disabled for this Engine");
-    }
+    impl_->require_towers(messages);
     if (!has_media) {
         const fi::RenderedChat rendered = impl_->chat_template.render(
             messages, render_options(options, impl_->tool_call_syntax()), control);
@@ -2199,7 +2496,7 @@ PreparedPrompt Frontend::prepare_tokens(std::vector<TokenId> token_ids, bool all
                                         const std::optional<std::vector<LoraScale>>& lora) const {
     const auto start = Clock::now();
     if (token_ids.size() > impl_->max_context) {
-        throw_context_length_exceeded(impl_->max_context);
+        throw_context_length_exceeded(token_ids.size(), impl_->max_context);
     }
     (void)checked_token_count(token_ids.size());
     for (const TokenId token : token_ids) {
@@ -2211,6 +2508,7 @@ PreparedPrompt Frontend::prepare_tokens(std::vector<TokenId> token_ids, bool all
     auto prepared              = std::make_unique<PreparedPromptData>();
     PreparedPromptData& result = *prepared;
     result.digits              = impl_->digits;
+    result.token_text          = impl_->token_text;
     result.token_ids           = std::move(token_ids);
     impl_->assign_lora(result, lora);
     if (impl_->ngram_sources_enabled && speculative_drafting) {
@@ -2221,7 +2519,7 @@ PreparedPrompt Frontend::prepare_tokens(std::vector<TokenId> token_ids, bool all
         result.ngram_archive_sources.push_back({result.token_ids, NgramSourceKind::Text});
     }
     assign_text_positions(result);
-    detail::prompt_block_keys(result, result.block_hashes, result.block_extras);
+    detail::prompt_block_keys(result);
     result.identity.reusable                  = allow_prefix_identity;
     result.context_cache.retention            = runtime::RetentionClass::RecentPrivate;
     result.context_cache.update_session_index = false;
@@ -2247,7 +2545,7 @@ PreparedPrompt Frontend::append_read_tokens(PreparedPrompt prompt,
     if (prompt.data_ == nullptr) { throw std::invalid_argument("prepared prompt is empty"); }
     const std::size_t previous = prompt.data_->token_ids.size();
     if (previous > impl_->max_context || tokens.size() > impl_->max_context - previous) {
-        throw_context_length_exceeded(impl_->max_context);
+        throw_context_length_exceeded(previous + tokens.size(), impl_->max_context);
     }
     for (const TokenId token : tokens) {
         if (!impl_->tokenizer->is_valid_token(token)) {
@@ -2280,7 +2578,7 @@ PreparedPrompt Frontend::append_read_tokens(PreparedPrompt prompt,
     data.token_ids.insert(data.token_ids.end(), tokens.begin(), tokens.end());
     data.token_types.resize(count, 0);
     data.positions = std::move(positions);
-    detail::prompt_block_keys(data, data.block_hashes, data.block_extras);
+    detail::prompt_block_keys(data);
     return prompt;
 }
 
@@ -2292,7 +2590,7 @@ PreparedPrompt Frontend::continue_prompt(const PreparedPrompt& prompt,
     const PreparedPromptData& source = *prompt.data_;
     const std::size_t previous       = source.token_ids.size();
     if (previous > impl_->max_context || generated.size() > impl_->max_context - previous) {
-        throw_context_length_exceeded(impl_->max_context);
+        throw_context_length_exceeded(previous + generated.size(), impl_->max_context);
     }
     for (const TokenId token : generated) {
         if (!impl_->tokenizer->is_valid_token(token)) {
@@ -2337,6 +2635,7 @@ PreparedPrompt Frontend::continue_prompt(const PreparedPrompt& prompt,
     data.lora_scales           = source.lora_scales;
     data.lora_key              = source.lora_key;
     data.digits                = source.digits;
+    data.token_text            = source.token_text;
     data.loop_cd_off           = source.loop_cd_off;
     // A later rewind at or after this one resumes from the end of this prompt.
     if (!generated.empty() && data.identity.reusable) {
@@ -2354,7 +2653,7 @@ PreparedPrompt Frontend::continue_prompt(const PreparedPrompt& prompt,
     } else if (source.ngram_index) {
         build_ngram_index(data);
     }
-    detail::prompt_block_keys(data, data.block_hashes, data.block_extras);
+    detail::prompt_block_keys(data);
     return PreparedPrompt(std::move(prepared));
 }
 
@@ -2366,6 +2665,11 @@ std::vector<TokenId> Frontend::tokenize_text(std::string_view text, bool parse_s
 const runtime::DigitTokens& Frontend::digit_tokens() const {
     if (impl_ == nullptr) { throw std::logic_error("frontend is empty"); }
     return *impl_->digits;
+}
+
+const runtime::TokenText& Frontend::token_text() const {
+    if (impl_ == nullptr) { throw std::logic_error("frontend is empty"); }
+    return *impl_->token_text;
 }
 
 std::string Frontend::token_bytes(TokenId token) const {
@@ -2408,7 +2712,7 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
     const auto& tools       = prompt.data_->tool_call_output;
     const bool strict_tools = tools && fi::has_strict_tools(*tools);
     const bool flint_syntax = impl_->flint && !impl_->mistral5;
-    if (strict_tools && (impl_->gemma || flint_syntax || impl_->hy4)) {
+    if (strict_tools && impl_->markup_without_strict_calls()) {
         throw std::invalid_argument("strict tool arguments need Qwen's, DeepSeek's, Inkling's, "
                                     "Mistral 5's or Muse Glimmer's tool-call syntax, which " +
                                     std::string(impl_->gemma   ? "Gemma 4"
@@ -2421,7 +2725,7 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
                                     "DeepSeek's, Inkling's, Mistral 5's or Muse Glimmer's "
                                     "tool-call syntax, which Flint does not use");
     }
-    if (structured.kind != StructuredOutputKind::None || strict_tools) {
+    const auto constrain = [&] {
         if (structured.kind != StructuredOutputKind::None &&
             (!caller_stop.token_ids.empty() || !caller_stop.strings.empty() ||
              !caller_stop.include_model_defaults || output.raw || output.plain_text ||
@@ -2540,7 +2844,10 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
             const auto cache_bytes = text::StructuredCompiler::kCacheBytes /
                                      (impl_->separate_call_vocabulary ? 2 : 1);
             compiler_for_request() = std::make_unique<text::StructuredCompiler>(
-                std::move(vocab), impl_->tokenizer->default_stop_token_ids(), cache_bytes);
+                std::move(vocab), impl_->tokenizer->default_stop_token_ids(), cache_bytes,
+                [tokenizer = impl_->tokenizer](std::string_view text) {
+                    return tokenizer->encode(text);
+                });
         }
         auto& compiler = *compiler_for_request();
         if (structured.kind != StructuredOutputKind::None && tools && !impl_->inkling &&
@@ -2563,6 +2870,19 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
             const auto format = impl_->deepseek ? fi::deepseek_tool_call_text_format(*tools)
                                                 : fi::tool_call_text_format(*tools);
             grammar = compiler.compile_format(format, envelope);
+        }
+    };
+    if (structured.kind != StructuredOutputKind::None || strict_tools) {
+        try {
+            constrain();
+        } catch (const std::invalid_argument&) {
+            // Only PromptOptions::strict_tools made these tools strict: without a grammar of them
+            // all, the calls are as free as they are without the option.
+            if (structured.kind != StructuredOutputKind::None ||
+                fi::declares_strict_tools(*tools)) {
+                throw;
+            }
+            reasoning_call = {};
         }
     }
     // The tokens as text: a special token has none, and separates the text around it.

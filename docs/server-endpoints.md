@@ -19,7 +19,7 @@ Check readiness, inspect slots, monitor usage or suspend a model.
 | `GET /props` | llama.cpp-shaped server properties: default sampling, context, lanes, modalities (see [Props](#props)) |
 | `GET /lora-adapters` | the loaded LoRA adapters with their ids and startup scales (see [LoRA adapters and control vectors](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#lora-adapters-and-control-vectors)) |
 | `GET /v1` | endpoint index for the announced API base: the model alias and this table |
-| `GET /v1/models` | configured OpenAI model alias, effective context limit (`max_model_len`, also as `context_window` and `context_length`), input modalities (`modalities.vision` and an OpenRouter-style `architecture`), and a llama.cpp-compatible `meta` object (see [Models](#models)) |
+| `GET /v1/models` | configured OpenAI model alias, effective context limit (`max_model_len`, also as `context_window` and `context_length`), input modalities (`modalities` and an OpenRouter-style `architecture`), and a llama.cpp-compatible `meta` object (see [Models](#models)) |
 | `GET /v1/models/{id}` | lookup of the configured alias with the same fields |
 | `GET /v1/models/{id}/residency` | whether the model is resident or suspended, what a suspend releases and holds (see [Model suspend](#model-suspend)) |
 | `POST /v1/models/{id}/suspend`, `POST /v1/models/{id}/resume` | give the model's device memory back while idle, and take it again (`--model-suspend`) |
@@ -28,6 +28,7 @@ Check readiness, inspect slots, monitor usage or suspend a model.
 | `POST /completion`, `POST /completions` | llama.cpp's native completion of a raw prompt |
 | `POST /tokenize`, `POST /detokenize` | the model's tokenizer, in llama.cpp's shape |
 | `POST /apply-template` | the prompt a chat request renders to, as text, without generation |
+| `POST /v1/audio/transcriptions`, `POST /v1/audio/translations` | the words of a sound file, as spoken or in English, with `--audio` (see [Transcription](https://iamwavecut.github.io/ninfer-all/docs/media.html#transcription)) |
 | `POST /v1/rerank`, `POST /rerank` (and `/reranking`) | documents ranked by relevance to a query, scored by the model (see [Rerank](https://iamwavecut.github.io/ninfer-all/docs/completion.html#rerank)) |
 | `POST /v1/systemone` | typed questions about a state answered by the model, TypeSafe's System One API (see [Typed decisions](https://iamwavecut.github.io/ninfer-all/docs/decisions.html#typed-decisions)) |
 | `POST /v1/decisions` | the same reads in OpenAI's Decisions API shape |
@@ -90,7 +91,7 @@ read-only and fills only the llama.cpp fields NInfer can state truthfully:
 `max_tokens` are the [default output limit](https://iamwavecut.github.io/ninfer-all/docs/scheduling.html#default-output-limit): `-1`, llama.cpp's "no fixed
 cap", when it is derived per request from the prompt and lane share, or the `--default-max-tokens`
 cap. The sampler is the loaded model's preset for the default thinking mode (thinking unless
-`--no-thinking`) under the process sampling flags and `--greedy`; request fields still override it
+`--no-thinking` or the template says otherwise) under the process sampling flags and `--greedy`; request fields still override it
 per request. `seed` is `--seed`, or `-1` when requests draw a fresh random seed. `model_alias` is the
 public model id and `model_path` the artifact path the server was started with.
 `cors_proxy_enabled` reports `--webui-mcp-proxy` (see [WebUI](#webui)). `build_info` is
@@ -198,6 +199,10 @@ curl http://127.0.0.1:8080/v1/load -H 'Authorization: Bearer local-secret'
   Qwen3.5-core models; `kv_capacity_pages` 0) gives each sequence a cache of `max_context` positions,
   so its `kv_capacity_tokens` is `max_context` times `max_concurrency`. With `--kv-page-budget` such
   a family reports the pool's pages here, but no occupied pages or tokens under `occupancy`.
+- For the Qwen3.5 prefix tree, `occupancy.host_state_slots` counts host state images,
+  including pending writes. `occupancy.host_kv_bytes` counts KV blocks and partial pages.
+  With separate limits, each capacity covers only its own pool. With one shared budget,
+  each capacity is the maximum if the other pool is empty. Do not add these maxima.
 - `requests.admitted` counts requests holding ingress capacity, from preparation until the response
   is released; a new generation request is rejected with `server_overloaded` (HTTP 429, or 529 on
   Anthropic endpoints, with [`Retry-After`](https://iamwavecut.github.io/ninfer-all/docs/scheduling.html#execution-behavior)) when it would exceed
@@ -248,7 +253,9 @@ allocation the model owns -- weights, KV cache and recurrent state, workspace, o
 Graphs, block tables and Host caches stay as they are. A resume maps fresh memory at the same
 addresses, uploads the weights and copies the retained state back, so conversations retained before
 the suspend reuse their prefixes afterwards exactly as before. It needs CUDA virtual memory
-management on every device and cannot be combined with `--wddm-evictable-budget`. The other
+management on every device and cannot be combined with `--wddm-evictable-budget`. A DFlash2
+drafter's codebooks stay in host memory on such a server
+([DFlash2 drafting](https://iamwavecut.github.io/ninfer-all/docs/drafting.html)). The other
 families have no suspend and refuse the flag at startup, except where a
 [router](https://iamwavecut.github.io/ninfer-all/docs/routing.html#several-models-router) gives it to all its models.
 
@@ -286,9 +293,12 @@ counts, the last of each with its duration and the bytes it moved (`state_bytes`
 
 ### Slots
 
-A slot is one private context-cache cell: the place a finished conversation is retained so its next
-turn reuses the cached prefix. There are `--max-private-continuations` slots. `GET /slots` lists them
-like llama.cpp's endpoint and reads only published state, so it never waits on the GPU:
+A slot identifies a conversation. In the prefix tree the slot refers to its checkpoints
+without copying KV. There is one public slot per lane by default. With an explicit
+`--max-private-continuations` limit the tree can keep more slots than active lanes.
+A continued conversation can reuse its slot. A new one takes an empty slot or replaces
+an inactive session.
+`GET /slots` reads only published state and does not wait on the GPU.
 
 ```json
 [{"id": 0, "is_processing": false, "retained": true, "session_digest": "8c3f1e0a7b2d4c19",
@@ -325,17 +335,32 @@ prefix reuses, including from its checkpoints. A snapshot restores only on a ser
 model artifact, weight formats, KV dtype, speculative backend, draft tokens and draft head; DFlash
 servers do not support persistence.
 
-A restore that finds the device's pages or state images held releases the least recently used
-retained sessions and prefixes until its own fits, as a new request would, also while other requests
-run; it is refused only when the running requests leave too little. Files are written to a temporary
+The server writes the bytes to a temporary
 name and renamed, and end with their length and a checksum, which restore verifies before it
 allocates anything. Up to eight threads copy, hash and read a deep session's bytes. A save returns
 once the operating system has the file in its page cache, before the drive does.
 
-Slots belong to the checkpoint catalog: `--slot-save-path` selects it in place of the default hybrid
-prefix cache, and the slot options are refused with `--use-alt-prefix-caching` and
-`--no-prefix-reuse`. They are independent of the disk tier (`--disk-kv-path`), which spills evicted
-conversations on its own, keyed by prompt digest.
+With prefix reuse enabled, the default Qwen3.5 hybrid cache reports one slot per execution
+lane. While a request runs, the slot lists the prompt and reused token counts. When the request
+publishes an endpoint, the slot reports the session digest and its surviving checkpoints.
+The reply includes the slot and digest only for a retained endpoint. A short continuation may
+reuse an earlier checkpoint without publishing one. The slot then has no retained session.
+Reassigning the lane or evicting the endpoint clears the association. Reading the slot neither
+pins cache pages nor counts as a cache hit.
+
+With `--slot-save-path`, the hybrid cache keeps endpoints even for short replies. A file
+contains the session tokens, full blocks once, and the surviving checkpoints with their
+partial pages. Save needs temporary RAM for one file image. Restore shares matching blocks
+and checkpoints. With a host tier, the missing pages must fit there.
+With `--host-cache-mib 0`, the device must have enough pages and snapshot slots.
+The transfer uses temporary RAM for one page or one state image.
+Save reads any device-only pages directly into the file image. Keep the same build, artifact path and
+modification time, adapters and execution settings. Erase removes the slot association and
+its exclusive checkpoints. Other branches can still reuse shared pages.
+
+Use release `2026-12-31.6` for old catalog files. The server refuses to restore or overwrite these files.
+Slot files require prefix reuse. The disk tier (`--disk-kv-path`) uses the prompt digest
+to identify evicted conversations.
 
 On every family but the Qwen3.5-core models a slot is one of the Engine's `--max-concurrency`
 sequences, and its session what the sequence holds once no request runs
@@ -369,7 +394,9 @@ A failed restore leaves the slot empty.
 With `--auto-save-evicted`, a session last saved to or restored from a file is written back to that
 file, on a background thread, before an involuntary eviction destroys it, whether a request or
 another session's restore takes its room. Continuing the conversation keeps the binding, so the file
-tracks its newest turn. An explicit erase never writes.
+tracks its newest turn. The hybrid cache follows an exact continuation from a bound
+endpoint, including its last sampled token. Reassigning the lane or evicting its endpoint
+writes the session only if it grew. An explicit erase never writes.
 A spill never replaces a file with a shallower copy of the session than the last save or restore
 recorded, and at most two spills wait for the writer. An explicit save, restore or erase of a file
 supersedes every spill of it still waiting (a restore first writes the waiting spills of the file it
@@ -441,10 +468,10 @@ they advance during a long request rather than at its completion, and their rati
 | `ninfer:context_selections_total{source}` | counter | admissions by the context-cache source they started from: `root` (a miss, prefilled from token zero), `private_endpoint`, `private_turn_closure`, `private_response_replay`, `private_long_anchor`, `shared_stable_prefix`; the hit rate is 1 - root / all |
 | `ninfer:context_pressure_events_total{event}` | counter | what pressure planning did to inactive owners: `private_owner_evicted`, `private_owner_degraded`, `shared_owner_evicted`, `shared_owner_degraded`, `checkpoint_dropped` |
 | `ninfer:context_pressure_searches_total{result}` | counter | pressure planning searches: `started`, `budget_exhausted`, `maximal_fallback` |
-| `ninfer:context_transfer_bytes_total{object,direction}` | counter | context-cache bytes moved between Device and Host: `object` `state`, `main_kv` or `backend_kv`, `direction` `d2h` or `h2d` |
+| `ninfer:context_transfer_bytes_total{object,direction}` | counter | context-cache bytes moved between Device and Host: `object` `state`, `main_kv` or `backend_kv`, `direction` `d2h` or `h2d`. The prefix tree counts each transferred partial tail as one page per enabled pool. The totals exclude slab padding. |
 | `ninfer:context_transfer_seconds_total` | counter | time admissions waited for context-cache transfers |
 | `ninfer:context_historical_fork_hits_total` | counter | admissions that forked a historical checkpoint instead of the latest endpoint |
-| `ninfer:context_occupancy{pool}` | gauge | `device_state_slots`, `host_state_slots`, `device_main_kv_pages`, `device_backend_kv_pages`, `device_kv_tokens`, `host_kv_bytes` in use; an Engine without KV pages (every family but the Qwen3.5-core models, unless `--kv-page-budget` gives it a pool) has only `device_kv_tokens` and `host_kv_bytes` |
+| `ninfer:context_occupancy{pool}` | gauge | `device_state_slots`, `host_state_slots`, `device_main_kv_pages`, `device_backend_kv_pages`, `device_kv_tokens`, `host_kv_bytes` in use, and `host_pinned_bytes`, the host memory the cache holds for its entries and for more; an Engine without KV pages (every family but the Qwen3.5-core models, unless `--kv-page-budget` gives it a pool) has only `device_kv_tokens`, `host_kv_bytes` and `host_pinned_bytes` |
 | `ninfer:gpu_utilization_percent{device}` | gauge | share of NVML's last sample period in which a kernel ran, 0-100 |
 | `ninfer:gpu_memory_utilization_percent{device}` | gauge | share of that period in which device memory was read or written, 0-100 |
 | `ninfer:gpu_memory_used_bytes{device}`, `ninfer:gpu_memory_total_bytes{device}` | gauge | device memory in use by all processes, and the device's total |
@@ -502,9 +529,10 @@ catches up. It reaches any host, so enable it only on a trusted bind address.
 effective `max_model_len` (the `--max-context` ceiling). No client ecosystem agrees on one name for
 the context limit, so the same value is also reported as `context_window` (Anthropic's Models API)
 and `context_length` (OpenRouter, Ollama). Input modalities appear twice: `modalities.vision`
-(whether `--vision` accepts images) and an OpenRouter-style `architecture` object,
-`{"input_modalities": ["text", "image", "video"], "output_modalities": ["text"]}`, whose image and
-video entries appear only with `--vision`. A `meta` object in the shape exposed by `llama.cpp`
+and `modalities.audio` (whether `--vision` accepts images and `--audio` sound) and an OpenRouter-style
+`architecture` object,
+`{"input_modalities": ["text", "image", "video", "audio"], "output_modalities": ["text"]}`, whose image
+and video entries appear only with `--vision` and audio with `--audio`. A `meta` object in the shape exposed by `llama.cpp`
 completes it. The `meta` facts describe the registered artifact behind the alias:
 
 | Field | Meaning |

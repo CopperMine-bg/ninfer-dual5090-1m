@@ -29,8 +29,14 @@ using runtime::prefix_cache::TapPlannerConfig;
 namespace {
 
 constexpr auto kFullPage = static_cast<std::uint32_t>(kPagedKVPageSize);
-// Largest single pinned allocation of the Host slab pool.
+// One pinned allocation of the Host slab pool where startup pins all of it: one very large
+// allocation can fail or stall on Windows (WDDM) where several smaller ones succeed.
 constexpr std::size_t kHostChunkBytes = std::size_t{4} << 30U;
+// And where the pool grows while requests run, on a thread of its own: 18 ms each on an
+// RTX 4090 host with an EPYC 7742 (HostPages::allocate_pinned).
+constexpr std::size_t kHostGrowthBytes = std::size_t{64} << 20U;
+// What a growing pool pins at startup, and keeps pinned beyond the slabs in use.
+constexpr std::size_t kHostReserveBytes = std::size_t{512} << 20U;
 
 std::span<const std::byte* const> const_records(const std::vector<std::byte*>& records) noexcept {
     return {reinterpret_cast<const std::byte* const*>(records.data()), records.size()};
@@ -53,7 +59,7 @@ HybridPrefixCache::HybridPrefixCache(const DeviceContext& device, const PrefixIn
                                      qwen3_5::StateImageDevicePool& state_pool,
                                      const HybridHostLayout& host,
                                      std::vector<HybridRestoreLayer> layers,
-                                     StartupPhaseScope* pin_progress)
+                                     const StartupObserver& observer)
     : config_(config), taps_(taps), text_pages_(&text_pages), backend_pages_(backend_pages),
       states_(&states), state_pool_(&state_pool), host_layout_(host), images_(config.max_snapshots),
       layers_(std::move(layers)), produced_(device) {
@@ -82,28 +88,42 @@ HybridPrefixCache::HybridPrefixCache(const DeviceContext& device, const PrefixIn
         }
     }
     if (config.host_slabs != 0) {
-        if (!config.host_blocks || host.slab_bytes == 0 || config.image_slabs != host.image_slabs) {
+        if (host.slab_bytes == 0 || config.image_slabs != host.image_slabs) {
             throw std::invalid_argument("hybrid Host tier configuration is inconsistent");
         }
-        slabs_per_chunk_ = static_cast<std::uint32_t>(
-            std::max<std::size_t>(1U, kHostChunkBytes / host.slab_bytes));
-        const std::uint64_t total = static_cast<std::uint64_t>(config.host_slabs) * host.slab_bytes;
-        std::uint64_t pinned      = 0;
-        host_chunks_.reserve((config.host_slabs + slabs_per_chunk_ - 1U) / slabs_per_chunk_);
-        for (std::uint32_t first = 0; first < config.host_slabs; first += slabs_per_chunk_) {
-            const std::uint32_t slabs = std::min(slabs_per_chunk_, config.host_slabs - first);
-            const std::size_t bytes   = static_cast<std::size_t>(slabs) * host.slab_bytes;
+        const bool grows = HostPages::pins_beside_work();
+        const auto slabs_of = [&](std::size_t bytes) {
+            return static_cast<std::uint32_t>(std::max<std::size_t>(1U, bytes / host.slab_bytes));
+        };
+        slabs_per_chunk_ = slabs_of(grows ? kHostGrowthBytes : kHostChunkBytes);
+        reserve_slabs_   = grows ? std::max(slabs_of(kHostReserveBytes), host.image_slabs + 2U)
+                                 : config.host_slabs;
+        host_chunks_.resize((config.host_slabs + slabs_per_chunk_ - 1U) / slabs_per_chunk_);
+        const std::size_t chunks = std::min<std::size_t>(
+            host_chunks_.size(), (reserve_slabs_ + slabs_per_chunk_ - 1U) / slabs_per_chunk_);
+        const std::uint64_t total =
+            std::uint64_t{std::min<std::uint64_t>(chunks * slabs_per_chunk_, config.host_slabs)} *
+            host.slab_bytes;
+        StartupPhaseScope phase(observer, StartupPhase::HostKvPin, StartupProgressUnit::Bytes,
+                                total);
+        for (std::size_t chunk = 0; chunk < chunks; ++chunk) {
             try {
-                host_chunks_.push_back(std::make_unique<HostPages>(bytes));
-                host_chunks_.back()->pin();
+                host_chunks_[chunk] = HostPages::allocate_pinned(chunk_bytes(chunk));
             } catch (const std::exception& error) {
                 throw std::runtime_error("pinning the hybrid prefix cache Host tier failed after " +
-                                         std::to_string(pinned >> 20U) + " of " +
+                                         std::to_string(pinned_bytes() >> 20U) + " of " +
                                          std::to_string(total >> 20U) + " MiB (" + error.what() +
                                          "); lower --host-cache-mib");
             }
-            pinned += bytes;
-            if (pin_progress != nullptr) { pin_progress->progress(pinned, total); }
+            pinned_slabs_ +=
+                static_cast<std::uint32_t>(host_chunks_[chunk]->size() / host.slab_bytes);
+            phase.progress(pinned_bytes(), total);
+        }
+        phase.complete(total, total);
+        asked_slabs_ = pinned_slabs_;
+        if (grows && pinned_slabs_ < config.host_slabs) {
+            feeder_ = std::make_unique<HostPageFeeder>(
+                [&device] { device.bind_to_current_thread(); });
         }
         CUDA_CHECK(cudaStreamCreateWithFlags(&restore_stream_, cudaStreamNonBlocking));
     }
@@ -282,6 +302,108 @@ StateImageHandle HybridPrefixCache::image(SnapshotRef snapshot) const {
     return images_[snapshot.index];
 }
 
+void HybridPrefixCache::take_idle_image(SnapshotRef snapshot) {
+    const auto handle = image(snapshot);
+    returning_image_ = snapshot;
+    try {
+        index_->release_idle_image(snapshot);
+    } catch (...) {
+        returning_image_ = {};
+        throw;
+    }
+    returning_image_ = {};
+    states_->thaw(handle);
+}
+
+bool HybridPrefixCache::reclaim_idle_image(RankStreams producers, cudaStream_t transfer) {
+    const auto victim = index_->idle_victim();
+    if (!victim.valid()) { return false; }
+    const auto view = index_->snapshot(victim);
+    if (!view.superseded && view.host == CopyState::Absent &&
+        start_snapshot_host_write(victim, {}, producers, transfer)) {
+        while (index_->snapshot(victim).host == CopyState::Filling && await_snapshot_write()) {}
+    }
+    index_->release_idle_image(victim);
+    return true;
+}
+
+bool HybridPrefixCache::write_live_image(SnapshotRef snapshot, StateImageHandle source,
+                                         SnapshotRef keep, RankStreams producers,
+                                         cudaStream_t transfer) {
+    // All producer streams precede this transfer. Wait before the lane can
+    // mutate its image again. Neither the tap nor its cleanup owns the image.
+    attach_image(snapshot, source);
+    transient_image_ = snapshot;
+    try {
+        const bool started = start_snapshot_host_write(snapshot, keep, producers, transfer);
+        if (started) {
+            while (index_->snapshot(snapshot).host == CopyState::Filling && await_snapshot_write()) {}
+        }
+        index_->release_idle_image(snapshot);
+        transient_image_ = {};
+        return started;
+    } catch (...) {
+        images_[snapshot.index] = {};
+        if (index_->valid(snapshot) && !index_->snapshot(snapshot).pins) {
+            index_->release_idle_image(snapshot);
+        }
+        transient_image_ = {};
+        throw;
+    }
+}
+
+// ---- Host memory -------------------------------------------------------------------------------
+
+std::size_t HybridPrefixCache::chunk_bytes(std::size_t chunk) const noexcept {
+    const std::size_t first = chunk * slabs_per_chunk_;
+    return std::min<std::size_t>(slabs_per_chunk_, config_.host_slabs - first) *
+           host_layout_.slab_bytes;
+}
+
+void HybridPrefixCache::ask_host_slabs(std::uint32_t end) {
+    end = std::min(end, config_.host_slabs);
+    while (feeder_ && asked_slabs_ < end) {
+        const std::size_t bytes = chunk_bytes(asked_slabs_ / slabs_per_chunk_);
+        feeder_->ask(bytes);
+        asked_slabs_ += static_cast<std::uint32_t>(bytes / host_layout_.slab_bytes);
+    }
+}
+
+void HybridPrefixCache::adopt_host_chunks(std::size_t bytes) {
+    if (!feeder_) { return; }
+    for (auto& chunk : feeder_->take(bytes)) {
+        const auto slabs = static_cast<std::uint32_t>(chunk->size() / host_layout_.slab_bytes);
+        host_chunks_[pinned_slabs_ / slabs_per_chunk_] = std::move(chunk);
+        pinned_slabs_ += slabs;
+    }
+    // The host has no memory for more: the pool keeps what it holds.
+    if (feeder_->refused() || pinned_slabs_ == config_.host_slabs) { feeder_.reset(); }
+}
+
+void HybridPrefixCache::prepare_host_slabs(std::uint64_t slabs) {
+    if (!feeder_) { return; }
+    adopt_host_chunks();
+    ask_host_slabs(static_cast<std::uint32_t>(
+        std::min<std::uint64_t>(index_->used_host_slabs() + slabs, config_.host_slabs)));
+}
+
+bool HybridPrefixCache::host_slabs_ready(std::uint32_t count) {
+    if (!feeder_) { return true; }
+    prepare_host_slabs(count);
+    return !feeder_ || index_->used_host_slabs() + count <= pinned_slabs_;
+}
+
+std::uint32_t HybridPrefixCache::back_host_slabs(std::uint32_t end) {
+    if (end <= pinned_slabs_) { return end; }
+    adopt_host_chunks();
+    if (end > pinned_slabs_ && feeder_) {
+        ++counters_.host_pin_waits;
+        ask_host_slabs(end);
+        adopt_host_chunks(std::size_t{end - pinned_slabs_} * host_layout_.slab_bytes);
+    }
+    return pinned_slabs_;
+}
+
 // ---- transfers ---------------------------------------------------------------------------------
 
 std::byte* HybridPrefixCache::slab(std::uint32_t id) const noexcept {
@@ -349,6 +471,17 @@ void HybridPrefixCache::order_after(RankStreams producers, cudaStream_t consumer
 
 // ---- Host write-through ------------------------------------------------------------------------
 
+std::optional<std::uint32_t> HybridPrefixCache::acquire_slot(
+    RankStreams producers, cudaStream_t transfer, double claim) {
+    // At a separate state limit, do not erase a unique Host copy just to mirror a
+    // new Device copy. Compare the actual victim with Host residents on eviction.
+    const auto victim = index_->spill_candidate(claim);
+    if (victim.valid() && start_snapshot_host_write(victim, {}, producers, transfer)) {
+        while (index_->snapshot(victim).host == CopyState::Filling && await_snapshot_write()) {}
+    }
+    return index_->acquire_device_slot(claim);
+}
+
 bool HybridPrefixCache::start_snapshot_host_write(SnapshotRef snapshot, SnapshotRef keep,
                                                   RankStreams producers, cudaStream_t transfer) {
     if (!host_tier() || !index_->valid(snapshot) || !images_[snapshot.index].valid()) {
@@ -362,9 +495,14 @@ bool HybridPrefixCache::start_snapshot_host_write(SnapshotRef snapshot, Snapshot
         }
     }
     index_->pin_snapshot(snapshot);
-    if (!index_->begin_snapshot_host_fill(snapshot, keep)) {
+    try {
+        if (!index_->begin_snapshot_host_fill(snapshot, keep)) {
+            index_->unpin_snapshot(snapshot);
+            return false;
+        }
+    } catch (...) {
         index_->unpin_snapshot(snapshot);
-        return false;
+        throw;
     }
     const auto abandon = [&]() noexcept {
         // Copies may be in flight into the slabs; they return to the index only once idle.
@@ -387,21 +525,21 @@ bool HybridPrefixCache::start_snapshot_host_write(SnapshotRef snapshot, Snapshot
         state_pool_->copy_to_host_segments(states_->physical_slot(images_[snapshot.index]),
                                            segments, host_layout_.slab_bytes,
                                            on_every_rank(transfer));
-        std::uint64_t bytes = host_layout_.image_bytes;
-        if (view.tail_len != 0) {
+        const bool write_tail = config_.host_blocks && view.tail_len != 0;
+        if (write_tail) {
             write_scratch_.clear();
             add_copies(write_scratch_, block(view.tail_device),
                        view.host_slabs[host_layout_.image_slabs]);
             enqueue_to_host(write_scratch_, transfer);
-            bytes += host_layout_.block_payload_bytes;
         }
         PendingWrite write;
         write.snapshot = snapshot;
+        write.tail     = write_tail;
         write.done     = take_event();
         pending_.push_back(std::move(write));
         CUDA_CHECK(cudaEventRecord(pending_.back().done, transfer));
         ++counters_.host_image_writes;
-        counters_.host_write_bytes += bytes;
+        counters_.host_tail_writes += write_tail ? 1U : 0U;
     } catch (const HostCopyRefused&) {
         // The snapshot stays on the Device alone.
         abandon();
@@ -465,7 +603,6 @@ void HybridPrefixCache::start_block_host_writes(std::span<const NodeRef> nodes, 
         throw;
     }
     counters_.host_block_writes += write.nodes.size();
-    counters_.host_write_bytes += write.nodes.size() * host_layout_.block_payload_bytes;
     pending_.push_back(std::move(write));
 }
 
@@ -483,6 +620,7 @@ void HybridPrefixCache::publish_write(PendingWrite& write) {
 }
 
 void HybridPrefixCache::poll() {
+    prepare_host_slabs(reserve_slabs_);
     // Every write shares the transfer stream and every restore the restore stream, so each list
     // completes in submission order.
     while (!pending_.empty()) {
@@ -517,8 +655,8 @@ bool HybridPrefixCache::await_snapshot_write() {
 std::uint64_t HybridPrefixCache::transfer_bytes() const noexcept {
     std::uint64_t bytes = landing_bytes();
     for (const PendingWrite& write : pending_) {
-        bytes += write.nodes.size() * std::uint64_t(host_layout_.block_payload_bytes) +
-                 (write.snapshot ? std::uint64_t(host_layout_.image_bytes) : 0);
+        bytes += (write.nodes.size() + (write.tail ? 1U : 0U)) * host_layout_.block_payload() +
+                 (write.snapshot ? host_layout_.image_payload : 0);
     }
     return bytes;
 }
@@ -667,9 +805,8 @@ void HybridPrefixCache::submit_restore() {
     counters_.host_tail_restores += restore_.tail ? 1U : 0U;
     counters_.host_image_restores += restore_.image ? 1U : 0U;
     restore_.bytes =
-        (restore_.nodes.size() + (restore_.tail ? 1U : 0U)) * host_layout_.block_payload_bytes +
-        (restore_.image ? host_layout_.image_bytes : 0U);
-    counters_.host_restore_bytes += restore_.bytes;
+        (restore_.nodes.size() + (restore_.tail ? 1U : 0U)) * host_layout_.block_payload() +
+        (restore_.image ? host_layout_.image_payload : 0U);
 }
 
 std::uint64_t HybridPrefixCache::land_restore(RankStreams consumers) {
@@ -811,6 +948,7 @@ void HybridPrefixCache::reset_restore() noexcept {
 // ---- recovery ----------------------------------------------------------------------------------
 
 void HybridPrefixCache::clear() noexcept {
+    branches.clear();
     // Engine-wide recovery: wait for every copy touching cache memory, then release every
     // reference so the stores end empty of cache ownership.
     if (restore_stream_ != nullptr) { (void)ninfer::wait_for_stream(restore_stream_); }
@@ -855,17 +993,18 @@ void HybridPrefixCache::release_device_block(std::uint32_t device_id) noexcept {
 }
 
 void HybridPrefixCache::release_snapshot(SnapshotRef snapshot) noexcept {
-    if (snapshot.index >= images_.size()) { std::terminate(); }
-    StateImageHandle& image = images_[snapshot.index];
-    if (image.valid()) {
-        if (!states_->release(image)) { std::terminate(); }
-        image = {};
-    }
+    if (on_remove && snapshot != transient_image_) { on_remove(snapshot); }
+    drop_snapshot_device_image(snapshot);
 }
 
 void HybridPrefixCache::drop_snapshot_device_image(SnapshotRef snapshot) noexcept {
-    // The snapshot survives on its Host slabs; its Device StateImage is released outright.
-    release_snapshot(snapshot);
+    if (snapshot.index >= images_.size()) { std::terminate(); }
+    StateImageHandle& image = images_[snapshot.index];
+    if (image.valid()) {
+        if (snapshot != returning_image_ && snapshot != transient_image_ &&
+            !states_->release(image)) { std::terminate(); }
+        image = {};
+    }
 }
 
 } // namespace ninfer::models::qwen3_5::detail

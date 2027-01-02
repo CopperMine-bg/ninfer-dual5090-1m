@@ -148,8 +148,8 @@ What differs from Flash-Next:
   device experts, as for Flash-Next.
 - **Host and disk experts** keep the CPU share: CPU threads compute their share of a call's missing
   experts from the GPU's quantized latent inputs, bit for bit as the GPU's vector kernel would, and
-  the GPU runs the encoder and decoder of every token. Host experts' misses reach the device by the
-  copy engine in every call (by the copy kernel under WDDM, as for Flash-Next); a call reads no
+  the GPU runs the encoder and decoder of every token. Host experts' misses follow the
+  [Flash-Next copy policy](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#host-experts-that-do-not-all-fit). A call reads no
   weights ahead beside them, and their devices create no lanes
   ([weight read-ahead](https://iamwavecut.github.io/ninfer-all/docs/qwen4-execution.html#weight-read-ahead)): with the copy kernel and the lanes in
   calls of one token, Edge0-120B-q3k's MTP rounds ran at 156.4 tok/s on an RTX 5090 against 165.7.
@@ -163,6 +163,8 @@ What differs from Flash-Next:
   releases share the router), not from Flash-Next's: a layer's 64 most routed experts in the two
   profiles have a third in common on average. `--expert-profile` replaces it with counts recorded
   by `--expert-profile-out`. Disk experts fill their cache as the layers route, as for Flash-Next.
+  The [expert map](https://iamwavecut.github.io/ninfer-all/docs/expert-map.html) counts what
+  Flash-Next's does.
 - **Drafting**: MTP also by default with device experts and one request at a time, and with disk
   experts on a card with at least 40 GiB of memory ([below](#drafting)). The releases have no DFlash2
   drafter.

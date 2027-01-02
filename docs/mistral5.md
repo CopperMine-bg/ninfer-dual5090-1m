@@ -26,7 +26,10 @@ starts the API server. Choose the expert placement for your machine.
 
 - `--expert-residency host` keeps 44.6 GiB of routed text experts in pinned RAM. Use
   `--expert-host-mib N` to cap pinned experts. The experts routed most often are pinned first; the
-  rarest stay in locked host memory (`--expert-locked-mib`) or are read from the file.
+  rarest stay in locked host memory (`--expert-locked-mib`) or are read from the file. An expert the
+  file holds that leaves the GPU's cache goes to
+  [pinned RAM](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#each-expert-in-the-cache-or-in-pinned-memory),
+  so the GPU and the RAM together need to hold the experts once.
 - `--expert-residency disk` reads selected experts from the file into bounded buffers, [through the
   system's page cache](https://iamwavecut.github.io/ninfer-all/docs/expert-disk-reads.html#how-the-experts-are-read).
   Use a fast local SSD, or a machine with about 60 GiB of free RAM for the file.
@@ -213,10 +216,11 @@ assistant's calls follow its text as `[TOOL_CALLS]NAME[ARGS]{...}` without call 
 result is a `[TOOL_RESULTS]` block in the order of the calls. The model writes its calls after its
 answer's text; text after the calls predicts a tool result and is dropped. A call whose arguments
 are not one JSON object, or that the output limit cuts off, stays in the content. Where the model ends
-a call itself after a whole object or list and leaves out only the closing brackets around it, or
-leaves out the opening quote of a declared parameter's name (`{"path": "a.txt", line": 1}`), the
-server supplies them. Any other broken call stays in the content alone: the calls behind it are still
-returned, also when a quote it left open runs into them. With
+a call itself after a whole object or list and leaves out only the closing brackets around it,
+leaves out the opening quote of a declared parameter's name (`{"path": "a.txt", line": 1}`), or
+emits raw control characters inside a string value, the server repairs them. Any other broken call
+stays in the content alone: the calls behind it are still returned, also when a quote it left open
+runs into them. With
 `--structured-output`, strict tools, a forced function and a response format beside tools constrain
 the calls with a grammar; a response format leaves no room for a reasoning block. Without it, Chat
 Completions runs strict tools non-strict and refuses a response format
@@ -424,6 +428,9 @@ two prompts comes after 3.5 and 31.8 s instead of the 5.7 and 75.8 s that single
 tokens took in release 2026-12-26.7. The answers and the decode rate stay the same. A wide
 span holds other requests longer at a time: beside a running answer, a document of 48,000 tokens
 stopped it for up to 9.4 s instead of 3.1 s, and for 26 s in all instead of 63 s.
+The other requests run between the layers of such a step (`--no-interleave-prompts` turns that
+off), so a short chat does not wait out the span ([execution
+behavior](https://iamwavecut.github.io/ninfer-all/docs/scheduling.html#interleaving-a-long-prompt)).
 
 Drafts a round on the PRO 6000 with the experts on the GPU, 256 new tokens; every answer is the same:
 
@@ -665,6 +672,13 @@ GPU holds the other weights, the context and the head. It routes each call and s
 of their pairs. The first GPU combines a token's ten rows in the order one GPU uses, so the answers
 are those of one GPU, bit for bit. The start log names each GPU's experts.
 
+Where the other GPUs have room, they also multiply part of the largest dense matrices in the calls
+of one request, or of two of equal width, of up to 16 tokens: the output head, the draft head in
+GGUF blocks, and the query, key, value and gate projections of the gated delta product layers. Each
+GPU computes a range of a matrix's output rows with the kernels one GPU uses, so the answers stay
+those of one GPU, bit for bit. Longer calls, those of more requests and those without CUDA
+graphs use the first GPU's whole matrices.
+
 With host or disk experts the other GPUs also take weights that the first one has no room for: the
 output matrix, then the dense MLPs, then the shared experts, as many as it must give away. A call's
 rows go to the GPU that holds the matrices and its products come back. On GPUs of one model the
@@ -726,6 +740,27 @@ answers (128 new tokens, one run each):
 |---|---:|---:|
 | default (even) | 152.7 | 139.9 |
 | `1,4` | 155.6 | 150.5 |
+
+Two RTX A5000 cards at 230 W on PCIe gen4 x16 with peer access, experts in RAM, six greedy answers
+of 400 tokens, the harmonic mean of their decode speeds, one run each, 2027-01-02:
+
+| GPUs | Dense matrices | Decode tok/s | Two MTP drafts, tok/s |
+|---:|---|---:|---:|
+| 1 | on it | 76.5 | 101.3 |
+| 2 | on the first | 79.1 | 117.8 |
+| 2 | divided | 102.7 | 144.6 |
+
+Two RTX A40 cards at 300 W on PCIe gen4 x16 with peer access hold every expert; the same prompts:
+
+| Dense matrices | Decode tok/s | Two MTP drafts, tok/s |
+|---|---:|---:|
+| on the first | 90.1 | 134.5 |
+| divided | 100.7 | 145.4 |
+
+The answers over two cards are the same with the matrices divided and on the first. They are those of
+one card whose prompt runs in the same steps (`--expert-dma-share 1`, which leaves the CPU no
+experts). One card that shares its misses with the CPU splits a prompt of up to 128 tokens into other
+steps, so its later digits, and after a while its words, differ.
 
 ## Pipeline stages
 

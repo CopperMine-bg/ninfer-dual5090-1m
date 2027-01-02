@@ -184,16 +184,20 @@ forms of those instructions and Turing shapes of the kernels that do not fit
 - Integer routes (the T2 ternary projections, A8 activations, INT8-family attention, GGUF `dp4a`
   and MMQ kernels) and FP16 routes run on the native tensor cores.
 - BF16 products run on FP16 tensor cores for every output whose operands are FP16 values, and in
-  FP32 for the others; no value is narrowed. BF16-cache attention multiplies Q, K and V as their
+  FP32 for the others, without narrowing a value. BF16-cache attention multiplies Q, K and V as their
   FP16 roundings, and every attention PV product with BF16 values rounds the probabilities to
   FP16. The hyper-connection and router products of Qwen4 and Flash-Next over prompt chunks, and
   Mistral 5 Nano's projections over them, run in FP16 as on Volta ([below](#tesla-v100-sm_70)).
+- Prompts of more than 46 tokens through the native experts of Qwen3.6-35B-A3B (Q4, Q5, Q6 and Q8)
+  multiply FP16 weights by FP16 activations: an activation below 2^-14 changes by at most 2^-25, and
+  a column with a value beyond FP16's range takes the FP32 product. An expert call of 47 to
+  2,048 tokens takes 2.5 to 9 ms with Q4 and Q5 or Q6, and 3.7 to 14 ms with Q8, on an
+  RTX 2080 Ti at 250 W (2027-01-01).
 - Every model, KV format and drafter runs. The Linear routes come from the legacy table only, and
   `NINFER_LINEAR_ROUTES=unified` is refused.
 
 Device route profiles of the TITAN RTX and the other Turing cards the
-[card table](https://iamwavecut.github.io/ninfer-all/docs/gpus.html#turing-75-build-75) marks are built in; another Turing part calibrates at first
-start (see [device profiles](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html)). What runs and how fast is in the
+[card table](https://iamwavecut.github.io/ninfer-all/docs/gpus.html#turing-75-build-75) marks are built in; other Turing parts run startup probes (see [device profiles](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html)). What runs and how fast is in the
 [TITAN RTX measurements](https://iamwavecut.github.io/ninfer-all/docs/performance/titan-rtx-2026-10.html).
 
 ## Cards of several architectures in one pipeline
@@ -277,6 +281,10 @@ speed, and the kernels written for Ampere everywhere else, on emulated warp prim
   each lane decodes its row's GGUF slices into FP16 fragments, and the activation is an FP16 plane
   with one power-of-two factor per column, which keeps BF16's range (`ggml_bridge_sm70.cuh`). Gemma 4 26B-A4B QAT on one Tesla V100-SXM2
   prefills a 9,705-token prompt at 3,422 tok/s against 2,499 with `dp4a` (+37%; 2026-10-27).
+- **Native experts of Qwen3.6-35B-A3B** (Q4, Q5, Q6 and Q8) over prompts of more than 46 tokens
+  decode their weights to FP16 tiles and multiply them on the tensor cores, with the activations as
+  FP16 columns. An expert call of 47 to 2,048 tokens takes 1.5 to 6.7 ms with Q4 and Q5 or Q6, and
+  2.0 to 8.9 ms with Q8, on a Tesla V100 PCIe at 250 W (2027-01-01).
 - **Attention** of every KV format runs on Volta's tensor cores with FP32 accumulation. Decode and
   verification use a Volta kernel that decodes each format's keys and values to FP16 as it loads
   them (32 dimensions of a quantized row a load), with the same fused append, splits and reducers
@@ -288,7 +296,7 @@ speed, and the kernels written for Ampere everywhere else, on emulated warp prim
   call's workspace and multiplied by cuBLAS with FP32 accumulation. cuBLAS runs BF16 operands on
   this card without its tensor cores.
 - **BF16 values beyond FP16's range.** Volta's tensor cores take FP16 operands, which saturate at
-  +-65504. Where a BF16 activation of a dense projection, hyper-connection or router, or a query,
+  +-65504. Where a BF16 activation of a dense projection, expert, hyper-connection or router, or a query,
   key or value of attention over a BF16 cache, is beyond that (magnitude 2^16 or more), the
   conversion flags its 64-value chunk, column or key tile, and the product adds in FP32 what the
   saturation took: a projection adds the weights times the excess, and attention forms the tile's
@@ -304,7 +312,7 @@ Q8 embedding and output head stored as Q4 while loading, 14.7 GiB of weights). W
 the [measurements](https://iamwavecut.github.io/ninfer-all/docs/performance/tesla-v100-2026-10.html#models-on-a-16-gb-card).
 
 The device route profiles of the V100 cards that the [card tables](https://iamwavecut.github.io/ninfer-all/docs/gpus.html#cards) mark are built in;
-another V100 part calibrates at first start, in under a minute (see [device profiles](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html)).
+other V100 parts run startup probes (see [device profiles](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html)).
 
 ## Pascal (sm_60, sm_61)
 
@@ -336,6 +344,10 @@ tensor cores or >48 KiB shared memory:
   saturation; from 65 columns (`NINFER_SM70_CUBLAS_MIN`) they dequantize into 32 MiB slabs and call
   `cublasGemmEx` with FP32 accumulation. T2 projections at 1–8 columns keep the `dp4a` integer route
   on `sm_61` (and software emulation on `sm_60`).
+- **Native experts of Qwen3.6-35B-A3B**: Q4, Q5 and Q6 codes are formed in FP32, because GeForce cards
+  and the Tesla P40 and P4 run FP16 arithmetic at 1/64 of the FP32 rate. On a Tesla P40 at 250 W
+  (2027-01-01) an expert call with Q4 and Q5 takes 0.10 ms at one token, 0.52 ms at 8 and 2.4 ms at 44.
+  Longer prompts multiply BF16 tiles in FP32: 12.5 ms at 47 tokens and 49.6 ms at 2,048.
 - **GGUF projections and FlashAttention**: `sm_61` keeps NInfer's native `dp4a` MMQ/MMVQ routes
   (rather than Volta's FP16 tensor-core GGUF paths). GGUF FlashAttention uses a native <=48 KiB FP32
   SIMT kernel (`src/ops/linear/gguf/ggml_fattn_pascal.cuh`) across all KV formats and head dimensions
@@ -352,22 +364,24 @@ tensor cores or >48 KiB shared memory:
   Mixing Pascal (`sm_60`/`sm_61`, CUDA 12 only) with Blackwell (`sm_120a`, CUDA 13 only) in one
   process is refused by the launcher because no single CUDA toolkit compiles both targets.
 
-The GTX 1080 Ti (250 W) and Tesla P40 (250 W) device route profiles are built in; other Pascal cards
-calibrate once at first start (see [device profiles](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html)).
+The GTX 1070 (151 W), GTX 1080 (180 W), GTX 1080 Ti (250 W) and Tesla P40 (250 W) device route profiles
+are built in; other Pascal cards run startup probes (see [device profiles](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html)).
 `sm_61` is verified end-to-end on GTX 1080 Ti and 2× Tesla P40; `sm_60` (Tesla P100) is
 compile-verified only because no `sm_60` host with a CUDA 12.8-compatible driver was available.
 
 ## Build options
 
-Every setting below differs from its default; a default build runs the tested routes. Pass them to the
-CMake configure command as `-DNAME=VALUE`.
+Pass these options to CMake as `-DNAME=VALUE`. By default, local builds and Linux CI allow four
+threads per CUDA assembler (ptxas). Build jobs and GPU architectures can run several assemblers
+at once. If memory is tight, reduce the number of build jobs or set `-DNINFER_PTXAS_SPLIT_COMPILE=1`.
 
 | option | effect |
 |---|---|
 | `NINFER_SFU_SIGMOID_SILU=ON` | sigmoid and SiLU evaluate `ex2.approx` and a correctly rounded reciprocal on the SFU instead of `expf` and a divide |
 | `NINFER_SFU_SOFTPLUS=ON` | the GDN decay gate's softplus runs on the SFU as well, switching to a log1p series where e^x is below 1/16 |
 | `NINFER_BF16_RESIDUAL_ADD=ON` | BF16 linear projections are added onto the residual in bf16 instead of fp32 |
-| `NINFER_NVCC_SPLIT_COMPILE=N` | nvcc optimizes one translation unit on N threads (`--split-compile`); `0` is every core, which a parallel ninja multiplies by its job count |
+| `NINFER_NVCC_SPLIT_COMPILE=N` | Set this option to let nvcc split optimization across N threads. This disables the automatic ptxas setting. Leave `NINFER_PTXAS_SPLIT_COMPILE` empty. `0` uses all cores. |
+| `NINFER_PTXAS_SPLIT_COMPILE=N` | Set the thread limit per assembler (`-Xptxas=--split-compile=N`). An empty value selects four threads unless nvcc splits optimization. `1` disables the option. `0` uses all cores. Set only one of the two split options. |
 | `NINFER_CUDA_PTX=OFF` | leaves PTX out of the objects, as the release packages do: the build runs only on cards that its listed architectures cover, and the driver compiles nothing for others |
 | `NINFER_PTXAS_VERBOSE=ON` | ptxas reports each kernel's registers and local-memory spills |
 | `NINFER_CUDA_LINEINFO=ON` | nvcc records each kernel's source lines (`-lineinfo`), so `compute-sanitizer` reports name the file and line and Nsight Compute shows the source beside the SASS; the machine code stays the same, and the kernel images grow about 3.5 times, so the packages grow and their modules load more slowly |
@@ -421,8 +435,8 @@ Set `NINFER_SERVER` to select another executable. Profiles and the measurements 
 [launcher profiles](https://iamwavecut.github.io/ninfer-all/docs/maintainer/launcher-profiles.html).
 
 Install `zstd` to package a Linux build.
-`scripts/package-release.sh` creates split Linux `tar.zst` volumes. `scripts/package-release.ps1`
-creates Windows 7-Zip volumes. Names contain the platform, CUDA minor version, architecture list
+`scripts/package-release.sh` creates Linux `.tar.zst` archives. `scripts/package-release.ps1`
+creates Windows 7-Zip archives. Only split archives have numbered suffixes. Names contain the platform, CUDA minor version, architecture list
 and source commit; `BUILD-INFO.json` records the version. `build.sh --package` and `build.ps1 -Package`
 run the packagers after a build. The Native release workflow builds Debian 13 and Windows packages
 with CUDA 12.9.2 and 13.4.3. See [cutting a release](https://iamwavecut.github.io/ninfer-all/docs/maintainer/release-process.html).

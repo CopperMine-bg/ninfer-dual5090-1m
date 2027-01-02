@@ -171,6 +171,20 @@ int launch_configuration_tests() {
 
 int run_tests() {
     int failures = 0;
+    failures += check(parse({"ninfer", "model.ninfer", "--prompt", "x"}).device_profile == "auto",
+                      "automatic profiling must be the default");
+    for (const char* mode : {"off", "auto", "startup", "calibrate"}) {
+        const auto profiled = parse({"ninfer", "model.ninfer", "--prompt", "x", "--device-profile", mode,
+                                     "--device-profile-path", "profiles.json"});
+        failures += check(profiled.device_profile == mode &&
+                              profiled.device_profile_path == "profiles.json",
+                          "device profile policy or path was lost");
+    }
+    bool bad_profile = false;
+    try {
+        (void)parse({"ninfer", "model.ninfer", "--prompt", "x", "--device-profile", "unknown"});
+    } catch (const std::invalid_argument&) { bad_profile = true; }
+    failures += check(bad_profile, "an unknown profile mode was accepted");
     failures += check(parse({"ninfer-cli", "model.ninfer", "--prompt", "x", "--gpu-clock-floor",
                              "1500"}).gpu_clock_floor_mhz == 1500 &&
                           parse({"ninfer-cli", "model.ninfer", "--prompt", "x"})
@@ -423,11 +437,13 @@ int run_tests() {
         const auto hybrid = parse({"ninfer-cli", "model.ninfer", "--prompt", "x",
             "--expert-residency", "host", "--expert-dma-share", share,
             "--expert-cpu-threads", "8", "--expert-cache-adaptive",
-            "--expert-profile", "routes.json", "--expert-profile-out", "recorded.json"});
+            "--expert-profile", "routes.json", "--expert-profile-out", "recorded.json",
+            "--expert-map", "experts.map"});
         failures += check(hybrid.hybrid_experts.dma_share == std::stof(share) &&
             hybrid.hybrid_experts.cpu_threads == 8 && hybrid.hybrid_experts.adaptive_cache &&
             hybrid.hybrid_experts.routing_profile == "routes.json" &&
-            hybrid.hybrid_experts.record_profile == "recorded.json",
+            hybrid.hybrid_experts.record_profile == "recorded.json" &&
+            hybrid.hybrid_experts.map == "experts.map",
             "CLI did not preserve the native hybrid configuration");
     }
     {
@@ -771,6 +787,13 @@ int run_tests() {
     failures += check(parse({"ninfer-cli", "model.ninfer", "--prompt", "hello"}).kv_cache ==
                           ninfer::KvCacheStorage::BFloat16,
                       "CLI default KV storage changed");
+    const auto transforms = parse({"ninfer-cli", "model.ninfer", "--prompt", "hello",
+                                   "--kv-dtype", "int8", "--kv-hadamard", "64"}).kv_transforms;
+    failures += check(transforms.hadamard == 64 && transforms.center == ninfer::KvCenter::Off,
+                      "INT8 rotation changed the centering option");
+    const auto defaults = parse({"ninfer-cli", "model.ninfer", "--prompt", "hello"}).kv_transforms;
+    failures += check(!defaults.hadamard && defaults.center == ninfer::KvCenter::Off,
+                      "experimental KV transforms must be opt-in");
     // Without --kv-dtype the Engine chooses (Inkling 2: MXFP8); with it, the named storage.
     failures += check(parse({"ninfer-cli", "model.ninfer", "--prompt", "hello"}).kv_cache_automatic,
                       "CLI without --kv-dtype did not leave the storage to the Engine");

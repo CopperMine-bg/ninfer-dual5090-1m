@@ -16,6 +16,11 @@ namespace ninfer::models {
 [[nodiscard]] std::uint64_t stored_bytes(const artifact::Reader& reader,
                                          const std::function<bool(std::string_view)>& picked);
 
+// The same with an object counted once in each text layer that reads it: tensor parallelism puts a
+// piece of its own on the devices for every layer, also where the artifact stores equal layers once.
+[[nodiscard]] std::uint64_t layered_bytes(const artifact::Reader& reader,
+                                          const std::function<bool(std::string_view)>& picked);
+
 // The fraction of the routed experts' `divided` bytes each rank has room for in its free memory:
 // rank 0 beside `first` bytes of other weights and `reserve` bytes for the requests' state, KV and
 // workspace, a peer beside 1 GiB. Without `reserve` rank 0 keeps 3 GiB. Rank 0's fraction is never

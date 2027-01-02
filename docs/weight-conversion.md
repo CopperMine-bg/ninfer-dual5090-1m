@@ -52,6 +52,11 @@ counts. An older engine still needs to support the model and its numeric formats
 - Use `--expert-layout tiles` or `--expert-layout rows` on a Mistral 5 Nano artifact to store its
   experts' `w2` [by column](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#expert-columns) or by row.
   The values and the file size stay the same.
+- Use `--share-equal` to store tensors of equal bytes once. Agnes-3.1 repeats a group of four blocks
+  three times, so its [artifacts](https://iamwavecut.github.io/ninfer-all/docs/qwen4-conversion.html#repeated-blocks)
+  then hold 40 blocks of 48 or 48 of 56, in the file and in memory. Both parameters name the tensor that
+  stays, and the results do not change. It reads the digests of a v4 input and leaves tensors below
+  64 KiB as they are.
 - To test physical order, use a trace with one JSON object per line. Each record supplies
   `artifact_id`, `layer` (for example `text/layers/0/moe`), `phase` (`prefill`, `decode` or
   `verify`), and the list `experts` or `misses`. Aggregate profile counts alone cannot
@@ -134,6 +139,7 @@ The built-in recipes are ordinary Python functions in
 | `qwen3_8_27b_q6` | Q4/Q5 projections, Q6 MLP gate/up, Q8 vocabulary weights | None |
 | `qwen3_8_27b_imatrix` | `grouped_search` with signed scales; Q4/Q5 projections, Q4 mixer outputs and MLP down in layers 36-63, Q4 embedding, Q6 head | `imatrix` |
 | `qwen3_6_35b_a3b` | Q4 experts, Q5/Q6 expert down, Q8 shared/projection weights | None |
+| `minicpm_o_5_5` | [MiniCPM-o 5.5](https://iamwavecut.github.io/ninfer-all/docs/minicpm-o.html): the text as `qwen3_6_35b_a3b`, the vision and audio towers BF16 | None |
 | `qwen3_6_35b_a3b_nvfp4` | Imported NVFP4 routed and shared experts, Q8 projection weights, Q8/Q6 vocabulary weights | `quantized` |
 | `qwen3_6_27b_nvfp4` | Imported NVFP4, selected BF16 projections, Q8 vocabulary weights | `quantized` |
 | `qwen3_8_27b_nvfp4` | Imported NVFP4/FP8, FP8 embedding generated from BF16 | `quantized` |
@@ -232,8 +238,7 @@ some of them: each of the others is then an object of its own. These limits appl
   `a_projection` and `b_projection`.
 - The vision towers of Muse Glimmer and Gemma 4 take STQ for all of a block's query, key and value or for none.
 - DSpine and DMTP drafters and DeepSeek-V4.1's loop adapter overlay convert without STQ matrices.
-- For experts in host memory or files, CPU threads compute a share of the misses in Hy4-Flash and Mistral 5.
-  In the other families with STQ experts off the device, the GPU copies all of them.
+- For experts in host memory or files, CPU threads compute a share of the misses with the GPU's bits.
 - Gemma 4's vision tower on the CPU takes BF16 matrices only.
 
 ### OrbitQuant packages

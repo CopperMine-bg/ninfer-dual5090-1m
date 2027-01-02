@@ -13,6 +13,7 @@ import sys
 from collections.abc import Mapping
 
 from tools.artifact.cli import add_artifact_version
+from tools.artifact.reader import Artifact
 
 from .official_recipes import RECIPES
 from .pipeline import convert, describe
@@ -117,6 +118,8 @@ def usable_cpus(
 
 
 def _open_named_source(name: str, path: Path, block_sources: frozenset[str]):
+    if name == "ngram" and path.suffix == ".ninfer":
+        return Artifact(path)
     if path.suffix == ".gguf":
         # The ternary and GGUF block recipes read their block formats themselves, without gguf-py.
         if name in block_sources:
@@ -246,7 +249,8 @@ def main(argv=None):
         help="named source such as quantized, dflash, dflash2, mtp (replaces the base MTP head) or "
         "loop (a loop adapter's safetensors, its metadata in the .json of the same name); "
         "lora=DIR, a PEFT LoRA adapter merged into the weights of --model while they convert "
-        "(the Qwen3.5 core, Qwen3.8-Flash-Next and Qwen4); "
+        "(the Qwen3.5 core, Qwen3.8-Flash-Next and Qwen4); edit=FILE, a safetensors file of the "
+        "release's matrices that replace a Qwen4 or Flash-Next GGUF's, with lora= merged into them; "
         "for Qwen3.8-Flash-Next pack=FOLDER, an Edge0 release folder, whose skeleton, n-gram table "
         "and MTP block are the defaults of gguf, ngram and mtp; for Hy4-Flash experts=FOLDER, the "
         "routed experts of an OrbitQuant calibration in place of the GGUF's, or orbitquant=FOLDER, "
@@ -272,7 +276,7 @@ def main(argv=None):
         "ffn.shared_experts.w2 matrices in place of the GGUF's, or "
         "loop alone for a loop adapter overlay from --source loop=DIR (kforge's sushi export); "
         "for Hy4-Flash text,engram (the default), text or engram, and dfly2 (its draft model, from "
-        "--source dfly2=PATH) beside text; "
+        "--source dfly2=PATH) and vision (its tower, from --source vision=MMPROJ.gguf) beside text; "
         "for Inkling 2 vision, dspark and dflash2 (incoai's drafter, from --source dflash2=DIR) "
         "beside text; for Gemma 4 mtp, vision, dflash and dspark (DFlashDraftModel directories, "
         "from --source dflash=DIR and --source dspark=DIR) beside text; for Muse Glimmer vision, "
@@ -430,7 +434,12 @@ def main(argv=None):
             if architectures[0] not in {*QWEN3_5_ARCHITECTURES, *QWEN4_EXP_ARCHITECTURES}:
                 raise ValueError("--source lora merges into a Qwen3.5-core, Qwen3.8-Flash-Next or "
                                  "Qwen4 safetensors checkpoint")
-            base = adapter = stack.enter_context(LoraSource(base, paths.pop("lora")))
+            if "edit" in paths:
+                # The adapter updates the release's matrices that replace a GGUF's.
+                edit = stack.enter_context(SafetensorsSource(paths["edit"]))
+                adapter = stack.enter_context(LoraSource(edit, paths.pop("lora")))
+            else:
+                base = adapter = stack.enter_context(LoraSource(base, paths.pop("lora")))
         if args.ngram_sha256 is not None and (architectures[0] not in QWEN4_EXP_ARCHITECTURES
                                               or not qwen4_has_ple(base.config)):
             raise ValueError("--ngram-sha256 requires Qwen3.8-Flash-Next or Qwen4 MoE with PLE")
@@ -539,9 +548,10 @@ def main(argv=None):
                                  "gguf=SHARD1.gguf and its Engram table from the last shard "
                                  "or --source engram=ENGRAM.gguf, or both from --source "
                                  "orbitquant=FOLDER")
-            if "orbitquant" in paths and paths.keys() - {"orbitquant", "dfly2"}:
+            if "orbitquant" in paths and paths.keys() - {"orbitquant", "dfly2", "vision"}:
                 raise ValueError("--source orbitquant=FOLDER holds all of Hy4-Flash's tensors but "
-                                 "its draft model's (--source dfly2=DRAFT.safetensors)")
+                                 "its draft model's (--source dfly2=DRAFT.safetensors) and vision "
+                                 "tower's (--source vision=MMPROJ.gguf)")
             orbitquant = (stack.enter_context(OrbitQuantFolder(paths["orbitquant"]))
                           if "orbitquant" in paths else None)
             gguf = (stack.enter_context(Hy4GGUFShards(paths["gguf"]))
@@ -554,19 +564,21 @@ def main(argv=None):
             experts = (stack.enter_context(ExpertPack(paths["experts"]))
                        if "experts" in paths else None)
             dfly2 = (stack.enter_context(DraftLayers(paths["dfly2"])) if "dfly2" in paths else None)
+            vision = (stack.enter_context(GGUFFile(paths["vision"])) if "vision" in paths else None)
             model = build_hy4_flash(base, gguf, components=components, engram=engram,
                                     resource_overrides=overrides, experts=experts,
-                                    orbitquant=orbitquant, dfly2=dfly2)
+                                    orbitquant=orbitquant, dfly2=dfly2, vision=vision)
             recipe = Recipe(model)
             hy4_sources = ({"base": base}
                            | ({"orbitquant": orbitquant} if orbitquant is not None else {})
                            | ({"gguf": gguf} if gguf is not None else {})
                            | ({"engram": engram} if engram is not None else {})
                            | ({"experts": experts} if experts is not None else {})
-                           | ({"dfly2": dfly2} if dfly2 is not None else {}))
+                           | ({"dfly2": dfly2} if dfly2 is not None else {})
+                           | ({"vision": vision} if vision is not None else {}))
             configure(model, recipe, hy4_sources)
             source_paths = {"base": {"path": str(args.model)}}
-            for name in ("gguf", "engram", "experts", "orbitquant", "dfly2"):
+            for name in ("gguf", "engram", "experts", "orbitquant", "dfly2", "vision"):
                 if name in paths:
                     source_paths[name] = {"path": str(paths[name])}
             write(model, recipe, source_paths)
@@ -718,7 +730,10 @@ def main(argv=None):
                              "layout of it exists")
         # Flash-Next's MTP GGUF is read block by block, as its model shard is.
         block_sources = frozenset(("ternary", "gguf", "ngram") + (("mtp",) if flash_next else ()))
-        opened = {}
+        opened = {"edit": adapter} if adapter is not None and "edit" in paths else {}
+        if "edit" in paths and args.recipe != "qwen3_8_flash_next_gguf":
+            raise ValueError("--source edit replaces matrices of the GGUF that --recipe "
+                             "qwen3_8_flash_next_gguf reads")
         if "pack" in paths:
             if not flash_next:
                 raise ValueError("--source pack names an Edge0 release of Qwen3.8-Flash-Next")

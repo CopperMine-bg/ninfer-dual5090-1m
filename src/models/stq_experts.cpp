@@ -64,19 +64,22 @@ bool StqExperts::decodes(int hidden, int width, int tokens, int top_k) const {
     return ops::stq_products_supported(decode_banks(call), tokens);
 }
 
-void StqExperts::decode(const DecodeCall& call, const __nv_bfloat16* x,
+ops::StqExpertInput StqExperts::input(const __nv_bfloat16* x, int tokens, int hidden,
+                                      WorkspaceArena& space, cudaStream_t stream) const {
+    void* const own =
+        space.alloc_bytes(ops::stq_expert_input_bytes(tokens, hidden, gate_up_basis_)).data;
+    return ops::stq_expert_input(x, tokens, hidden, gate_up_basis_, own, stream);
+}
+
+void StqExperts::decode(const DecodeCall& call, const ops::StqExpertInput& input,
                         const ops::StqProductPairs& pairs, const ops::StqProductOut& out,
                         WorkspaceArena& space, cudaStream_t stream) const {
-    auto scope       = space.scope();
-    const auto banks = decode_banks(call);
-    void* const own =
-        space.alloc_bytes(ops::stq_expert_input_bytes(call.tokens, call.hidden, banks.input)).data;
+    auto scope = space.scope();
     void* const products = space
                                .alloc_bytes(ops::stq_products_bytes(
                                    call.hidden, call.width, call.tokens, call.top_k, call.experts))
                                .data;
-    const auto input = ops::stq_expert_input(x, call.tokens, call.hidden, banks.input, own, stream);
-    ops::stq_products(banks, call.tokens, input, pairs, out, products, stream);
+    ops::stq_products(decode_banks(call), call.tokens, input, pairs, out, products, stream);
 }
 
 void StqExperts::gate_up_rows(const Call& call, const __nv_bfloat16* x, int top_k, float* out,
@@ -100,9 +103,10 @@ void StqExperts::down_rows(const Call& call, const __nv_bfloat16* middle, float*
                          call.pairs, input, 1, out, ops::StqRowsOut::Fp32, stream);
 }
 
-StqExpertPlan::StqExpertPlan(const StqBank& gate_up_bank, const StqBank& down_bank,
-                             const RpbhInput& input, const RpbhInput& middle)
-    : gate_up(gate_up_bank.formats), down(down_bank.formats),
+StqExpertPlan::StqExpertPlan(StqBank gate_up_experts, StqBank down_experts, const RpbhInput& input,
+                             const RpbhInput& middle)
+    : gate_up_bank(std::move(gate_up_experts)), down_bank(std::move(down_experts)),
+      gate_up(gate_up_bank.formats), down(down_bank.formats),
       gate_up_norms(gate_up_bank.norms.size() * sizeof(std::uint64_t)),
       down_norms(down_bank.norms.size() * sizeof(std::uint64_t)) {
     static_assert(sizeof(std::uint64_t) == sizeof(void*));

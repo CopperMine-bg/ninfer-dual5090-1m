@@ -63,6 +63,7 @@ struct RuntimeOptions {
     float draft_min_p = 0;
     // Capture and replay CUDA graphs for draft() and small column-0 commit() calls.
     bool cuda_graphs = true;
+    bool allow_eager_on_oom = false;
 };
 
 class Runtime {
@@ -168,6 +169,11 @@ public:
                std::span<std::int32_t> drafts, std::span<float> confidence, cudaStream_t stream,
                std::span<const ops::SamplingConfig> samplers = {}, ProposalTree* tree = nullptr);
     void compact_features(std::span<const std::int32_t> path, cudaStream_t stream);
+    // A DFlash2 drafter's codebooks on the device where they leave `reserve` bytes free
+    // (dflash2::DeviceCodebooks): before the first draft(), once the family has allocated its rest.
+    bool place_codebooks(std::size_t reserve) {
+        return dflash2_ && selects_ && dflash2_->place_codebooks(reserve);
+    }
     // Copies one lane's whole rings, and its input row, into another.
     void copy_lane(std::uint32_t from, std::uint32_t to, cudaStream_t stream);
 
@@ -255,6 +261,7 @@ private:
     std::unique_ptr<dflash::Drafter> dflash_;
     std::unique_ptr<eagle3::Drafter> eagle3_;
     struct GraphSlot {
+        bool eager = false;
         DecodeGraphExecutable exec;
         bool warmed = false;
     };

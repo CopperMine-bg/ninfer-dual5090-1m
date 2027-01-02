@@ -99,9 +99,10 @@ String `input` is normalized to one user `message` with an `input_text` part. Ar
 | `refusal` | assistant-message replay part; its text enters assistant history |
 | `input_image` | user- or assistant-message part with a data-URI or ([`--media-urls`](https://iamwavecut.github.io/ninfer-all/docs/media.html#media-urls)) HTTP(S) `image_url`; `detail` `auto`, `high` or `low` (see [image detail](https://iamwavecut.github.io/ninfer-all/docs/server-drafting.html#image-detail)); requires server `--vision` |
 | `input_video` | NInfer extension with a data-URI or ([`--media-urls`](https://iamwavecut.github.io/ninfer-all/docs/media.html#media-urls)) HTTP(S) `video_url`; requires server `--vision` |
+| `input_audio` | user-message part with `audio_url`, or `input_audio` holding base64 `data` and its `format`; requires server `--audio` (see [Sound](https://iamwavecut.github.io/ninfer-all/docs/media.html#sound)) |
 | `reasoning` | its `reasoning_text` enters the prompt, or else the `encrypted_content` this server wrote. An Item with neither, only a summary or another server's `encrypted_content`, fails with `reasoning_content_not_supported` by default. With `--lenient-assistant-history`, the server retains these fields as input metadata |
 | `function_call` | completed assistant call with optional `id` and namespace, plus required `call_id`, `name`, and JSON-object string `arguments`; `async` may only be `false` |
-| `function_call_output` | completed result with required `call_id` and optional matching name/namespace assertion; `output` may be a string or a non-empty array of `input_text`, `input_image` and `input_video` parts |
+| `function_call_output` | completed result with required `call_id` and optional matching name/namespace assertion; `output` may be a string or a non-empty array of `input_text`, `input_image`, `input_video` and `input_audio` parts |
 
 Contiguous assistant-owned Items form one assistant history turn: `reasoning` and assistant
 message content, then `function_call`. Multiple message Items append their content parts, multiple
@@ -127,7 +128,7 @@ An `input_text`, `input_image`, or tool-result part may carry
 boundaries; they affect reuse opportunities, not prompt identity or output semantics. String
 message status/phase metadata is accepted but has no Qwen prompt representation.
 
-`input_file`, `input_audio`, image `file_id`, partial tool Items, and other Item/content types
+`input_file`, image `file_id`, partial tool Items, and other Item/content types
 are unsupported. HTTP media URLs
 stored in a response chain are fetched again when that chain is continued; use data URIs when the
 historical media bytes must be immutable.

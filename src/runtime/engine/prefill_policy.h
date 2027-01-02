@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ninfer/observability/snapshot.h"
 #include "runtime/contract/execution.h"
 
 #include <algorithm>
@@ -7,6 +8,14 @@
 #include <cstdint>
 
 namespace ninfer::runtime {
+
+// Count only work done by this request. A retained anchor can save part
+// of that work without preserving the live endpoint.
+inline void record_cancelled_prefill(RuntimeStats& stats, std::uint64_t computed, bool salvaged) {
+    ++stats.cancelled_prefills;
+    stats.cancelled_prefill_computed_tokens += computed;
+    if (salvaged) { ++stats.cancelled_prefills_salvaged; }
+}
 
 struct PrefillPriority {
     std::size_t remaining;
@@ -30,18 +39,6 @@ struct PrefillPriority {
         return tie < other.tie;
     }
 };
-
-// Keep one lane available for interactive work only when every other lane is computing
-// a long prompt. A cached prompt is classified by the tokens still to be evaluated.
-[[nodiscard]] constexpr bool reserve_short_prefill_lane(std::size_t lanes,
-                                                       std::size_t long_prefills) noexcept {
-    return lanes > 1 && long_prefills == lanes - 1;
-}
-
-[[nodiscard]] constexpr bool is_long_prefill(std::size_t tokens, std::size_t reused,
-                                            std::uint32_t chunk_tokens) noexcept {
-    return tokens - std::min(tokens, reused) > std::uint64_t{4} * std::max(chunk_tokens, 1U);
-}
 
 // Charge the actual work of a step. Only the single-chunk scheduler caps its unit.
 [[nodiscard]] constexpr std::uint32_t prefill_delay(std::uint32_t rounds,

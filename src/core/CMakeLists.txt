@@ -4,8 +4,10 @@
 # it, with the requirements declared here, instead of compiling copies of these units.
 add_library(ninfer_core_device STATIC
   device.cu
+  device_probe.cu
   device_launch.cpp
   device_wait.cu
+  gpu_telemetry.cpp
   nvlink.cpp
   nvml_library.cpp
   gpu_socket.cpp
@@ -19,6 +21,8 @@ string(REPLACE ";" " " _ninfer_cuda_architectures "${NINFER_ARCHITECTURES}")
 set_source_files_properties(device.cu PROPERTIES
   COMPILE_DEFINITIONS "NINFER_CUDA_ARCHITECTURES=\"${_ninfer_cuda_architectures}\"")
 ninfer_cuda_archive(ninfer_core_device)
+# The rate probe uses E4M3 MMA on Ada. A shared sm_86 image would skip that measurement.
+ninfer_cuda_fp8_units(ninfer_core_device "device_probe\\.cu$")
 # DeviceBinding reads the thread's current context through the driver API (cuCtxGetCurrent).
 target_link_libraries(ninfer_core_device PUBLIC
   ${NINFER_CUDART_TARGET} Threads::Threads CUDA::cuda_driver)
@@ -39,18 +43,20 @@ add_library(ninfer_core STATIC
   fast_decode_exchange.cu
   graph_branch.cpp
   stage_link.cu
+  word_link.cu
   tensor_split.cpp
   dtype.cpp
   gpu_clock_floor.cpp
-  gpu_telemetry.cpp
   host_memory.cpp
   io_priority.cpp
+  host_page_feeder.cpp
   host_pages.cpp
   zero_pages.cpp
   host_worker_pool.cpp
   cpu_spin_pool.cpp
   expert_split.cpp
   expert_tier.cpp
+  expert_map.cpp
   prompt_span.cpp
   gdn_replay_records.cpp
   cyclic_kv_cache.cpp

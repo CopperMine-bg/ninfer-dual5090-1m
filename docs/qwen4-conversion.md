@@ -81,6 +81,126 @@ for UD-IQ4_XS with the BF16 table: 6.273 against 5.735 on the Chinese reference,
 1.656 on code. The weights' formats differ (Q3_K_XL against IQ4_XS), so these numbers mix the
 fine-tune with its quantization.
 
+### Agnes-3.1-Flash
+
+[Agnes-3.1-Flash](https://huggingface.co/Agnes-AI/Agnes-3.1-Flash) (Apache-2.0) has the architecture
+of Qwen4-35B-A3B in 48 blocks instead of 40, with the same Vision tower and MTP block. The converter
+takes its configuration names (`AgnesMoeForConditionalGeneration`), and the commands on this page
+apply with its files. Its GGUFs hold the model and the n-gram table in one file:
+
+```bash
+hf download Agnes-AI/Agnes-3.1-Flash --local-dir models/Agnes-3.1-Flash \
+  --include '*.json' --include 'tokenizer-compat/*'
+hf download Preyazz/Agnes-3.1-Flash-GGUF --local-dir models/Agnes-3.1-Flash-GGUF \
+  --include Agnes-3.1-Flash-IQ4_XS.gguf --include mmproj-Agnes-3.1-Flash-BF16.gguf
+
+python3 -m tools.convert --model models/Agnes-3.1-Flash \
+  --recipe qwen3_8_flash_next_gguf --components text,vision,mtp \
+  --source gguf=models/Agnes-3.1-Flash-GGUF/Agnes-3.1-Flash-IQ4_XS.gguf \
+  --source ngram=models/Agnes-3.1-Flash-GGUF/Agnes-3.1-Flash-IQ4_XS.gguf \
+  --source vision=models/Agnes-3.1-Flash-GGUF/mmproj-Agnes-3.1-Flash-BF16.gguf \
+  --device cpu --rows-per-chunk 65536 \
+  --name agnes-3.1-flash --proposal --out models/Agnes-3.1-Flash-IQ4_XS-ninfer-v3.ninfer
+```
+
+- The artifact takes 23.6 GiB. A 24 GB card needs `--expert-residency host`.
+- The release's n-gram table is Qwen4-35B-A3B's, so its [published tables](https://iamwavecut.github.io/ninfer-all/docs/qwen4-35b-a3b.html#the-n-gram-tables)
+  serve as `--ngram-table`.
+- Blocks 16 to 27 are one group of four blocks [stored three times](#repeated-blocks). A GGUF may
+  quantize each copy in its own way, and the artifact then keeps all of them.
+- The chat template puts Agnes's own system message before the request's. Reasoning efforts are
+  `low`, `medium` and `xhigh`, the default.
+
+The artifact answered questions in English and Russian, called a tool, described an image and found
+a phrase in a 24,510-token prompt on an RTX 3090 with host experts. Its perplexity and its decoded
+text have not been compared with the release's own code.
+
+alesha-pro's refusal directions for this model convert to
+[an adapter that each request switches](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#a-control-vector-that-projects)
+and to a LoRA that merges during conversion.
+
+The model mixes Chinese and English words into answers in other languages. LPFchan's
+[Multilingual Fix](https://huggingface.co/LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA) (Apache-2.0),
+made for Qwen4-35B-A3B, changes the output head alone and merges during a conversion:
+`--source lora=` with its `peft` folder, [from the safetensors](https://iamwavecut.github.io/ninfer-all/docs/custom-conversion.html#merge-a-lora-adapter)
+or [into the head of a GGUF](https://iamwavecut.github.io/ninfer-all/docs/custom-conversion.html#edit-a-gguf-of-qwen4-or-flash-next). With `qwen3_8_flash_next` it removed most of the Chinese and
+few of the English words, and it costs perplexity (RTX 5000 Ada, 2027-01-02, temperature 0.7, top-p
+0.95, top-k 20, half of the answers with low reasoning):
+
+| | Without | With the fix |
+|---|---:|---:|
+| Answers with a foreign script: Russian, 48 | 7 | 0 |
+| Korean, 24 | 10 | 0 |
+| German, Japanese, Arabic and English, 96 | 7 | 4 |
+| Russian answers with stray Latin words, 48 | 20 | 14 |
+| Right answers, 100 GSM8K problems | 93 | 93 |
+| Perplexity, `ninfer-ppl-1m-v1 --quick` | 4.398 | 4.477 |
+| Its Chinese part | 4.972 | 5.203 |
+
+[`banned_scripts`](https://iamwavecut.github.io/ninfer-all/docs/structured-output.html#banned-scripts)
+with `["Han"]` keeps Chinese characters out with any artifact. On IQ4_XS the same Russian and Korean
+prompts gave them in 4 of 48 and 14 of 24 answers without the field and in none with it. It leaves
+the stray English words, and it is no use for Japanese.
+
+### Agnes-3.1-Pro
+
+[Agnes-3.1-Pro](https://huggingface.co/Agnes-AI/Agnes-3.1-Pro) (Qwen Community License 1.0) has the
+architecture of [Qwen3.8-Flash-Next](https://iamwavecut.github.io/ninfer-all/docs/qwen3-8-flash-next.html)
+in 56 blocks instead of 48. The converter takes its configuration names
+(`AgnesProForConditionalGeneration`), and Flash-Next's guide applies to its artifacts.
+
+```bash
+hf download Agnes-AI/Agnes-3.1-Pro --local-dir models/Agnes-3.1-Pro \
+  --include '*.json' --include '*.jinja' --include '*.safetensors'
+
+python3 -m tools.convert --model models/Agnes-3.1-Pro \
+  --recipe qwen3_8_flash_next --components text,ngram,vision \
+  --source ngram=models/Agnes-3.1-Pro --device cpu --rows-per-chunk 65536 \
+  --name agnes-3.1-pro --proposal --out models/Agnes-3.1-Pro-Q4-ninfer-v3.ninfer
+```
+
+- The checkpoint is 396 GB and the artifact 140.2 GB, 51.8 GB of it the n-gram table in FP8. The
+  conversion took 58 minutes on 30 CPU threads of an EPYC 7J13.
+- The release has no weights for the MTP block that its configuration names, so the artifact has no
+  `mtp` component. `--lookup-ngram` drafts by context lookup.
+- The configuration sets YaRN at factor 4, and the engine runs it at every position without an
+  option. `--rope-yarn-factor` sets another factor above 1.
+- Blocks 20 to 31 are one group of four blocks [stored three times](#repeated-blocks), except for the
+  three scores of the shared expert, which each copy has for itself.
+- With `--expert-residency host` the engine serves one request at a time with this recipe's experts.
+  `qwen3_8_flash_next_q8` stores them in 8 bits for disk residency and tensor parallelism. It was not
+  run on this checkpoint.
+- The n-gram table is Flash-Next's: 31 of the 33 files that hold it have the same SHA-256. Flash-Next's
+  [published tables](https://iamwavecut.github.io/ninfer-all/docs/flash-tables.html) therefore serve as `--ngram-table`, and `--components text,vision`
+  leaves the rows out of the artifact.
+- The chat template puts Agnes's own system message before the request's. Reasoning efforts are
+  `low`, `medium` and `xhigh`, the default.
+
+On an RTX 5000 Ada (32 GB, 250 W) with `--expert-residency host` the artifact answered questions in
+English and Russian, called a tool and used its result, described an image, and found a phrase in
+prompts of 58,223 and 294,295 tokens, the second one past the original window. It also answered with
+Flash-Next's published IQ4_NL table. It decoded
+13.8 tokens per second and read those prompts at 447 and 395 (1 January 2027, one run each). The
+routed experts take 81 GB of pinned RAM. Its perplexity and its decoded text have not been
+compared with the release's own code.
+
+### Repeated blocks
+
+Both Agnes-3.1 models run four of their blocks three times with the same weights, and their checkpoints
+hold every copy. An artifact converted from the safetensors holds the copies as equal tensors, and the repacker
+stores those once:
+
+```bash
+python3.11 -m tools.artifact.pack repack agnes.ninfer agnes-shared.ninfer --share-equal
+```
+
+The model then takes a sixth less for Agnes-3.1-Flash and a seventh less for Agnes-3.1-Pro, in the
+file, in GPU memory and in the host memory of its experts. The engine reads each binding as before
+and computes the same results. An adapter merged into the weights keeps the copies equal only if it edits them
+alike ([`--repeated`](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#a-control-vector-that-projects)).
+Over several GPUs as pipeline stages the repeated blocks stay on one device. Tensor parallelism
+cuts each copy into its own pieces and saves no device memory.
+
 ### From TernaryNet's GGUFs
 
 [TernaryNet/T-Qwen4-35B-A3B-GGUF](https://huggingface.co/TernaryNet/T-Qwen4-35B-A3B-GGUF) stores the routed experts

@@ -224,10 +224,11 @@ paged pool, which [`--kv-capacity`](https://iamwavecut.github.io/ninfer-all/docs
 | Mistral 5 Nano | the attention layers' rows |
 | DeepSeek-V4.1 | the compressed rows |
 | Hy4-Flash | the sparse layers' latent KV and pooled index keys |
-| Inkling 2 | the full-attention visits' quantized planes ([details](https://iamwavecut.github.io/ninfer-all/docs/inkling2.html#shared-kv-page-pool)) |
+| Inkling 2 | the full-attention visits' quantized planes or sealed pages ([details](https://iamwavecut.github.io/ninfer-all/docs/inkling2.html#shared-kv-page-pool)) |
 | Flash-Next, Qwen4 | the pages of the shared context store |
 
-Window rings, recurrent and convolution states, checkpoints and workspace stay with each sequence.
+With a [sealed](#sealed-kv) format the pool holds the sealed pages, and each sequence keeps its edge
+rows. Window rings, recurrent and convolution states, checkpoints and workspace stay with each sequence.
 The kernels read the pooled rows at the same addresses as separate caches, so the arithmetic and
 the output of a batch do not change.
 
@@ -248,7 +249,7 @@ and a whole 65,536-token context takes 884 MiB of pages for its 832 MiB of posit
 sequence of `--max-context` positions must fit; startup refuses a smaller budget and names the MiB
 it needs. The pool replaces the
 elastic growth of separate caches, and with host or disk experts the expert cache is sized beside
-it. A [sealed](#sealed-kv) KV is refused except on Inkling 2.
+it.
 
 ```sh
 ninfer-serve Muse-Glimmer-1.5-30B-NVFP4-ninferall-v4.ninfer --max-context 65536 \
@@ -258,7 +259,9 @@ ninfer-serve Muse-Glimmer-1.5-30B-NVFP4-ninferall-v4.ninfer --max-context 65536 
 Flash-Next and Qwen4 keep their sparse-attention KV in pages of 64 positions already. With a
 budget, their sequences share one context store of the pages N MiB hold (on the device, or for
 streamed layers in pinned host memory) instead of a context each; a budget that holds every
-sequence's whole context keeps the contexts apart. This needs two or more sequences on one GPU.
+sequence's whole context keeps the contexts apart. This needs two or more sequences. Over several
+GPUs, N counts the pages of all of them together: each GPU keeps its KV heads' share of every page
+with `--tensor-parallel`, or its own layers' pages in pipeline stages.
 
 ### Memory plan
 
@@ -267,10 +270,19 @@ it prints the devices' memory, the pinned host memory and the capacity lines of 
 exits. Status 0 means the plan fit at that time. A failed plan prints its error and exits with 1. It does not listen on the port, write a cache or slot file, or
 record an expert profile.
 
+The `buffers` line estimates VRAM across all selected GPUs. It adds the capacity of weights,
+state, workspace and the expert cache once per device. It excludes the pinned host pages of the KV tier.
+The sum covers these buffers only. Driver overhead, allocation granularity and CUDA graph allocations
+can change the process total. The KV payload is the size the engine reports for its cache.
+It can include pages in the host tier. Do not add it to VRAM. The `capacity` line gives the
+token count separately. Other state, such as recurrent state, also uses memory.
+
 The figures come from the start itself: the engine allocates every weight, cache, workspace and
 graph on the devices, with zeros in place of the weights. So the plan needs the card, its free
 memory and, with host experts, the pinned host memory. Stop another server on the same card first,
-or the plan shows what is left beside it. Only the weights and the n-gram rows are not read.
+or the plan shows what is left beside it. The plan skips numerical weights and n-gram rows.
+It reads the indices that startup needs to validate the layout, including the two vocabulary
+permutations in a rotated Inkling 2 model.
 
 A later process can see different free memory and transfer rates. With host or disk experts,
 Mistral 5 and DeepSeek-V4.1 measure the median of three host transfers on each GPU when the

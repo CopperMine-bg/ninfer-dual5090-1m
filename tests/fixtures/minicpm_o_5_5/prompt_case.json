@@ -1,0 +1,30 @@
+{
+ "size": [
+  500,
+  700
+ ],
+ "text": "<|im_start|>system\ns<|im_end|>\n<|im_start|>user\n<image_id>0</image_id><image><unk>*63;</image><slice><unk>*70;</slice>\n<slice><unk>*70;</slice>\nWhat is it?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+ "tiles": [
+  [
+   21,
+   9,
+   7,
+   0
+  ],
+  [
+   86,
+   7,
+   10,
+   1
+  ],
+  [
+   159,
+   7,
+   10,
+   1
+  ]
+ ],
+ "positions_sha256": "2bb85196b9a17f3cf308537237d842875237125ba9ddd3703960e51b0a877c37",
+ "tokens": 261,
+ "next": 66
+}

@@ -29,6 +29,12 @@ MaintainedTemplate qwen3_8() {
     return {"Qwen3.8", "qwen3_8.jinja", text};
 }
 
+MaintainedTemplate minicpm_o_5_5() {
+    static const std::string text = joined({
+@NINFER_MINICPM_O_5_5_TEMPLATE@    });
+    return {"MiniCPM-o 5.5", "minicpm_o_5_5.jinja", text};
+}
+
 MaintainedTemplate deepseek_v41() {
     static const std::string text = joined({
 @NINFER_DEEPSEEK_V41_TEMPLATE@    });
@@ -47,6 +53,8 @@ constexpr StoredText kStoredTexts[] = {
     {"1b8361565cc35d47551d342214cff341c0f1a9685ce529c7ce31de0ed3616248", qwen3_6},
     {"c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041", qwen3_8},
     {"af16f654968d47d09a6c604e00370b12dbc21f76456f59c9e98b82e84d9f6375", qwen3_8},
+    // openbmb/MiniCPM-o-5_5's.
+    {"c5bb3ab9196915df1287b8bd89b41d1391775981aa15a88a91dfa54f0a5a68fd", minicpm_o_5_5},
     // The converter's DeepSeek-V4.1 template before images, before it refused unknown roles, and
     // before it opened a turn behind every last message.
     {"eb50bd058cc05dff218a6563bb74c56c9218d430e840ab011be9bf786b932ec7", deepseek_v41},

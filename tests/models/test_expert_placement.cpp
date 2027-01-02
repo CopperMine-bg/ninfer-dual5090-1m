@@ -5,6 +5,8 @@
 // Inkling 2 serve their device-expert geometries (models::placement_profile), and the startup line
 // names the shares of the profile's routes each rank holds.
 
+#include "artifact/fixture.h"
+#include "artifact/reader.h"
 #include "models/expert_parallel.h"
 #include "models/expert_profile.h"
 
@@ -167,6 +169,22 @@ void capacity_cases() {
     check(full[0] > 0.0 && near(full[0], 0.0) && near(full[1], 0.25), "no room on the first rank");
 }
 
+// Two layers bind one stored object, of which the first takes a part twice: the file holds it once,
+// and tensor parallelism uploads it for each layer.
+void byte_cases() {
+    ninfer::test::artifact_fixture::Fixture fixture;
+    auto& bindings = fixture.root["bindings"];
+    for (const char* name : {"text/layers/0/moe/up", "text/layers/10/moe/up", "text/head"}) {
+        bindings[name] = bindings["matrix"];
+    }
+    bindings["text/layers/0/moe/down"] = bindings["row"];
+    fixture.write();
+    const ninfer::artifact::Reader reader(fixture.entry);
+    const auto all = [](std::string_view name) { return name.starts_with("text/"); };
+    check(stored_bytes(reader, all) == 528, "a stored object counts once");
+    check(layered_bytes(reader, all) == 3 * 528, "and once in each layer and outside of them");
+}
+
 // The weights that leave a first rank which lacks room, in their order.
 void relief_cases() {
     using Bytes = std::vector<std::uint64_t>;
@@ -195,6 +213,7 @@ int main() {
         hot_cases();
         sized_cases();
         builtin_cases();
+        byte_cases();
     } catch (const std::exception& error) {
         std::cerr << "unexpected exception: " << error.what() << '\n';
         return 1;

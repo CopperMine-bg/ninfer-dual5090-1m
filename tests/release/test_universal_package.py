@@ -1,7 +1,9 @@
 """Verify backend assembly, provenance rejection, and portable archive contents."""
+import contextlib
 import importlib.util
 import json
 from pathlib import Path
+import shutil
 import sys
 import io
 import subprocess
@@ -62,11 +64,26 @@ class UniversalPackageTest(unittest.TestCase):
         info = json.loads((self.destination / 'BUILD-INFO.json').read_text())
         self.assertEqual(set(info['backends']), {'12.9', '13.4'})
         PACKAGE.archive(self.destination, 'linux-x64')
-        archive = self.destination.with_name(self.destination.name + '.tar.zst.001')
+        archive = self.destination.with_name(self.destination.name + '.tar.zst')
         with tarfile.open(fileobj=io.BytesIO(subprocess.check_output(['zstd', '-dc', archive]))) as tar:
             self.assertTrue(tar.getmember(self.destination.name + '/backends/cuda12/libninfer-runtime.so').isfile())
         manifest = self.destination.with_name(f'SHA256SUMS-{self.destination.name}.txt')
         self.assertEqual(manifest.read_text(), f'{PACKAGE.digest(archive)}  {archive.name}\n')
+
+    @unittest.skipUnless(shutil.which('7z'), 'needs 7z')
+    def test_windows_archive_holds_the_package_folder_at_its_root(self):
+        # The release job names its output directory relative to the checkout.
+        output = self.root / 'dist'
+        output.mkdir()
+        shutil.copytree(self.roots['12.9'], output / self.destination.name)
+        with contextlib.chdir(self.root):
+            PACKAGE.archive(Path('dist') / self.destination.name, 'windows-x64')
+        archive = output / (self.destination.name + '.7z')
+        subprocess.run(['7z', 'x', '-y', f'-o{self.root / "out"}', archive], check=True, capture_output=True)
+        self.assertEqual([p.name for p in (self.root / 'out').iterdir()], [self.destination.name])
+        self.assertTrue((self.root / 'out' / self.destination.name / 'ninfer').is_file())
+        self.assertEqual((output / f'SHA256SUMS-{self.destination.name}.txt').read_text(),
+                         f'{PACKAGE.digest(archive)}  {archive.name}\n')
 
     def test_split_stream_checks_the_zstd_trailer_after_tar_eof(self):
         from release_archive import extract_archive, write_archive

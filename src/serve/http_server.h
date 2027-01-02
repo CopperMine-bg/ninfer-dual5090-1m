@@ -1,5 +1,6 @@
 #pragma once
 
+#include "serve/audio_transcription.h"
 #include "serve/answer_now.h"
 #include "serve/console_stats.h"
 #include "serve/decide_http.h"
@@ -156,11 +157,18 @@ private:
     // Body-carrying routes are registered through httplib's content-reader form so that
     // --max-request-mib stays the only source of a 413; see buffer_request_body.
     void register_post(const std::string& pattern, httplib::Server::Handler handler);
+    // A route whose body is a multipart form, read into the request's `form`.
+    void register_form(const std::string& pattern, httplib::Server::Handler handler);
     void register_delete(const std::string& pattern, httplib::Server::Handler handler);
     void register_stats_routes();
     void start_stats_listener();
     void stop_stats_listener();
+    // Runs one generation and answers with its encoder's text or events.
+    void answer_generation(const httplib::Request& req, httplib::Response& res,
+                           GenerationAnswer answer);
     void handle_chat_completions(const httplib::Request& req, httplib::Response& res);
+    void handle_transcription(const httplib::Request& req, httplib::Response& res,
+                              TranscriptionTask task);
     void handle_messages(const httplib::Request& req, httplib::Response& res);
     void handle_count_tokens(const httplib::Request& req, httplib::Response& res);
     void handle_responses(const httplib::Request& req, httplib::Response& res);
@@ -228,6 +236,7 @@ private:
         LoadCapacity capacity;
         ninfer::ModelMetadata metadata;
         bool vision               = false;
+        bool audio                = false;
         std::uint32_t max_context = 0;
     };
 

@@ -11,6 +11,7 @@
 // llama.cpp's vector kernels round integer scales (the 2- and 3-bit i-quants).
 
 #include "ggml_bridge_vec_launch.cuh"
+#include "ggml_bridge_tq1_g.cuh"
 #include "projection_shapes.h"
 #include "../../../core/pdl_arch.cuh"
 #include "../../common/fixed_point.cuh"
@@ -454,6 +455,28 @@ struct Decoder<GGML_TYPE_Q5_1> {
 
     __device__ __forceinline__ static float dot(const Slice& s, const int* a, float d, float sum) {
         return cpu_product_min(s.f[0], d, dot4(s.w + 4, a + 4, dot4(s.w, a, 0)), s.f[1], sum);
+    }
+};
+
+// Loyal Puli TQ1_G: 256 values in 58 bytes; eight 32-value slices, slice u covering chunks 2u and
+// 2u+1 with factors f0 and f1 (gain * log scale). Blocks are only 2-byte aligned.
+template <>
+struct Decoder<GGML_TYPE_TQ1_G> {
+    static constexpr int kBlockElems = 256, kBlockBytes = 58, kTableWords = 0;
+
+    __device__ static const std::uint32_t* table() { return nullptr; }
+
+    __device__ __forceinline__ static void decode(const std::uint8_t* b, int u,
+                                                  const std::uint32_t*, Slice& s) {
+        std::uint32_t w[8];
+        tq1g::slice(b, u, w, s.f[0], s.f[1]);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) { s.w[i] = int(w[i]); }
+    }
+
+    __device__ __forceinline__ static float dot(const Slice& s, const int* a, float d, float) {
+        return __fmul_rn(d, __fadd_rn(__fmul_rn(s.f[0], float(dot4(s.w, a, 0))),
+                                      __fmul_rn(s.f[1], float(dot4(s.w + 4, a + 4, 0)))));
     }
 };
 
@@ -1585,18 +1608,19 @@ __launch_bounds__(kVecWarps * 32) __global__ void jobs_kernel(VecJobs p) {
 template <ggml_type type, int T, bool Fused, int KS, bool Cooperative = false, int Rows = 2,
           class D = Decoder<type>, bool Wide = false, int Warps = kVecWarps, bool Gather = false>
 void launch(const VecArgs& args, cudaStream_t stream) {
-    static const int resident = [] {
-        int blocks = 0;
-        check(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-                  &blocks, kernel<type, T, Fused, KS, Cooperative, Rows, D, Wide, Warps, Gather>,
-                  Warps * 32, 0),
-              "vector occupancy");
-        return std::max(blocks, 1);
-    }();
+    static VectorOccupancy occupancy;
+    const auto& device = device_facts();
+    const int resident = occupancy.blocks_per_sm(
+        device, reinterpret_cast<const void*>(&kernel<type, T, Fused, KS, Cooperative, Rows, D, Wide, Warps, Gather>), Warps * 32);
     const int per_block = Warps * (Fused ? 1 : Rows);
     const int groups    = (args.rows + per_block - 1) / per_block;
-    const int blocks    = std::min(groups, resident * device_facts().sm_count);
-    VecArgs a           = args;
+    int blocks = std::min(groups, resident * device.sm_count);
+    if constexpr (type != GGML_TYPE_Q4_K && type != GGML_TYPE_Q5_K && type != GGML_TYPE_Q6_K) {
+        // vec_rows strides by gridDim.x. A shorter grid reuses each block's
+        // decoder tables across more rows with the same per-row arithmetic.
+        if (args.schedule == 1) { blocks = (blocks + 1) / 2; }
+    }
+    VecArgs a = args;
     a.prefetch          = prefetch_dependent(stream);
     ninfer::pdl::launch_arch(
         blocks, Warps * 32, 0, stream,
@@ -1768,15 +1792,12 @@ inline constexpr int kVecJobsBlocksPerSm = 10;
 // each keeps its share of them, at least one block.
 template <ggml_type type, int T, int KS, bool Cooperative, int Rows, bool Wide = false>
 void jobs_launch_range(const VecJobs& args, int begin, int end, cudaStream_t stream) {
-    static const int resident = [] {
-        int blocks = 0;
-        check(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-                  &blocks, jobs_kernel<type, T, KS, Cooperative, Rows, Wide>, kVecWarps * 32, 0),
-              "vector occupancy");
-        return std::max(blocks, 1);
-    }();
+    static VectorOccupancy occupancy;
+    const auto& device = device_facts();
+    const int resident = occupancy.blocks_per_sm(
+        device, reinterpret_cast<const void*>(&jobs_kernel<type, T, KS, Cooperative, Rows, Wide>), kVecWarps * 32);
     constexpr int per_block = kVecWarps * Rows;
-    const int cap           = resident * device_facts().sm_count;
+    const int cap           = resident * device.sm_count;
     VecJobs part{};
     part.count = end - begin;
     int want[kMaxVecJobs] = {}, total = 0;
@@ -3991,7 +4012,8 @@ void vec_launch(const VecJobs& args, int columns, bool fused, cudaStream_t strea
         }
     };
     if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K) {
-        if (vec::cooperative_loads<type>(std::min(columns, 8))) {
+        const int choice = args.job[0].schedule;
+        if (choice >= 0 ? choice == 1 : vec::cooperative_loads<type>(std::min(columns, 8))) {
             return launch.template operator()<true>();
         }
     }
@@ -4009,8 +4031,9 @@ __device__ __forceinline__ float slice_value(const Slice& s, int e, int j) {
                   type == GGML_TYPE_Q5_1) {
         return s.f[0] * c - s.f[1];
     } else if constexpr (type == GGML_TYPE_Q6_K || type == GGML_TYPE_IQ2_XS ||
-                         type == GGML_TYPE_IQ2_S || type == GGML_TYPE_NVFP4) {
-        return (e < 4 ? s.f[0] : s.f[1]) * c;
+                         type == GGML_TYPE_IQ2_S || type == GGML_TYPE_NVFP4 ||
+                         type == GGML_TYPE_TQ1_G) {
+        return __fmul_rn(e < 4 ? s.f[0] : s.f[1], c);
     } else if constexpr (type == GGML_TYPE_Q2_K) {
         return e < 4 ? s.f[0] * c - s.f[2] : s.f[1] * c - s.f[3];
     } else if constexpr (type == GGML_TYPE_Q3_K) {
@@ -4095,16 +4118,13 @@ void slice_dequantize(const void* weight, std::int64_t row_bytes, int k, const s
         out_row_stride % 8 != 0 || reinterpret_cast<std::uintptr_t>(out) % 16 != 0) {
         throw std::invalid_argument("gguf slice dequantize: unsupported type or geometry");
     }
-    static const int resident = [] {
-        int blocks = 0;
-        check(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-                  &blocks, vec::slice_dequantize_kernel<type, dst_t>, 256, 0),
-              "slice dequantize occupancy");
-        return std::max(blocks, 1);
-    }();
+    static VectorOccupancy occupancy;
+    const auto& device = device_facts();
+    const int resident = occupancy.blocks_per_sm(
+        device, reinterpret_cast<const void*>(&vec::slice_dequantize_kernel<type, dst_t>), 256);
     const std::int64_t threads = std::int64_t(rows) * (k / 32);
     const int blocks = int(std::min<std::int64_t>((threads + 255) / 256,
-                                                  std::int64_t(resident) * device_facts().sm_count));
+                                                  std::int64_t(resident) * device.sm_count));
     ninfer::pdl::launch_arch(blocks, 256, 0, stream, vec::slice_dequantize_kernel<type, dst_t>,
                              static_cast<const std::uint8_t*>(weight), row_bytes, row_ids, rows, k,
                              out, out_row_stride);

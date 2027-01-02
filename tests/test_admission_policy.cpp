@@ -80,21 +80,14 @@ int main() {
     };
 
     int failures = 0;
+    ninfer::RuntimeStats stats;
+    ninfer::runtime::record_cancelled_prefill(stats, 4096, true);
+    ninfer::runtime::record_cancelled_prefill(stats, 2048, false);
+    ninfer::runtime::record_cancelled_prefill(stats, 0, false);
+    failures += check(stats.cancelled_prefills == 3 && stats.cancelled_prefill_computed_tokens == 6144 &&
+                          stats.cancelled_prefills_salvaged == 1,
+                      "cancelled prefills must count all work, including unsaved work");
     using ninfer::runtime::PrefillPriority;
-    using ninfer::runtime::is_long_prefill;
-    using ninfer::runtime::reserve_short_prefill_lane;
-
-    failures += check(reserve_short_prefill_lane(4, 3) && !reserve_short_prefill_lane(4, 2) &&
-                          !reserve_short_prefill_lane(1, 0) && !reserve_short_prefill_lane(0, 0),
-                      "only the last lane beside exclusively long prefills is reserved");
-    failures += check(is_long_prefill(900'000, 0, 8192) &&
-                          !is_long_prefill(900'000, 899'976, 8192) &&
-                          !is_long_prefill(24, 0, 8192),
-                      "cold long requests defer while cached continuations and short prompts fit");
-    failures += check(!is_long_prefill(32'768, 0, 8192) &&
-                          is_long_prefill(32'769, 0, 8192) &&
-                          !is_long_prefill(24, 25, 8192) && is_long_prefill(5, 0, 0),
-                      "remaining-token accounting handles the boundary and empty chunk safely");
     using ninfer::runtime::kPrefillMaxSkip;
     using ninfer::runtime::prefill_delay;
     const auto long_wait = PrefillPriority::prompt(4096, 0, 3, kPrefillMaxSkip);

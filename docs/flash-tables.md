@@ -225,6 +225,13 @@ value once to the BF16 embedding. The existing disk, RAM and hot-row placements
 use the selected table's row size. Supplying an external Q8PLE table to a model
 converted against IQ4_NL retains the usual format/digest notice described above.
 
+## Name a published table
+
+A model stored without its rows names its table by the SHA-256 of the rows. `--source ngram=` can
+be the table artifact itself (`.ninfer`), such as a published one. The converter checks its hash
+constants and copies the name without reading the rows. Both recipes take it with `--components`
+that leave `ngram` out.
+
 ## Without the n-gram table
 
 The model was trained with its n-gram embedding, so the engine refuses a model whose table it

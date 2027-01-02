@@ -21,6 +21,10 @@ struct FrontendResources {
     std::string_view processor_config_json;
     std::shared_ptr<const frontend::Tokenizer> tokenizer;
     std::uint32_t public_token_count = 0;
+    // The values of one patch row of the Vision tower's input.
+    std::uint32_t vision_patch_features = 0;
+    // The tower that reads sound, where the model loaded one.
+    std::optional<whisper::Config> audio;
 };
 
 void parse_resources(FrontendResources& resources, const Config& config);

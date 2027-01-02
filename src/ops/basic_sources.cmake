@@ -4,12 +4,15 @@ if(NINFER_WINDOWS_KERNEL_DLL)
   add_library(ninfer_device_tier OBJECT "${CMAKE_CURRENT_LIST_DIR}/common/device_tier.cu")
   ninfer_internal_includes(ninfer_device_tier)
   ninfer_cuda_archive(ninfer_device_tier)
-  add_library(ninfer_device_route OBJECT "${CMAKE_CURRENT_LIST_DIR}/common/device_route.cpp")
+  add_library(ninfer_device_route OBJECT
+    "${CMAKE_CURRENT_LIST_DIR}/common/device_route.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/common/bf16_lt.cpp")
   ninfer_internal_includes(ninfer_device_route)
-  target_link_libraries(ninfer_device_route PRIVATE ${NINFER_CUDART_TARGET})
+  target_link_libraries(ninfer_device_route PRIVATE ${NINFER_CUDART_TARGET} ${NINFER_CUBLAS_TARGET})
 else()
   target_sources(ninfer_ops PRIVATE
     "${CMAKE_CURRENT_LIST_DIR}/common/device_route.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/common/bf16_lt.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/common/device_tier.cu")
 endif()
 
@@ -19,6 +22,7 @@ target_sources(ninfer_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/launcher/argmax.cu"
   "${CMAKE_CURRENT_LIST_DIR}/launcher/cast.cu"
   "${CMAKE_CURRENT_LIST_DIR}/launcher/causal_conv1d.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/launcher/conv1d.cu"
   "${CMAKE_CURRENT_LIST_DIR}/launcher/embed_gather.cu"
   "${CMAKE_CURRENT_LIST_DIR}/launcher/gdn_gating.cu"
   "${CMAKE_CURRENT_LIST_DIR}/launcher/gelu.cu"
@@ -26,8 +30,10 @@ target_sources(ninfer_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/launcher/l2norm.cu"
   "${CMAKE_CURRENT_LIST_DIR}/launcher/layer_norm.cu"
   "${CMAKE_CURRENT_LIST_DIR}/launcher/logprob_topk.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/launcher/mean_pool_columns.cu"
   "${CMAKE_CURRENT_LIST_DIR}/launcher/mtp_pack.cu"
   "${CMAKE_CURRENT_LIST_DIR}/launcher/mtp_round.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/launcher/relu.cu"
   "${CMAKE_CURRENT_LIST_DIR}/launcher/speculative_round.cu"
   "${CMAKE_CURRENT_LIST_DIR}/launcher/paged_kv_window.cu"
   "${CMAKE_CURRENT_LIST_DIR}/launcher/position.cu"
@@ -51,6 +57,7 @@ target_sources(ninfer_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/wrapper/argmax.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/wrapper/cast.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/wrapper/causal_conv1d_silu.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/wrapper/conv1d.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/wrapper/embedding.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/wrapper/gdn_gating.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/wrapper/gelu.cpp"
@@ -58,8 +65,10 @@ target_sources(ninfer_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/wrapper/l2norm.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/wrapper/layer_norm.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/wrapper/logprob_topk.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/wrapper/mean_pool_columns.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/wrapper/mtp_pack.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/wrapper/mtp_round.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/wrapper/relu.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/wrapper/speculative_round.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/wrapper/paged_kv_window.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/wrapper/position.cpp"

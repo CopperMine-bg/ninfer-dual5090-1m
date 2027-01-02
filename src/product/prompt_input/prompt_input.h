@@ -8,16 +8,22 @@
 
 namespace ninfer::product {
 
+// The media a messages file may hold.
+struct PromptMedia {
+    bool vision = false;
+    bool audio  = false;
+};
+
 [[nodiscard]] PromptInput prompt_from_text(std::string text, std::optional<bool> enable_thinking);
 
 // The conversation of a messages file (docs/cli.md#structured-messages), in the file's order except
 // that the results of parallel tool calls take the order of the calls, as on the HTTP endpoints.
 [[nodiscard]] PromptInput prompt_from_messages(const std::filesystem::path& path,
                                                std::optional<bool> enable_thinking,
-                                               bool vision_enabled);
+                                               const PromptMedia& media);
 [[nodiscard]] PromptInput prompt_from_messages_json(std::string_view json,
                                                     std::optional<bool> enable_thinking,
-                                                    bool vision_enabled);
+                                                    const PromptMedia& media);
 
 // Make the requested final-response contract visible to the model before preparation.
 // Grammar enforcement remains an execution responsibility.

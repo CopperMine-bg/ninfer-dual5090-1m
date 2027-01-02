@@ -732,6 +732,49 @@ void test_decoder() {
                "a call quoted without escapes: " + streamed);
     }
     {
+        // Unescaped control characters inside JSON string arguments are escaped so the call parses
+        // cleanly; already-escaped sequences and multi-byte UTF-8 stay untouched and un-repaired.
+        std::string streamed;
+        const std::string multiline =
+            "[TOOL_CALLS]run_python[ARGS]{\"code\": \"def add(a, b):\n\treturn a + b\r\n"
+            "# caf\xC3\xA9 \xE2\x80\x94 \xE6\x9D\xB1\xE4\xBA\xAC\x1b\"}";
+        auto terminal = run(multiline, streamed);
+        expect(streamed.empty() && terminal.tool_calls.size() == 1 &&
+                   terminal.tool_calls[0].name == "run_python" &&
+                   arguments_are(terminal.tool_calls[0],
+                                 {{"code", "def add(a, b):\n\treturn a + b\r\n# "
+                                           "caf\xC3\xA9 \xE2\x80\x94 \xE6\x9D\xB1\xE4\xBA\xAC\x1b"}}) &&
+                   terminal.diagnostics.recovered &&
+                   terminal.diagnostics.recovered_call_count == 1 &&
+                   terminal.diagnostics.structured_call_count == 1,
+               "raw control chars in Mistral 5 call arguments are escaped: " + streamed);
+
+        // Already-escaped \n and UTF-8 bytes are untouched and not counted as recovered.
+        streamed.clear();
+        const std::string escaped =
+            "[TOOL_CALLS]run_python[ARGS]{\"code\": \"print(\\\"caf\xC3\xA9 \xE2\x80\x94 "
+            "\xE6\x9D\xB1\xE4\xBA\xAC\\\")\\n\"}";
+        terminal = run(escaped, streamed);
+        expect(streamed.empty() && terminal.tool_calls.size() == 1 &&
+                   terminal.tool_calls[0].name == "run_python" &&
+                   arguments_are(terminal.tool_calls[0],
+                                 {{"code", "print(\"caf\xC3\xA9 \xE2\x80\x94 "
+                                           "\xE6\x9D\xB1\xE4\xBA\xAC\")\n"}}) &&
+                   !terminal.diagnostics.recovered &&
+                   terminal.diagnostics.recovered_call_count == 0 &&
+                   terminal.diagnostics.structured_call_count == 1,
+               "valid escaped string + UTF-8 stays un-repaired: " + streamed);
+
+        // An unterminated string with raw newlines still fails and returns the original raw bytes.
+        streamed.clear();
+        const std::string truncated = "[TOOL_CALLS]run_python[ARGS]{\"code\": \"line1\nline2";
+        terminal                    = run(truncated, streamed);
+        expect(terminal.tool_calls.empty() && streamed == truncated &&
+                   terminal.diagnostics.fallback_reason ==
+                       ninfer::ToolCallParseFallbackReason::MalformedStructure,
+               "unclosed string with raw newline returns raw bytes verbatim: " + streamed);
+    }
+    {
         // A forced call: the prompt holds `[TOOL_CALLS]get_weather[ARGS]`.
         std::string streamed;
         auto terminal = run(R"({"city": "Lima"}[TOOL_CALLS]f[ARGS]{})", streamed, "get_weather");
@@ -1045,6 +1088,26 @@ void test_call_grammars() {
         expect(admits(loose, joined({{kCallOpen}, bytes("f"), {kArgs}, bytes(R"({")")}),
                       kSpecials + 'z'),
                "a tool without strict takes any arguments");
+    }
+    {
+        // PromptOptions::strict_tools: a tool without strict is strict too, but not where two
+        // definitions of its name disagree.
+        const auto constrained = [&](std::vector<std::string> tools) {
+            auto input                 = weather_prompt(std::move(tools));
+            input.options.strict_tools = ninfer::StrictTools::Unset;
+            return frontend.make_output_session(frontend.prepare(std::move(input)), {}, {}, {}, {})
+                .grammar_state();
+        };
+        const std::string unsaid =
+            R"({"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"},"days":{"type":"integer"}},"required":["city"],"additionalProperties":false}}})";
+        const std::string other =
+            R"({"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"town":{"type":"string"}}}}})";
+        const auto grammar = constrained({unsaid});
+        expect(grammar != nullptr && admits(grammar, bytes("Hi"), kEos) &&
+                   !admits(grammar, after(R"({")"), kSpecials + 'z') &&
+                   !admits(grammar, after(R"({"city":"Oslo","days":)"), kSpecials + '"'),
+               "strict_tools: arguments under the schema");
+        expect(constrained({unsaid, other}) == nullptr, "strict_tools: ambiguous tools stay free");
     }
     {
         // A forced strict call starts in its arguments.

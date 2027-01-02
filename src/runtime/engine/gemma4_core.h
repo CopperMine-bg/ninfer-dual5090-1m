@@ -1,4 +1,6 @@
 #pragma once
+
+#include "core/device_probe.h"
 // The Engine core of a Gemma 4 (Gemma4ForCausalLM) artifact. The model family has its own load and
 // execution (models/gemma4) and serves prompts through the shared frontend in its Gemma dialect.
 //
@@ -42,6 +44,7 @@ struct VisionItem;
 namespace ninfer::runtime {
 
 struct Gemma4Instance {
+    DeviceRates cache_rates{};
     static constexpr auto family = "gemma4";
     using Executor               = models::gemma4::Executor;
     using Snapshot               = models::gemma4::SequenceSnapshot;
@@ -60,7 +63,8 @@ struct Gemma4Instance {
     double forward_units(std::uint32_t slot, const models::qwen3_5::PreparedPromptData& prompt,
                          std::uint32_t begin, std::span<const TokenId> chunk,
                          std::uint32_t logit_rows, std::uint32_t state_at,
-                         const models::qwen3_5::VisionEmbeddings& kept);
+                         const models::qwen3_5::VisionEmbeddings& kept,
+                         const models::gemma4::Executor::Between* between = nullptr);
 
     [[nodiscard]] std::optional<VisionWorkspaceMemorySummary>
     vision_memory(const models::gemma4::ExecutorMemory& memory) const;

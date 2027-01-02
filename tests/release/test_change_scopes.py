@@ -18,6 +18,15 @@ class ChangeScopesTest(unittest.TestCase):
         for paths in ([], ['README.md', 'docs/guide.md', 'AGENTS.md'], ['src/models/README.md']):
             self.assertFalse(any(SCOPES.classify(paths).values()))
 
+    def test_nvcc_source_check(self):
+        for path in ('apps/launcher/main.cpp', 'cmake/bundle_dispatch.cpp.in', 'src/foo.cu',
+                     'include/ops.cuh', 'tools/tool.h', 'bench/case.cu', 'tests/test.cpp'):
+            self.assertTrue(SCOPES.classify([path])['includes'], path)
+        checks = SCOPES.classify(['scripts/check-nvcc-constexpr.py'])
+        self.assertTrue(checks['includes'])
+        self.assertTrue(checks['release_tools'])
+        self.assertFalse(checks['changed'])
+
     def test_release_notes_and_pipeline_controls_do_not_compile(self):
         result = SCOPES.classify(['.github/scripts/render-native-release-notes.py',
                                   '.github/scripts/publish-native-release.sh',
@@ -43,6 +52,12 @@ class ChangeScopesTest(unittest.TestCase):
                 self.assertTrue((ROOT / path).is_file() and (ROOT / unit).is_file())
                 result = SCOPES.classify([path])
                 self.assertTrue(result['native'] and result['changed'] and result['host'])
+
+    def test_catalog_metadata_only_checks_the_generated_export(self):
+        for name in ('catalog/models.json', 'scripts/catalog.py'):
+            result = SCOPES.classify([name])
+            self.assertTrue(result['release_tools'])
+            self.assertFalse(result['native'])
 
     def test_shipped_files_select_packaging(self):
         for path in ['docs/release-archive-linux.md', 'docs/release-archive-windows.md', 'LICENSE',

@@ -56,6 +56,7 @@ struct ModelDescription {
     std::string id;
     std::uint32_t max_model_len = 0; // --max-context, each sequence's ceiling
     bool vision                 = false;
+    bool audio                  = false;
     ninfer::ModelMetadata metadata;
     // llama.cpp router status: loaded, sleeping, loading, unloading or unloaded. A model that is
     // not loaded has no metadata to report; its object carries the id, path, status and context.

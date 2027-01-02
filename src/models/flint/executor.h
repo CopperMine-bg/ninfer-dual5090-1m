@@ -20,10 +20,13 @@
 #include "models/flint/model.h"
 #include "models/score_rows.h"
 #include "ninfer/kv_cache_storage.h"
+#include "ninfer/kv_transforms.h"
 
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -52,6 +55,7 @@ struct ExecutorOptions {
     std::uint32_t prefill_chunk = 2048; // prompt tokens per forward()
     std::uint32_t sequences     = 1;
     bool cuda_graphs            = true;
+    bool allow_eager_on_oom = false;
     // Drafts a DSpine drafter proposes per sequence a round (0: no drafter); a verification's
     // rows, the anchors and drafts of all its sequences, are at most 8.
     std::uint32_t draft_tokens = 0;
@@ -80,8 +84,11 @@ struct ExecutorOptions {
     bool expert_route_bias_prompts = false;
     // Disk experts: a drive mirror and the direct path (core/expert_disk.h).
     ExpertDiskReads expert_disk{};
+    // --expert-map (ExpertDeliveryOptions::map).
+    std::filesystem::path expert_map;
     // The full-attention blocks' KV storage (kv_format.h); BFloat16 and Float16 select the F16
     // cache.
+    KvTransforms kv_transforms;
     KvCacheStorage kv_cache = KvCacheStorage::BFloat16;
     // Device bytes of the shared KV page pool (models/kv_page_pool.h) that holds every sequence's
     // full-attention rows (0: none; --kv-page-budget).
@@ -90,6 +97,9 @@ struct ExecutorOptions {
     // max_context, they share the room the device has (Executor::shared_bytes) when it holds one
     // whole context; otherwise such a run does not start.
     bool share_context = false;
+    // Text prompt steps of kLendTokens tokens or more may pause between their blocks
+    // (Executor::Between).
+    bool interleave_prompts = false;
 };
 
 // One sequence's prompt tokens in a shared prompt pass (Executor::forward_pieces).
@@ -192,8 +202,25 @@ public:
     // output nothing reads), a full-attention last block only writes the chunk's keys and values,
     // the bytes the whole block writes. A call of more than prefill_chunk tokens (a span) has its
     // logit rows in its last chunk, and each of its chunks computes the bits it would alone.
+    //
+    // `between`, when non-null, is called after each layer of a plain-text prompt step (except its
+    // last) with the share of the step's layers that layer completes. It may run other sequences'
+    // work, of kept_tokens() tokens a call at most; not `sequence`'s. The step keeps its rows in
+    // memory the expert cache lends it; one it lends none to runs without pausing.
+    using Between = std::function<void(double share)>;
+    // The fewest tokens of a prompt step that pauses between its layers.
+    static constexpr std::uint32_t kLendTokens = 512;
+    // The prompt tokens whose state stays reserved while the sequences decode.
+    [[nodiscard]] std::uint32_t kept_tokens() const;
+    // The KV bytes sequence `sequence` needs mapped to back its attention caches to position `end`,
+    // without mapping anything: 0 when they already are, or when the caches do not grow.
+    [[nodiscard]] std::size_t back_bytes(std::uint32_t sequence, std::uint32_t end) const;
+    // Whether the device has room now for `bytes` of attention caches, keeping the launch reserve
+    // free.
+    [[nodiscard]] bool can_map(std::size_t bytes) const;
     void forward(std::uint32_t sequence, std::span<const std::int32_t> tokens,
-                 std::uint32_t logit_rows, std::uint32_t state_at = 0);
+                 std::uint32_t logit_rows, std::uint32_t state_at = 0,
+                 const Between* between = nullptr);
     // Runs `tokens`, of any count the sequence has room for, at its next positions and hands `take`
     // the logits of the rows from `first_row` on, in order. Where prompt_step() is a span, the
     // tokens run a span at a time, so that experts kept off the GPU cross the bus once for its
@@ -279,7 +306,7 @@ public:
     std::uint32_t take_image_floor(std::uint32_t sequence);
     // Makes the sequence hold the image's state.
     void load_image(std::uint32_t sequence, const SequenceImage& image,
-                    std::span<std::byte* const> pages, std::size_t page_bytes);
+                    std::span<std::byte* const> pages, std::size_t page_bytes, std::size_t first_page = 0);
 
 private:
     struct Impl;

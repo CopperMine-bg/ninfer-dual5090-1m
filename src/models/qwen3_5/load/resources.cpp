@@ -15,7 +15,11 @@ FrontendResources bind_resources(artifact::Binder& binder, const Config& config)
     out.generation_config_json = resource("text", "generation_config.json");
     if (config.vision) {
         out.preprocessor_config_json       = resource("vision", "preprocessor_config.json");
-        out.video_preprocessor_config_json = resource("vision", "video_preprocessor_config.json");
+        // MiniCPM-o's release describes its one processor in the first file.
+        if (binder.has_resource("vision", "video_preprocessor_config.json")) {
+            out.video_preprocessor_config_json =
+                resource("vision", "video_preprocessor_config.json");
+        }
     }
     parse_resources(out, config);
     return out;

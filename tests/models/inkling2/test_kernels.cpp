@@ -52,8 +52,10 @@
 #include "core/device_buffer.h"
 #include "core/qtype.h"
 #include "core/weight.h"
+#include "largest_error.h"
 #include "models/inkling2/config.h"
-#include "models/inkling2/cpu_experts.h"
+#include "models/cpu_expert_inputs.h"
+#include "models/cpu_experts.h"
 #include "models/inkling2/kernels.h"
 #include "ops/common/device_route.h"
 #include "ops/common/situ.h"
@@ -170,16 +172,45 @@ double sigmoid(double x) { return 1.0 / (1.0 + std::exp(-x)); }
 
 // ---- rms_norm, mix, controllers -----------------------------------------------------------------
 
-void rms_norm_case(int tokens, bool weight, std::mt19937& rng) {
-    const auto x = normal(std::size_t(tokens) * kHidden, 3.0f, rng);
+void spark_prepare_case(int rows, std::mt19937& rng) {
+    const auto mask = normal(kHidden, 1.0f, rng);
+    const auto anchor = std::vector<std::int32_t>{913};
+    const std::size_t n = std::size_t(rows) * kHidden;
+    auto h = upload(normal(n, 2.0f, rng)), embedding = upload(mask);
+    auto state = upload(normal(256, 1.0f, rng)), token = upload(anchor);
+    auto prev = upload(std::vector<std::int32_t>{7});
+    k::spark_prepare(as<float>(h), as<float>(embedding), kHidden, rows, as<float>(state),
+                     as<std::int32_t>(prev), as<std::int32_t>(token), nullptr);
+    sync("spark_prepare");
+    std::vector<float> expected;
+    for (int i = 0; i < rows; ++i) { expected.insert(expected.end(), mask.begin(), mask.end()); }
+    report(same_bits(download<float>(h, n), expected) &&
+               same_bits(download<float>(state, 256), std::vector<float>(256)) &&
+               download<std::int32_t>(prev, 1) == anchor,
+           "DSpark mask rows and initial Markov state, rows " + std::to_string(rows));
+}
+
+void rms_norm_case(int tokens, bool weight, std::mt19937& rng, int first = 0, int count = 0) {
+    auto x = normal(std::size_t(tokens) * kHidden, 3.0f, rng);
     const auto w = normal(kHidden, 1.0f, rng);
     DeviceBuffer dx = upload(x), dw = upload(w), out(std::size_t(tokens) * kHidden * 2),
                  f32(std::size_t(tokens) * kHidden * 4), qs(std::size_t(tokens) * kHidden),
                  ds(std::size_t(tokens) * (kHidden / 32) * 4);
-    k::rms_norm(as<float>(dx), weight ? as<float>(dw) : nullptr, kHidden, tokens, kEps,
-                as<bf16>(out), nullptr, k::Q8Rows{as<std::int8_t>(qs), as<half2>(ds)},
-                as<float>(f32));
-    sync("rms_norm");
+    const k::Q8Rows q{as<std::int8_t>(qs), as<half2>(ds)};
+    if (count > 0) {
+        const auto projection = normal(x.size(), 0.8f, rng);
+        auto dy = upload(projection);
+        k::add_rms_norm(as<float>(dx), as<float>(dy), as<float>(dw), kHidden, tokens, kEps,
+                        as<bf16>(out), q, nullptr, as<float>(f32), first, count);
+        sync("add_rms_norm");
+        for (std::size_t i = 0; i < x.size(); ++i) { x[i] += projection[i]; }
+        report(same_bits(download<float>(dx, x.size()), x), "DSpark residual update");
+    } else {
+        count = tokens;
+        k::rms_norm(as<float>(dx), weight ? as<float>(dw) : nullptr, kHidden, tokens, kEps,
+                    as<bf16>(out), nullptr, q, as<float>(f32));
+        sync("rms_norm");
+    }
     const auto got   = download<bf16>(out, std::size_t(tokens) * kHidden);
     const auto got_f = download<float>(f32, std::size_t(tokens) * kHidden);
     const auto got_q = download<std::int8_t>(qs, std::size_t(tokens) * kHidden);
@@ -192,9 +223,12 @@ void rms_norm_case(int tokens, bool weight, std::mt19937& rng) {
         for (int i = 0; i < kHidden; ++i) {
             const double y = row[i] * s * (weight ? w[i] : 1.0);
             const std::size_t at = std::size_t(t) * kHidden + i;
-            eb.add(__bfloat162float(got[at]), y);
             ef.add(got_f[at], y);
-            eq.add(q8_value(got_q, got_d, kHidden, t, i), y);
+            if (t >= first && t < first + count) {
+                const int packed = t - first;
+                eb.add(__bfloat162float(got[std::size_t(packed) * kHidden + i]), y);
+                eq.add(q8_value(got_q, got_d, kHidden, packed, i), y);
+            }
         }
     }
     report(eb.rel() < 3e-3 && ef.rel() < 1e-6 && eq.rel() < 1e-2,
@@ -1551,7 +1585,8 @@ void situ_case(std::mt19937& rng) {
             const double exact = gate_cap * std::tanh(double(g) / gate_cap) * sigmoid(g) * up_cap *
                                  std::tanh(double(u) / up_cap);
             const double ulp = std::max(std::abs(exact), 1e-30) * std::ldexp(1.0, -8);
-            worst = std::max(worst, std::abs(double(__bfloat162float(dev)) - exact) / ulp);
+            ninfer::test::keep_largest(worst,
+                                       std::abs(double(__bfloat162float(dev)) - exact) / ulp);
         }
     }
     report(differ == 0 && worst <= 1.01, "situ_rows: " + std::to_string(differ) +
@@ -1832,7 +1867,10 @@ void elementwise_case(std::mt19937& rng) {
     std::size_t far = 0, wrong = 0;
     for (std::int64_t i = 0; i < n; ++i) {
         const double want = 30.0 * std::tanh(double(x[i]) / 30.0);
-        if (std::abs(__bfloat162float(gc[i]) - want) > std::abs(want) * std::ldexp(1.0, -8) + 1e-30) { ++far; }
+        if (!(std::abs(__bfloat162float(gc[i]) - want) <=
+              std::abs(want) * std::ldexp(1.0, -8) + 1e-30)) {
+            ++far;
+        }
         const bf16 h = __float2bfloat16(x[i]);
         wrong += std::memcmp(&h, &gp[i], 2) != 0 ? 1 : 0;
     }
@@ -2028,12 +2066,21 @@ void cpu_experts_case(const char* name, QType gate_up_type, QType down_type, boo
     sync("routed experts");
     const auto whole = download<unsigned long long>(d_fixed, sums);
 
-    mi::CpuExperts cpu({mi::CpuExpertLayer{gate_up_type, down_type, gu_row, down_row}},
-                       {scales ? gu_scales : std::vector<float>{}}, kHidden, kWidth, kTopK, 4.0f,
-                       25.0f);
-    std::vector<std::byte> inputs(cpu.input_bytes()), products(cpu.product_bytes());
-    d_xq.copy_to_host(inputs.data(), cpu.activation_bytes(tokens));
-    d_w.copy_to_host(inputs.data() + cpu.activation_bytes(tokens), cpu.weight_bytes(tokens));
+    models::CpuExpertLayer layer;
+    layer.gate_up           = gate_up_type;
+    layer.down              = down_type;
+    layer.gate_up_row_bytes = gu_row;
+    layer.down_row_bytes    = down_row;
+    if (scales) {
+        for (const float s : gu_scales) { layer.factors.insert(layer.factors.end(), {s, s}); }
+    }
+    models::CpuExperts cpu({layer}, {kHidden, kWidth, kTopK},
+                           {.formula = {.kind     = ops::StqActivation::Kind::Situ,
+                                        .limit    = 4.0f,
+                                        .up_limit = 25.0f}});
+    std::vector<std::byte> products(cpu.product_bytes());
+    const auto inputs = test::cpu_expert_inputs(
+        cpu.inputs(0, tokens, {.activation = d_xq.p, .weights = as<float>(d_w)}));
     const auto on_cpu = [&](const std::vector<std::int32_t>& experts) {
         std::vector<std::vector<const std::byte*>> blobs;
         for (const std::int32_t e : experts) {
@@ -2101,6 +2148,10 @@ int main() {
     try {
         rms_norm_case(1, true, rng);
         rms_norm_case(9, false, rng);
+        rms_norm_case(8, true, rng, 0, 8);
+        rms_norm_case(8, true, rng, 1, 3);
+        spark_prepare_case(1, rng);
+        spark_prepare_case(7, rng);
         for (const auto& [count, queries] : std::vector<std::pair<int, int>>{{1, 1}, {3, 2}, {5, 4}, {8, 3}}) {
             mix_case(count, queries, 6, rng);
         }

@@ -124,6 +124,20 @@ void packed_softmax_attention(const Tensor& q, const Tensor& k, const Tensor& v,
     std::int32_t min_segments, std::int32_t max_segments);
 
 /**
+ * Block-causal dense attention: a query sees its own block of keys and every block before it.
+ *
+ * The registered profile is D=64, Hq=Hkv of 12 or 16, scale=1/sqrt(64). q is BF16 [D,H,Q], k and v
+ * are BF16 [D,H,K] and out is contiguous BF16 [D,H,Q]. Query i stands at key position
+ * p = first_query + i, with first_query + Q <= K, and attends the keys
+ * [0, min(K, (floor(p/block)+1)*block)). One call over a whole sequence has first_query = 0 and
+ * Q = K; a streamed call gives the queries of its new rows alone. q/k/v have the strides, alias,
+ * numerical, mutation and state contract of softmax_attention. The Op needs no workspace.
+ */
+void block_causal_softmax_attention(const Tensor& q, const Tensor& k, const Tensor& v,
+                                    AttentionHeadGeometry geometry, float scale, std::int32_t block,
+                                    std::int32_t first_query, Tensor& out, cudaStream_t stream);
+
+/**
  * Append K/V for B independent rows and compute causal grouped-query attention.
  *
  * The registered profiles are [D,Hq,Hkv]=[256,24,4] (group 6) and [256,16,2] (group 8), with

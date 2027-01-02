@@ -6,6 +6,7 @@
 #include "models/qwen3_5/frontend/mistral5_output.h"
 #include "models/qwen3_5/frontend/muse_output.h"
 #include "models/qwen3_5/frontend/tool_call_parser.h"
+#include "text/exact_json.h"
 #include "text/structured_output.h"
 
 #include <nlohmann/json.hpp>
@@ -1983,6 +1984,88 @@ int test_constrained_tool_envelope() {
     return failures;
 }
 
+// PromptOptions::strict_tools: a tool that does not say whether it is strict is, where its schema
+// has a grammar, and under All one that says it is not; what its schema leaves open stays open.
+int test_tools_strict_by_default() {
+    const auto tool = [](std::string name, std::string_view parameters, std::string_view strict) {
+        return R"({"type":"function","function":{"name":")" + name + "\"," + std::string(strict) +
+               R"("parameters":)" + std::string(parameters) + "}}";
+    };
+    const std::string_view plan =
+        R"({"type":"object","properties":{"plan":{"type":"array","items":{"type":"string"}},"read":{"type":"boolean"},"extra":{"type":"object"},"meta":{"type":"object","properties":{}},"rest":{"type":"array"}},"additionalProperties":false})";
+    const std::vector<std::string> tools{
+        tool("notes", plan, ""), tool("free", plan, R"("strict":false,)"),
+        tool("bare", R"({"type":"object"})", ""), tool("empty", "{}", ""),
+        tool("none", R"({"type":"object","properties":{}})", ""),
+        // A lookahead has no grammar, and uniqueItems no enforcement.
+        tool("ahead", R"({"type":"object","properties":{"a":{"type":"string","pattern":"^(?!x).*$"}}})",
+             ""),
+        tool("unique",
+             R"({"type":"object","properties":{"a":{"type":"array","items":{"type":"string"},"uniqueItems":true}}})",
+             "")};
+    const auto build = [&](ninfer::StrictTools strict_tools) {
+        return fi::build_tool_call_output_contract(
+            std::span<const std::string>(tools.data(), tools.size()), true, {}, strict_tools);
+    };
+    int failures = check(!fi::has_strict_tools(*build(ninfer::StrictTools::Declared)),
+                         "tools became strict without the option");
+    const auto strict_names = [](const auto& made) {
+        std::string names;
+        for (const auto& declared : made.tools) {
+            if (declared.strict) { names += declared.name + ' '; }
+        }
+        return names;
+    };
+    const auto contract      = build(ninfer::StrictTools::Unset);
+    const std::string strict = strict_names(*contract);
+    failures += check(strict == "notes none " && !fi::declares_strict_tools(*contract),
+                      "the option made the wrong tools strict: " + strict);
+    const auto every            = build(ninfer::StrictTools::All);
+    const std::string overruled = strict_names(*every);
+    failures += check(overruled == "notes free none " && !fi::declares_strict_tools(*every),
+                      "All made the wrong tools strict: " + overruled);
+    for (const auto& declared : every->tools) {
+        if (declared.name == "free") {
+            failures += check(declared.schema_json == contract->tools.front().schema_json,
+                              "a tool with strict: false got another schema than one without it");
+        }
+    }
+
+    std::vector<std::string> vocab(257);
+    for (int i = 0; i < 256; ++i) { vocab[i] = std::string(1, static_cast<char>(i)); }
+    ninfer::text::StructuredCompiler compiler(vocab, {256});
+    const auto grammar = compiler.compile_format(fi::tool_call_text_format(*contract));
+    const auto accepts = [&](std::string_view name, std::string_view parameter,
+                             std::string_view value) {
+        auto trial = grammar->fork();
+        std::vector<ninfer::TokenId> tokens;
+        for (const unsigned char ch :
+             "<tool_call>\n<function=" + std::string(name) + ">\n<parameter=" +
+                 std::string(parameter) + ">\n" + std::string(value) +
+                 "\n</parameter>\n</function>\n</tool_call>") {
+            tokens.push_back(ch);
+        }
+        tokens.push_back(256);
+        try {
+            trial->accept(tokens);
+            return true;
+        } catch (const std::logic_error&) { return false; }
+    };
+    failures += check(accepts("notes", "plan", R"(["[ ] A", "[ ] B"])") &&
+                          !accepts("notes", "plan", R"(["[ ] A", [ ] B"])") &&
+                          !accepts("notes", "plan", R"([{"text": "A"}])") &&
+                          !accepts("notes", "read", R"(false")") && accepts("notes", "read", "false"),
+                      "a tool without strict escaped its schema");
+    failures += check(accepts("notes", "extra", R"({"k": [1, {"n": null}]})") &&
+                          accepts("notes", "meta", R"({"k": 1})") &&
+                          accepts("notes", "rest", R"([1, "a"])"),
+                      "the option closed a value that the schema leaves open");
+    failures += check(accepts("free", "read", R"(false")") && accepts("ahead", "a", "xyz") &&
+                          accepts("unique", "a", R"(["a", "a"])"),
+                      "a tool that is not strict was constrained");
+    return failures;
+}
+
 // A strict tool's arguments follow its parameters' schema, with or without a final format; the
 // text around calls stays free and a non-strict tool keeps its free values.
 int test_strict_tool_arguments() {
@@ -2856,14 +2939,115 @@ int test_open_example_before_a_call() {
     return failures;
 }
 
+int test_call_json_control_character_escaping() {
+    int failures    = 0;
+    const auto feed = [](std::string_view input,
+                         const fi::ToolCallOutputContract::Tool* tool = nullptr) {
+        fi::CallJson json(tool);
+        bool closed = false;
+        for (const char byte : input) { closed = json.take(byte); }
+        return std::pair{std::move(json), closed};
+    };
+
+    {
+        // Raw newline, carriage return, and tab inside string values are escaped and marked
+        // repaired.
+        const auto [json, closed] =
+            feed("{\"code\": \"def f():\n\treturn 1\r\n\"}");
+        failures += check(closed && json.repaired(),
+                          "raw \\n/\\r/\\t inside string should close and mark repaired");
+        const auto parsed = ninfer::text::parse_exact_json(json.text());
+        failures += check(parsed.is_object() &&
+                              parsed.at("code") == "def f():\n\treturn 1\r\n",
+                          "raw \\n/\\r/\\t round-trip failed: " + json.text());
+    }
+    {
+        // Other raw control bytes (< 0x20), including NUL, backspace, form feed, ESC, and 0x1f,
+        // become \u00XX escapes.
+        std::string raw = "{\"v\":\"";
+        raw.push_back('\0');
+        raw.push_back('\x01');
+        raw.push_back('\b');
+        raw.push_back('\f');
+        raw.push_back('\x1b');
+        raw.push_back('\x1f');
+        raw += "\"}";
+        const auto [json, closed] = feed(raw);
+        failures += check(closed && json.repaired(),
+                          "raw <0x20 control bytes should close and mark repaired");
+        failures += check(json.text() ==
+                              R"({"v":"\u0000\u0001\u0008\u000c\u001b\u001f"})",
+                          "unexpected \\u00XX escape output: " + json.text());
+        const auto parsed = ninfer::text::parse_exact_json(json.text());
+        std::string expected;
+        expected.push_back('\0');
+        expected.push_back('\x01');
+        expected.push_back('\b');
+        expected.push_back('\f');
+        expected.push_back('\x1b');
+        expected.push_back('\x1f');
+        failures += check(parsed.is_object() && parsed.at("v").get<std::string>() == expected,
+                          "raw <0x20 control bytes did not round-trip");
+    }
+    {
+        // Valid JSON escapes and multi-byte UTF-8 (>= 0x80) and DEL (0x7f) stay untouched and
+        // un-repaired.
+        const std::string valid =
+            "{\"code\": \"caf\xC3\xA9 \xE2\x80\x94 \xE6\x9D\xB1\xE4\xBA\xAC "
+            "\xF0\x9F\x9A\x80 \x7F\\n\\r\\t\\\\\\\"line\"}";
+        const auto [json, closed] = feed(valid);
+        failures += check(closed && !json.repaired() && json.text() == valid,
+                          "valid escaped string and UTF-8 should stay untouched: " + json.text());
+        const auto parsed = ninfer::text::parse_exact_json(json.text());
+        failures += check(parsed.is_object() &&
+                              parsed.at("code") ==
+                                  "caf\xC3\xA9 \xE2\x80\x94 \xE6\x9D\xB1\xE4\xBA\xAC "
+                                  "\xF0\x9F\x9A\x80 \x7F\n\r\t\\\"line",
+                          "UTF-8 + valid escapes round-trip failed");
+    }
+    {
+        // An escaped backslash immediately before a raw newline escapes the newline without
+        // disturbing the backslash escape.
+        const std::string raw     = "{\"s\": \"a\\\\\nb\"}";
+        const auto [json, closed] = feed(raw);
+        failures += check(closed && json.repaired(),
+                          "escaped backslash before raw newline should repair");
+        const auto parsed = ninfer::text::parse_exact_json(json.text());
+        failures += check(parsed.is_object() && parsed.at("s") == "a\\\nb",
+                          "escaped backslash + raw newline round-trip failed: " + json.text());
+    }
+    {
+        // Pretty-printed JSON with newlines and tabs outside strings is valid and not repaired.
+        const std::string pretty  = "{\n\t\"a\": \"ok\",\r\n\t\"b\": 2\n}";
+        const auto [json, closed] = feed(pretty);
+        failures += check(closed && !json.repaired() && json.text() == pretty,
+                          "whitespace outside strings should not be repaired");
+    }
+    {
+        // Raw control characters inside strings compose with missing parameter opening quotes.
+        const std::vector<std::string> defs = {tool_definition(
+            "run", Json{{"code", Json{{"type", "string"}}}, {"line", Json{{"type", "integer"}}}})};
+        const auto contract       = contract_from_definitions(defs);
+        const auto* tool          = fi::declared_tool("run", contract.get());
+        const auto [json, closed] = feed("{\"code\": \"a\nb\", line\": 7}", tool);
+        const auto parsed         = ninfer::text::parse_exact_json(json.text());
+        failures += check(closed && json.repaired() && parsed.is_object() &&
+                              parsed.at("code") == "a\nb" && parsed.at("line") == 7,
+                          "combined control-char + missing-quote repair failed: " + json.text());
+    }
+    return failures;
+}
+
 int main() {
     int failures = 0;
+    failures += test_call_json_control_character_escaping();
     failures += test_code_quotes_of_every_dialect();
     failures += test_open_example_before_a_call();
     failures += test_tagged_syntaxes();
     failures += test_duplicate_parameter_keeps_last_value();
     failures += test_constrained_tool_envelope();
     failures += test_strict_tool_arguments();
+    failures += test_tools_strict_by_default();
     failures += test_strict_references_of_every_dialect();
     failures += test_basic_legacy_parsing();
     failures += test_forced_call_decoder();

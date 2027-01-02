@@ -195,9 +195,13 @@ selection does not apply target penalties, temperature or top-k/top-p/min-p.
 
 Let predecessor/successor codebooks have shape `[vocab_size,R]` and the hidden projection have
 shape `[R,H]`. The current selector receives its projected hidden g_i as BF16, candidate scores as
-FP32 and codebooks as BF16. The codebooks stay in mapped host memory (`Residency::Mapped`): the
-selector reads only the rows of a round's candidates, over the bus. For predecessor candidate p
-and current candidate c:
+FP32 and codebooks as BF16. The codebooks load into mapped host memory (`Residency::Mapped`), from
+which the selector reads only the rows of a round's candidates, over the bus. After every other
+allocation of the start and before the graphs are captured, `dflash2::DeviceCodebooks::place` copies
+both to the device if the free memory holds them beside the caller's reserve (the growth of graphs,
+launches and context snapshots), and the selector's operands point at the copies from then on. An
+Engine whose routed experts stream leaves that memory to the expert cache. For predecessor
+candidate p and current candidate c:
 
 ```text
 g_i = W_hidden h_i
@@ -425,7 +429,8 @@ geometry:
   `--matrix-format q8_0` or `q4_0` stores the projections as Q8_0 or Q4_0 blocks (ggml's reference
   rounding; `tests/convert/test_gguf_blocks.py` holds Q4_0 to a transcription of ggml's); the
   selector's codebooks stay BF16 rows, which the selector reads as stored. It writes
-  `target_feature` `attention_read` for an SGLang release unless `--target-feature` names another.
+  `target_feature` `attention_read` for an SGLang release unless the release's configuration sets
+  `stream_mean` or `--target-feature` names another.
 
 ## Inkling 2
 

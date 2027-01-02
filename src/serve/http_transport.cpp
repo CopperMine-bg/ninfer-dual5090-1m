@@ -251,7 +251,12 @@ void configure_http_server_socket(socket_t socket) noexcept {
 
 void set_owned_json_content(httplib::Response& response, std::string body,
                             std::shared_ptr<RequestLifetime> lifetime) {
-    response.set_content(std::move(body), kJsonType);
+    set_owned_content(response, std::move(body), kJsonType, std::move(lifetime));
+}
+
+void set_owned_content(httplib::Response& response, std::string body, const char* type,
+                       std::shared_ptr<RequestLifetime> lifetime) {
+    response.set_content(std::move(body), type);
     response.user_data.set("ninfer.request_lifetime", std::move(lifetime));
 }
 

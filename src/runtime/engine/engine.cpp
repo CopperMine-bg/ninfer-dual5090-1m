@@ -1,3 +1,4 @@
+#include "ops/common/device_route_scope.h"
 #include "ninfer/engine.h"
 
 #include "ninfer/action.h"
@@ -12,14 +13,18 @@
 #include "core/device_buffer.h"
 #include "core/device_wait.h"
 #include "core/gpu_clock_floor.h"
+#include "core/gpu_telemetry.h"
 #include "core/host_memory.h"
 #include "core/io_priority.h"
 #include "core/nvtx.h"
 #include "core/startup.h"
 #include "core/tensor_parallel.h"
+#include "runtime/contract/context_length.h"
 #include "runtime/contract/sampling.h"
 #include "runtime/contract/request.h"
+#include "runtime/engine/idle_profile.h"
 #include "runtime/engine/causal_score_core.h"
+#include "core/decode_graph.h"
 #include "runtime/engine/cuda_graph_mode.h"
 #include "runtime/engine/engine_core.h"
 #include "runtime/engine/context_cache/hybrid_resource_manager.h"
@@ -34,8 +39,8 @@
 #include "runtime/engine/gemma4_core.h"
 #include "runtime/engine/qwen4_exp_core.h"
 #include "runtime/engine/slot_spill_guard.h"
+#include "runtime/session_file.h"
 #include "core/snapshot_file.h"
-#include "core/sealed_kv.h"
 
 #include <algorithm>
 #include <atomic>
@@ -67,10 +72,8 @@ bool own_family_artifact(const std::filesystem::path& path) {
            runtime::is_inkling2_artifact(path) || runtime::is_qwen4_exp_artifact(path);
 }
 
-// Those families keep context caches of their own (context_image_store.h), which the checkpoint
-// catalog's options configure, with a disk tier (--disk-kv-path) and a prefix cache file
-// (--prefix-cache-file) of their own; the hybrid prefix cache, the server's default, belongs to the
-// Qwen3.5 Program, and so do prompt grafts, saves of evicted sessions and model suspend.
+// These families use the image store and its disk tier. The Qwen3.5 Program owns
+// the hybrid tree, prompt grafts, saves of evicted sessions and model suspend.
 EngineOptions with_family_context_cache(EngineOptions options) {
     if (options.context_cache.stable_prefill &&
         !runtime::is_qwen4_exp_artifact(options.artifact_path)) {
@@ -83,6 +86,10 @@ EngineOptions with_family_context_cache(EngineOptions options) {
                 "Qwen3_5ForCausalLM and Qwen3_5MoeForCausalLM share their KV blocks already");
         }
         options.context_cache.host_cache_sharing = false;
+        auto& cache = options.context_cache;
+        if (cache.mode == ContextCacheMode::Images) {
+            throw std::invalid_argument("the Qwen3.5 core does not use whole-image caches");
+        }
         return options;
     }
     const char* option = nullptr;
@@ -99,7 +106,7 @@ EngineOptions with_family_context_cache(EngineOptions options) {
                                     "artifacts");
     }
     options.suspend.enabled    = false;
-    options.context_cache.mode = ContextCacheMode::Legacy;
+    options.context_cache.mode = ContextCacheMode::Images;
     if (!options.context_cache.host_cache_sharing) {
         options.context_cache.host_cache_sharing = true;
     }
@@ -140,6 +147,9 @@ EngineOptions with_family_embedding(EngineOptions options) {
 // than the window of the default --vision-max-merged. Flash-Next's family with every expert on one
 // device chooses at load, by what the weights leave for the context (construct_qwen4_exp).
 EngineOptions with_family_vision(EngineOptions options) {
+    if (options.enable_audio && own_family_artifact(options.artifact_path)) {
+        throw std::invalid_argument("--audio: this model has no audio tower");
+    }
     if (options.vision_residency != VisionResidency::Auto) { return options; }
     if (options.enable_vision && options.expert_residency == ExpertResidency::Device &&
         options.devices.size() <= 1 && runtime::is_qwen4_exp_artifact(options.artifact_path)) {
@@ -149,6 +159,24 @@ EngineOptions with_family_vision(EngineOptions options) {
                          options.expert_residency != ExpertResidency::Device &&
                          own_family_artifact(options.artifact_path);
     options.vision_residency = streams ? VisionResidency::Overlay : VisionResidency::Resident;
+    return options;
+}
+
+// The shared scheduler pauses a prompt step between its layers only where the family's executor
+// pauses there (Executor::Between): Mistral 5, Flint, Gemma 4, Inkling 2, Hy4-Flash and
+// DeepSeek-V4.1 do.
+EngineOptions with_family_scheduling(EngineOptions options) {
+    if (options.interleave_prompts.value_or(false) &&
+        !runtime::is_mistral5_artifact(options.artifact_path) &&
+        !runtime::is_gemma4_artifact(options.artifact_path) &&
+        !runtime::is_flint_artifact(options.artifact_path) &&
+        !runtime::is_inkling2_artifact(options.artifact_path) &&
+        !runtime::is_hy4_flash_artifact(options.artifact_path) &&
+        !runtime::is_deepseek_v41_artifact(options.artifact_path)) {
+        throw std::invalid_argument(
+            "--interleave-prompts: only Mistral 5, Flint, Gemma 4, Inkling 2, Hy4-Flash and "
+            "DeepSeek-V4.1 pause between the layers of a prompt step");
+    }
     return options;
 }
 
@@ -178,8 +206,8 @@ EngineOptions with_family_steering(EngineOptions options) {
         !runtime::is_inkling2_artifact(options.artifact_path) &&
         !runtime::is_muse_glimmer_artifact(options.artifact_path)) {
         throw std::invalid_argument("--lora applies to Qwen3_5ForCausalLM, "
-                                    "Qwen3_5MoeForCausalLM, Qwen4-35B-A3B, Inkling 2 Mini, "
-                                    "DeepSeek-V4.1-Flash, Mistral 5 and Muse Glimmer artifacts");
+                                    "Qwen3_5MoeForCausalLM, Qwen4-35B-A3B, Agnes-3.1-Flash, "
+                                    "Inkling 2 Mini, DeepSeek-V4.1-Flash, Mistral 5 and Muse Glimmer artifacts");
     }
     return options;
 }
@@ -209,6 +237,12 @@ EngineOptions with_expert_options(EngineOptions options) {
     if (hybrid.locked_bytes && options.expert_residency != ExpertResidency::Host) {
         throw std::invalid_argument("--expert-locked-mib requires --expert-residency host");
     }
+    if (!hybrid.map.empty()) {
+        if (options.expert_residency == ExpertResidency::Device) {
+            throw std::invalid_argument("--expert-map requires host or disk experts "
+                                        "(--expert-residency host|disk)");
+        }
+    }
     return options;
 }
 
@@ -237,6 +271,25 @@ EngineOptions with_family_attention(EngineOptions options) {
     // cache of their own, which a caller's quantized default (ninfer-perplexity's int8) must not
     // refuse.
     const bool inkling2 = runtime::is_inkling2_artifact(options.artifact_path);
+    const auto transforms = options.kv_transforms;
+    if (transforms.hadamard || transforms.center != KvCenter::Off) {
+        if (!inkling2 && !runtime::is_flint_artifact(options.artifact_path) &&
+            !runtime::is_muse_glimmer_artifact(options.artifact_path)) {
+            throw std::invalid_argument("KV transforms require unrotated 128-wide KV planes "
+                                        "(Flint, Inkling 2 or Muse Glimmer)");
+        }
+        if (transforms.hadamard && (options.kv_cache_automatic ||
+            options.kv_cache != KvCacheStorage::Int8Group64 ||
+            (transforms.hadamard != 64 && transforms.hadamard != 128))) {
+            throw std::invalid_argument("--kv-hadamard 64 or 128 requires --kv-dtype int8");
+        }
+        if (transforms.center != KvCenter::Off && (options.kv_cache_automatic ||
+            (options.kv_cache != KvCacheStorage::Fp8E4M3Row256 &&
+             options.kv_cache != KvCacheStorage::Int8Group64) ||
+            (!transforms.keys() && !transforms.values()))) {
+            throw std::invalid_argument("--kv-center k, v or kv requires --kv-dtype fp8 or int8");
+        }
+    }
     if (inkling2 && options.kv_cache_automatic) {
         options.kv_cache = KvCacheStorage::Mxfp8;
     }
@@ -921,11 +974,13 @@ EngineOptions prepared_engine_options(EngineOptions options) {
         cache.disk_kv_restore        = false;
         cache.disk_kv_directstorage  = false;
         options.hybrid_experts.record_profile.clear();
+        options.hybrid_experts.map.clear();
         options.slot_auto_save.enabled = false;
     }
     return runtime::normalize_engine_options(with_family_speculation(with_family_context_cache(
-        with_family_attention(with_family_steering(with_family_vision(with_family_embedding(
-            with_family_kv_host_tier(with_expert_options(std::move(options))))))))));
+        with_family_scheduling(with_family_attention(with_family_steering(with_family_vision(
+            with_family_embedding(with_family_kv_host_tier(with_expert_options(
+                std::move(options)))))))))));
 }
 
 // One line naming the pairs of devices without peer access: their transfers, a tensor-parallel
@@ -1057,11 +1112,6 @@ void require_own_core_concurrency(const EngineOptions& options, const char* fami
                                     " requests at once; max_concurrency is " +
                                     std::to_string(options.max_concurrency));
     }
-}
-
-std::string context_capacity_error(std::size_t prompt_tokens, std::uint32_t max_context) {
-    return "prepared prompt has " + std::to_string(prompt_tokens) +
-           " tokens, exceeding Engine max_context " + std::to_string(max_context);
 }
 
 } // namespace
@@ -1226,9 +1276,6 @@ constexpr std::size_t kMaximumPendingSlotWrites = 2;
 class Engine::Impl {
 public:
     using GenerationCore = runtime::EngineCore<runtime::ModelInstance>;
-    using HybridGenerationCore =
-        runtime::EngineCore<runtime::ModelInstance,
-                            runtime::HybridResourceManager<runtime::ModelInstance::ModelContract>>;
     using ScoringCore = runtime::CausalScoreCore<runtime::ModelInstance>;
     // Qwen3.8-Flash-Next: its own model family and core, which serves generation and scoring.
     using Qwen4ExpCore = runtime::Qwen4ExpCore;
@@ -1242,7 +1289,7 @@ public:
     using Hy4FlashCore    = runtime::Hy4FlashCore;
     using Inkling2Core    = runtime::Inkling2Core;
     using Core = std::variant<std::monostate, std::unique_ptr<GenerationCore>,
-                              std::unique_ptr<HybridGenerationCore>, std::unique_ptr<ScoringCore>,
+                              std::unique_ptr<ScoringCore>,
                               std::unique_ptr<Qwen4ExpCore>, std::unique_ptr<Gemma4Core>,
                               std::unique_ptr<FlintCore>, std::unique_ptr<Mistral5Core>, std::unique_ptr<DeepSeekV41Core>,
                               std::unique_ptr<Hy4FlashCore>, std::unique_ptr<Inkling2Core>,
@@ -1261,11 +1308,6 @@ public:
                 "--kv-page-budget pools the KV of the families with a core of their own; "
                 "Qwen3.5-family models size their paged KV with --kv-capacity");
         }
-        if (options.kv_page_budget_mib && kv_storage_sealed(options.kv_cache) &&
-            !runtime::is_inkling2_artifact(options.artifact_path)) {
-            throw std::invalid_argument(
-                "--kv-page-budget: a sealed KV cache keeps pages of its own (--kv-dtype)");
-        }
         if (options.qsa_indexer_dtype != QsaIndexerDtype::Fp32 &&
             !runtime::is_qwen4_exp_artifact(options.artifact_path)) {
             throw std::invalid_argument("--qsa-indexer-dtype requires Qwen4/Flash-Next");
@@ -1277,7 +1319,16 @@ public:
         }
         report_gpu_clock_floor(options, clock_floor);
         nvtx::ScopedRange load_range(nvtx::Name::EngineLoad, nvtx::Category::Runtime);
+        idle.enable(device.device_ids(), options.device_profile == "auto" && !options.suspend.enabled,
+                    options.cuda_graph_mode != CudaGraphMode::Off);
+        runtime::IdleBinding binding(idle.observer());
+        ops::DeviceRouteScope routes;
         construct(std::move(engine_options));
+        profiles = ops::DeviceRouteScope::capture();
+        idle.start();
+        if (options.device_profile == "auto" || options.device_profile == "startup") {
+            monitor = watch_gpu_conditions(device.device_ids());
+        }
     }
 
     // Whether the experts' division over the devices is the Engine's own (no --tensor-split) and
@@ -1475,7 +1526,8 @@ public:
                                own_family_artifact(options.artifact_path);
             const bool drafts = options.speculative.automatic &&
                                 options.speculative.backend != SpeculativeBackend::None;
-            if (!tower && !drafts && !divides) {
+            const bool auto_graphs = requested.cuda_graph_mode == CudaGraphMode::Auto;
+            if (!tower && !drafts && !divides && !auto_graphs) {
                 attempt_family();
                 return;
             }
@@ -1505,6 +1557,19 @@ public:
                 attempt_family();
                 options.startup_observer = observer;
                 return;
+            } catch (const GraphMemoryExhausted& error) {
+                // A fixed graph family can already have warmed some of its profiles. Drop the
+                // entire unpublished attempt and its state before constructing the eager program.
+                if (!auto_graphs || !release_family()) {
+                    replay();
+                    throw;
+                }
+                runtime::publish_diagnostic(
+                    requested.diagnostic_observer,
+                    DiagnosticLevel::Warning, "CUDA graphs: %s. Loading again in eager mode.",
+                    error.what());
+                requested.cuda_graph_mode = CudaGraphMode::Off;
+                requested.cuda_graph_allowance_bytes = 0;
             } catch (const DeviceMemoryExhausted& error) {
                 // The load itself may have streamed the tower (construct_qwen4_exp).
                 const bool resident = options.vision_residency != VisionResidency::Overlay;
@@ -1823,10 +1888,6 @@ public:
         StartupPhaseScope finalize_phase(options.startup_observer, StartupPhase::EngineFinalize);
         if (options.purpose == EnginePurpose::CausalScoring) {
             core = std::make_unique<ScoringCore>(*active, device);
-        } else if (options.context_cache.enabled &&
-                   options.context_cache.mode == ContextCacheMode::Hybrid) {
-            core = std::make_unique<HybridGenerationCore>(*active, device, options,
-                                                          std::move(constructed.context_cost));
         } else {
             auto generation = std::make_unique<GenerationCore>(
                 *active, device, options, std::move(constructed.context_cost));
@@ -1857,6 +1918,7 @@ public:
 
     void stop() noexcept {
         if (stop_requested.exchange(true)) { return; }
+        idle.stop();
         if (persists_prefix_cache()) {
             runtime::publish_diagnostic(
                 options.diagnostic_observer, DiagnosticLevel::Info, "saving the prefix cache to %s",
@@ -1871,7 +1933,7 @@ public:
     }
 
     [[nodiscard]] bool persists_prefix_cache() const noexcept {
-        return std::holds_alternative<std::unique_ptr<HybridGenerationCore>>(core) &&
+        return std::holds_alternative<std::unique_ptr<GenerationCore>>(core) &&
                !options.context_cache.hybrid.persistent_file.empty();
     }
 
@@ -1954,19 +2016,13 @@ public:
             core);
     }
 
-    // The Qwen3.5-core session slots are private catalog cells of the Legacy context cache.
     [[nodiscard]] GenerationCore& generation_core() {
         auto* generation = std::get_if<std::unique_ptr<GenerationCore>>(&core);
         if (generation == nullptr || *generation == nullptr) {
             throw std::invalid_argument(
-                "session slots require a generation Engine with the legacy context cache");
+                "session slots require a generation Engine");
         }
         return **generation;
-    }
-
-    [[nodiscard]] const GenerationCore* legacy_generation_core() const noexcept {
-        const auto* generation = std::get_if<std::unique_ptr<GenerationCore>>(&core);
-        return generation == nullptr ? nullptr : generation->get();
     }
 
     // The model's frontend and prompt capacity, whichever family it is.
@@ -2006,6 +2062,11 @@ public:
     DeviceContext device;
     // Held by each generation and scoring call (GpuClockFloor::hold).
     GpuClockFloor clock_floor;
+    // Own-family scoring and session operations that resume the model can execute
+    // on the caller's thread, outside the generation worker's scope.
+    ops::DeviceRouteScope::Snapshot profiles;
+    std::jthread monitor;
+    runtime::IdleProfile idle;
     std::unique_ptr<runtime::ModelInstance> active;
     std::unique_ptr<runtime::Qwen4ExpInstance> flash;
     std::unique_ptr<runtime::Gemma4Instance> gemma;
@@ -2075,6 +2136,7 @@ private:
                            spill_guard.blocks(item.path, item.snapshot.tokens)) {
                 event.skipped_behind_tokens = deeper;
             } else {
+                require_current_session_path(item.path);
                 write_snapshot_file(item.path, item.snapshot.bytes);
                 spill_guard.note_spilled(item.path, item.snapshot.tokens);
             }
@@ -2189,9 +2251,15 @@ Engine::~Engine()                            = default;
 Engine::Engine(Engine&&) noexcept            = default;
 Engine& Engine::operator=(Engine&&) noexcept = default;
 
+std::shared_ptr<RequestActivity> Engine::begin_ingress() const {
+    if (!impl_) { throw std::logic_error("Engine is moved from"); }
+    return impl_->idle.begin_ingress();
+}
+
 PreparedPrompt Engine::prepare(PromptInput input, const PreparationControl& control) const {
     nvtx::ScopedRange prepare_range(nvtx::Name::FrontendPrepare, nvtx::Category::Runtime);
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    runtime::IdleProfile::Admission admission(impl_->idle);
     auto prepared      = impl_->frontend().prepare(std::move(input), control);
     PromptSummary info = prepared.summary();
     const SamplingMode sampling_mode = info.starts_in_reasoning || info.model_opens_reasoning
@@ -2211,9 +2279,10 @@ PreparedPrompt Engine::prepare_tokens(std::vector<TokenId> token_ids, bool allow
     nvtx::ScopedRange prepare_range(nvtx::Name::FrontendPrepare, nvtx::Category::Runtime,
                                     static_cast<std::uint64_t>(token_ids.size()));
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    runtime::IdleProfile::Admission admission(impl_->idle);
     if (token_ids.size() > impl_->capacity()) {
         throw RequestError(RequestErrorKind::ContextLengthExceeded,
-                           context_capacity_error(token_ids.size(), impl_->capacity()));
+                           runtime::prompt_too_long(token_ids.size(), impl_->capacity()));
     }
     auto prepared = impl_->frontend().prepare_tokens(std::move(token_ids), allow_prefix_identity,
                                                      anchor_prompt_end, speculative_drafting, lora);
@@ -2229,11 +2298,12 @@ PreparedPrompt Engine::prepare_tokens(std::vector<TokenId> token_ids, bool allow
 PreparedPrompt Engine::append_read_tokens(PreparedPrompt prompt,
                                           std::span<const TokenId> tokens) const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    runtime::IdleProfile::Admission admission(impl_->idle);
     if (prompt.impl_ == nullptr) { throw std::invalid_argument("prepared prompt is empty"); }
     const auto previous = prompt.impl_->summary.prompt_tokens;
     if (previous > impl_->capacity() || tokens.size() > impl_->capacity() - previous) {
         throw RequestError(RequestErrorKind::ContextLengthExceeded,
-                           context_capacity_error(previous + tokens.size(), impl_->capacity()));
+                           runtime::prompt_too_long(previous + tokens.size(), impl_->capacity()));
     }
     auto prepared = impl_->frontend().append_read_tokens(std::move(prompt.impl_->value), tokens);
     prompt.impl_->summary = prepared.summary();
@@ -2255,6 +2325,9 @@ std::vector<float> Engine::score_tokens(std::vector<TokenId> tokens, std::uint32
     nvtx::ScopedRange score_range(nvtx::Name::Score, nvtx::Category::Scoring,
                                   static_cast<std::uint64_t>(tokens.size()));
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    runtime::IdleProfile::Admission admission(impl_->idle);
+    runtime::IdleBinding binding(impl_->idle.observer());
+    ops::DeviceRouteScope routes(impl_->profiles);
     if (impl_->options.purpose != EnginePurpose::CausalScoring) {
         throw std::logic_error("score_tokens requires a CausalScoring Engine");
     }
@@ -2341,6 +2414,7 @@ struct ImmediateSubmission {
 
 std::vector<GenerationHandle> Engine::submit_group(std::vector<GenerationSubmission> submissions) {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    runtime::IdleProfile::Admission admission(impl_->idle);
     if (impl_->options.purpose != EnginePurpose::Generation) {
         throw std::logic_error("submit requires a Generation Engine");
     }
@@ -2373,7 +2447,7 @@ std::vector<GenerationHandle> Engine::submit_group(std::vector<GenerationSubmiss
         if (entry.summary.prompt_tokens > impl_->options.max_context) {
             throw RequestError(
                 RequestErrorKind::ContextLengthExceeded,
-                context_capacity_error(entry.summary.prompt_tokens, impl_->options.max_context));
+                runtime::prompt_too_long(entry.summary.prompt_tokens, impl_->options.max_context));
         }
         if (entry.options.execution.prompt_logprobs && !scores_prompts()) {
             throw std::invalid_argument(
@@ -2460,6 +2534,7 @@ GenerationHandle Engine::submit_branches(std::vector<GenerationBranch> branches,
                                          GenerationObservationOptions observation,
                                          std::chrono::steady_clock::time_point pending_deadline) {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    runtime::IdleProfile::Admission admission(impl_->idle);
     if (impl_->options.purpose != EnginePurpose::Generation) {
         throw std::logic_error("submit_branches requires a Generation Engine");
     }
@@ -2495,7 +2570,7 @@ GenerationHandle Engine::submit_branches(std::vector<GenerationBranch> branches,
         }
         if (branch.prompt.impl_->summary.prompt_tokens > impl_->options.max_context) {
             throw RequestError(RequestErrorKind::ContextLengthExceeded,
-                               context_capacity_error(branch.prompt.impl_->summary.prompt_tokens,
+                               runtime::prompt_too_long(branch.prompt.impl_->summary.prompt_tokens,
                                                       impl_->options.max_context));
         }
         if (index == 0) {
@@ -2650,8 +2725,11 @@ MemorySummary Engine::memory_summary() const {
 SlotSaveResult Engine::save_slot(std::uint32_t slot, const std::string& path,
                                  const std::string& expected_digest) {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    runtime::IdleProfile::Admission admission(impl_->idle);
+    ops::DeviceRouteScope routes(impl_->profiles);
     const auto started = std::chrono::steady_clock::now();
     std::scoped_lock io(impl_->slot_io_mutex);
+    require_current_session_path(path);
     SlotSaveResult result;
     if (impl_->with_own_core([&](auto& core) {
             runtime::SessionSlotRecord record = core.save_slot(slot, expected_digest);
@@ -2663,14 +2741,15 @@ SlotSaveResult Engine::save_slot(std::uint32_t slot, const std::string& path,
             std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
         return result;
     }
-    auto snapshot = impl_->generation_core().save_slot(
+    auto record = impl_->generation_core().save_branch(
         slot, slot_model_binding(impl_->options, impl_->load), expected_digest, path,
         [&] { impl_->spill_guard.claim(path); });
-    result.bytes = write_snapshot_file(path, snapshot.bytes);
-    impl_->spill_guard.note_authoritative(path, snapshot.tokens);
-
-    result.tokens         = snapshot.tokens;
-    result.session_digest = std::move(snapshot.session_digest);
+    result.bytes = write_snapshot_file(path, record.bytes);
+    if (impl_->options.slot_auto_save.enabled) {
+        impl_->spill_guard.note_authoritative(path, record.tokens);
+    }
+    result.tokens = record.tokens;
+    result.session_digest = std::move(record.session_digest);
     result.seconds =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
     return result;
@@ -2678,8 +2757,11 @@ SlotSaveResult Engine::save_slot(std::uint32_t slot, const std::string& path,
 
 SlotRestoreResult Engine::restore_slot(std::uint32_t slot, const std::string& path) {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    runtime::IdleProfile::Admission admission(impl_->idle);
+    ops::DeviceRouteScope routes(impl_->profiles);
     const auto started = std::chrono::steady_clock::now();
     std::scoped_lock io(impl_->slot_io_mutex);
+    require_current_session_path(path);
     impl_->flush_pending_for_path(path);
     // Checked against its checksum before anything is allocated or uploaded.
     const HostBytes snapshot = read_snapshot_file(path);
@@ -2695,13 +2777,14 @@ SlotRestoreResult Engine::restore_slot(std::uint32_t slot, const std::string& pa
             std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
         return result;
     }
-    auto [tokens, digest] = impl_->generation_core().restore_slot(
+    auto state = impl_->generation_core().restore_branch(
         slot, snapshot.span(), slot_model_binding(impl_->options, impl_->load), path,
         [&] { impl_->spill_guard.claim(path); });
-    impl_->spill_guard.note_authoritative(path, tokens);
-
-    result.tokens         = tokens;
-    result.session_digest = std::move(digest);
+    if (impl_->options.slot_auto_save.enabled) {
+        impl_->spill_guard.note_authoritative(path, state.prompt_tokens);
+    }
+    result.tokens = state.prompt_tokens;
+    result.session_digest = std::move(state.session_digest);
     result.seconds =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
     return result;
@@ -2709,19 +2792,23 @@ SlotRestoreResult Engine::restore_slot(std::uint32_t slot, const std::string& pa
 
 std::uint32_t Engine::erase_slot(std::uint32_t slot, const std::string& expected_digest) {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    runtime::IdleProfile::Admission admission(impl_->idle);
+    ops::DeviceRouteScope routes(impl_->profiles);
     std::scoped_lock io(impl_->slot_io_mutex);
     std::uint32_t erased = 0;
     if (impl_->with_own_core(
             [&](auto& core) { erased = core.erase_slot(slot, expected_digest); })) {
         return erased;
     }
-    return impl_->generation_core().erase_slot(
+    return impl_->generation_core().erase_branch(
         slot, expected_digest,
-        [&](const std::string& bound_path) { impl_->spill_guard.claim(bound_path); });
+        [&](const std::string& path) { impl_->spill_guard.claim(path); });
 }
 
 void Engine::clear_context_cache() {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    runtime::IdleProfile::Admission admission(impl_->idle);
+    ops::DeviceRouteScope routes(impl_->profiles);
     std::scoped_lock io(impl_->slot_io_mutex);
     if (impl_->with_own_core([](auto& core) { core.clear_context_cache(); })) {
         impl_->frontend().clear_caches();
@@ -2730,8 +2817,7 @@ void Engine::clear_context_cache() {
     std::visit(
         [&](auto& core) {
             using CoreState = std::remove_cvref_t<decltype(core)>;
-            if constexpr (std::is_same_v<CoreState, std::unique_ptr<Impl::GenerationCore>> ||
-                          std::is_same_v<CoreState, std::unique_ptr<Impl::HybridGenerationCore>>) {
+            if constexpr (std::is_same_v<CoreState, std::unique_ptr<Impl::GenerationCore>>) {
                 core->clear_context_cache(
                     [&](const std::string& path) { impl_->spill_guard.claim(path); });
             } else {
@@ -2746,9 +2832,10 @@ std::vector<SlotState> Engine::slot_states() const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
     std::vector<SlotState> states;
     if (impl_->with_own_core([&](auto& core) { states = core.slot_states(); })) { return states; }
-    // A Hybrid context cache or a scoring Engine has no catalog cells to list.
-    const auto* generation = impl_->legacy_generation_core();
-    return generation != nullptr ? generation->slot_states() : std::vector<SlotState>{};
+    if (const auto* hybrid = std::get_if<std::unique_ptr<Impl::GenerationCore>>(&impl_->core)) {
+        return (*hybrid)->slot_states();
+    }
+    return {};
 }
 
 MediaCacheSummary Engine::media_cache_summary() const {
@@ -2800,11 +2887,12 @@ bool Engine::has_failed() const {
 
 ResidencyStatus Engine::suspend(std::optional<bool> auto_resume) {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    runtime::IdleProfile::Admission admission(impl_->idle);
+    ops::DeviceRouteScope routes(impl_->profiles);
     return std::visit(
         [&](auto& core) -> ResidencyStatus {
             using CoreState = std::remove_cvref_t<decltype(core)>;
-            if constexpr (std::is_same_v<CoreState, std::unique_ptr<Impl::GenerationCore>> ||
-                          std::is_same_v<CoreState, std::unique_ptr<Impl::HybridGenerationCore>>) {
+            if constexpr (std::is_same_v<CoreState, std::unique_ptr<Impl::GenerationCore>>) {
                 return core->suspend(auto_resume);
             } else {
                 throw std::invalid_argument("model suspend applies to Generation Engines");
@@ -2815,11 +2903,12 @@ ResidencyStatus Engine::suspend(std::optional<bool> auto_resume) {
 
 ResidencyStatus Engine::resume() {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    runtime::IdleProfile::Admission admission(impl_->idle);
+    ops::DeviceRouteScope routes(impl_->profiles);
     return std::visit(
         [&](auto& core) -> ResidencyStatus {
             using CoreState = std::remove_cvref_t<decltype(core)>;
-            if constexpr (std::is_same_v<CoreState, std::unique_ptr<Impl::GenerationCore>> ||
-                          std::is_same_v<CoreState, std::unique_ptr<Impl::HybridGenerationCore>>) {
+            if constexpr (std::is_same_v<CoreState, std::unique_ptr<Impl::GenerationCore>>) {
                 return core->resume();
             } else {
                 throw std::invalid_argument("model suspend applies to Generation Engines");
@@ -2833,8 +2922,7 @@ ResidencyStatus Engine::residency() const {
     return std::visit(
         [&](const auto& core) -> ResidencyStatus {
             using CoreState = std::remove_cvref_t<decltype(core)>;
-            if constexpr (std::is_same_v<CoreState, std::unique_ptr<Impl::GenerationCore>> ||
-                          std::is_same_v<CoreState, std::unique_ptr<Impl::HybridGenerationCore>>) {
+            if constexpr (std::is_same_v<CoreState, std::unique_ptr<Impl::GenerationCore>>) {
                 return core->residency();
             } else {
                 return ResidencyStatus{};

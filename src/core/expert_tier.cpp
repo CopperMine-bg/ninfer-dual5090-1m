@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 
 namespace ninfer {
@@ -45,7 +46,9 @@ ExpertTier::ExpertTier(const std::vector<std::vector<std::uint32_t>>& pools,
     }
     free_.assign(pool_count, 0);
     admits_.assign(pool_count, 0);
+    kept_.assign(entries_.size(), 0);
     cold_.resize(pool_count);
+    group_places(pools);
     cold_next_.assign(pool_count, 0);
     cold_ordered_.assign(pool_count, 0);
 }
@@ -81,6 +84,10 @@ void ExpertTier::weigh(std::size_t layer, std::int32_t expert, float cost) {
     costs_[index(layer, expert)] = cost;
 }
 
+void ExpertTier::keep(std::size_t layer, std::int32_t expert, bool kept) {
+    kept_[index(layer, expert)] = kept ? 1 : 0;
+}
+
 void ExpertTier::set(std::size_t layer, std::int32_t expert, State state) {
     entries_[index(layer, expert)].state = state;
 }
@@ -108,6 +115,7 @@ void ExpertTier::reset() {
     std::fill(entries_.begin(), entries_.end(), Entry{});
     std::fill(free_.begin(), free_.end(), 0);
     for (auto& list : cold_) { list.clear(); }
+    std::fill(kept_listed_.begin(), kept_listed_.end(), std::numeric_limits<std::uint32_t>::max());
     std::fill(cold_next_.begin(), cold_next_.end(), 0);
     std::fill(cold_ordered_.begin(), cold_ordered_.end(), 0);
     std::fill(admits_.begin(), admits_.end(), 0);
@@ -195,6 +203,49 @@ ExpertTier::Victim ExpertTier::admission_victim(std::size_t layer, std::int32_t 
         }
     }
     return coldest;
+}
+
+void ExpertTier::group_places(const std::vector<std::vector<std::uint32_t>>& groups) {
+    std::uint32_t count = 0;
+    place_group_.clear();
+    for (std::size_t l = 0; l < groups.size(); ++l) {
+        if (l >= experts_.size() || groups[l].size() != experts_[l]) {
+            throw std::invalid_argument("expert tier: the place groups describe other layers");
+        }
+        place_group_.insert(place_group_.end(), groups[l].begin(), groups[l].end());
+        count = std::max(count, *std::max_element(groups[l].begin(), groups[l].end()) + 1);
+    }
+    cold_kept_.assign(count, {});
+    kept_listed_.assign(count, std::numeric_limits<std::uint32_t>::max());
+}
+
+ExpertTier::Victim ExpertTier::coldest_kept(std::uint32_t group, std::size_t layer,
+                                            std::span<const unsigned char> busy) {
+    auto& list = cold_kept_.at(group);
+    if (kept_listed_[group] != pass_) {
+        kept_listed_[group] = pass_;
+        list.clear();
+        for (std::size_t i = 0; i < entries_.size(); ++i) {
+            if (place_group_[i] == group && kept_[i] && entries_[i].state == State::Out) {
+                list.emplace_back(score_of(i), i);
+            }
+        }
+        order_prefix(list, kColdOrdered);
+        list.resize(std::min(kColdOrdered, list.size()));
+        std::reverse(list.begin(), list.end());
+    }
+    for (std::size_t at = list.size(); at-- > 0;) {
+        const std::size_t i   = list[at].second;
+        const std::uint32_t l = layer_of_[i];
+        const auto e          = std::int32_t(i - offset_[l]);
+        if (!kept_[i] || entries_[i].state != State::Out) {
+            list.erase(list.begin() + std::ptrdiff_t(at));
+            continue;
+        }
+        if (l == layer && std::size_t(e) < busy.size() && busy[std::size_t(e)] != 0) { continue; }
+        return {l, e};
+    }
+    return {};
 }
 
 std::vector<ExpertTier::Swap> ExpertTier::round_swaps(std::size_t cap) const {

@@ -3,6 +3,7 @@
 #include "models/qwen3_5/program/speculative/mtp_alignment.h"
 #include "models/qwen3_5/program/round_buffers.h"
 #include "models/qwen3_5/program/vision_control.h"
+#include "models/qwen3_5/program/vision_prefill.h"
 #include "models/qwen3_5/program/vision_wave_plan.h"
 
 #include "models/qwen3_5/program/prefix_identity.h"
@@ -409,6 +410,21 @@ void test_mtp_alignment() {
            "final shifted visual overlap excludes generated-token column");
 }
 
+void test_vision_chunk_end() {
+    using q36::detail::vision_chunk_end;
+    const std::array<q36::detail::VisionUseSpan, 3> uses{{{16, 48}, {77, 93}, {142, 175}}};
+    expect(vision_chunk_end(uses, 0, 200, {}) == 77 &&
+               vision_chunk_end(uses, 24, 200, {}) == 77 &&
+               vision_chunk_end(uses, 48, 200, {}) == 142 &&
+               vision_chunk_end(uses, 93, 200, {}) == 200,
+           "the tap window must end before a second media item");
+    expect(vision_chunk_end(uses, 0, 200, {0, 32}) == 64 &&
+               vision_chunk_end(uses, 40, 200, {32, 64}) == 77 &&
+               vision_chunk_end(uses, 64, 200, {32, 64}) == 96 &&
+               vision_chunk_end(uses, 64, 89, {32, 64}) == 89,
+           "the tap window lost the piece origin or crossed a shorter prefill boundary");
+}
+
 void test_vision_control() {
     q36::PreparedPromptData prompt;
     prompt.token_ids.resize(7);
@@ -612,7 +628,16 @@ void test_prefix_identity() {
     expect(q36::detail::prefix_matches(original, ledger, resident, original.token_ids.size()),
            "identical multimodal prefix identity");
 
+    auto changed_adapter = original;
+    changed_adapter.lora_key[0] = 1;
+    expect(!resident.common_frontier(changed_adapter, ledger.size()),
+           "a sibling with different adapter scales must not wait for this prefill");
+
     q36::PreparedPromptData changed_media = identity_prompt(2);
+    expect(resident.common_frontier(changed_media, ledger.size()) == 1 &&
+               resident.common_frontier(original, 2) == 1 &&
+               resident.common_frontier(original, ledger.size()) == ledger.size(),
+           "branch before the first incompatible or partial image");
     expect(!q36::detail::prefix_matches(changed_media, ledger, resident,
                                         changed_media.token_ids.size()),
            "different media content must not reuse placeholder tokens");
@@ -623,12 +648,16 @@ void test_prefix_identity() {
 
     q36::PreparedPromptData changed_position = identity_prompt();
     changed_position.positions[0] += 1;
+    expect(resident.common_frontier(changed_position, ledger.size()) == 0,
+           "a different first position invalidates the branch");
     expect(!q36::detail::prefix_matches(changed_position, ledger, resident,
                                         changed_position.token_ids.size()),
            "different MRoPE positions must not reuse resident state");
 
     q36::PreparedPromptData changed_decomposition              = identity_prompt();
     changed_decomposition.identity.rewrite_execution_frontiers = {1};
+    expect(resident.common_frontier(changed_decomposition, ledger.size()) == 0,
+           "a changed GDN cut must stay outside the branch");
     expect(!q36::detail::prefix_matches(changed_decomposition, ledger, resident,
                                         changed_decomposition.token_ids.size()),
            "different GDN execution decomposition must not reuse resident state");
@@ -840,6 +869,7 @@ int main() {
     test_decoder_layout();
     test_round_layout();
     test_mtp_alignment();
+    test_vision_chunk_end();
     test_vision_control();
     test_vision_wave_plan();
     test_prefix_identity();

@@ -63,9 +63,11 @@ struct ToolCallOutputContract {
         bool unambiguous = true;
         // Its schema requires a parameter, so a call without arguments is not a whole one.
         bool requires_arguments = false;
-        // Declared `strict: true`: its arguments are generated under its parameters' JSON Schema
-        // (schema_json) rather than as free text.
+        // Declared `strict: true`, or made strict by PromptOptions::strict_tools: its arguments
+        // are generated under its parameters' JSON Schema (schema_json) rather than as free text.
         bool strict = false;
+        // The definition says `strict: true` itself, so its arguments must follow its schema.
+        bool declared_strict = false;
         std::string schema_json;
     };
 
@@ -233,9 +235,10 @@ struct ParsedToolCallOutput {
 [[nodiscard]] std::optional<std::string> close_trailing_containers(std::string_view json);
 
 // A call's JSON, read a byte at a time: where its value ends, and its text with the opening quotes
-// that the model left out of parameter names (`{"path": "a", line": 1}`). Only a declared
-// parameter of `tool` gets one, in the object of the arguments, `arguments_depth` objects deep;
-// JSON without such a name comes back as it is.
+// that the model left out of parameter names (`{"path": "a", line": 1}`) and escapes for raw
+// control bytes (`< 0x20`) inside strings. Only a declared parameter of `tool` gets a missing
+// opening quote, in the object of the arguments, `arguments_depth` objects deep; JSON without
+// either repair comes back as it is.
 class CallJson {
 public:
     explicit CallJson(const ToolCallOutputContract::Tool* tool = nullptr,
@@ -250,7 +253,7 @@ public:
 
     [[nodiscard]] const std::string& text() const noexcept { return text_; }
 
-    // Whether the text has quotes that the model left out.
+    // Whether the text was repaired (missing opening quotes supplied or raw control bytes escaped).
     [[nodiscard]] bool repaired() const noexcept { return repaired_; }
 
 private:
@@ -270,7 +273,8 @@ private:
 
 [[nodiscard]] std::shared_ptr<const ToolCallOutputContract>
 build_tool_call_output_contract(std::span<const std::string> tool_jsons, bool enabled,
-                                std::string_view forced_tool_name = {});
+                                std::string_view forced_tool_name = {},
+                                StrictTools strict_tools          = StrictTools::Declared);
 
 // The declared tool a generated name means. Models trained on namespaced functions write
 // `functions.bash`, `bash.bash` or `bash.exec` for a declared `bash`: a name no tool declares is the
@@ -438,6 +442,8 @@ forced_tool(const ToolCallOutputContract& contract);
 [[nodiscard]] std::string structured_tool_call_format(const ToolCallOutputContract& contract);
 
 [[nodiscard]] bool has_strict_tools(const ToolCallOutputContract& contract) noexcept;
+// Whether a definition says `strict: true` itself.
+[[nodiscard]] bool declares_strict_tools(const ToolCallOutputContract& contract) noexcept;
 
 // A strict tool's parameters' JSON Schema, normalized, under which its arguments are generated. A
 // schema strict arguments cannot honor (unsupported, not an object, or uniqueItems, which only the

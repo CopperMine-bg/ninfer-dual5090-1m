@@ -129,8 +129,8 @@ DecodeGraphProfile& select_graph_profile(DecodeGraphFamily& family, std::uint32_
 DecodeGraphTopology& select_graph_topology(DecodeGraphFamily& family, std::uint32_t topology_class,
                                            const char* label);
 
-DecodeGraphExecutable& install_graph_profile(DecodeGraphFamily& family, DecodeGraphProfile& profile,
-                                             const char* label);
+DecodeGraphExecutable* install_graph_profile(DecodeGraphFamily& family, DecodeGraphProfile& profile,
+                                             const char* label, bool allow_eager);
 
 DecodeGraphProfile& select_graph_profile(DecodeGraphFamily& family, std::uint32_t batch_size,
                                          std::uint32_t frontier, const char* label,
@@ -159,15 +159,20 @@ DecodeGraphTopology& select_graph_topology(DecodeGraphFamily& family, std::uint3
     return *it;
 }
 
-DecodeGraphExecutable& install_graph_profile(DecodeGraphFamily& family, DecodeGraphProfile& profile,
-                                             const char* label) {
+DecodeGraphExecutable* install_graph_profile(DecodeGraphFamily& family, DecodeGraphProfile& profile,
+                                             const char* label, bool allow_eager) {
     DecodeGraphTopology& topology   = select_graph_topology(family, profile.topology_class, label);
     const std::size_t profile_index = static_cast<std::size_t>(&profile - family.profiles.data());
+    if (topology.eager) { return nullptr; }
     if (topology.installed_profile != profile_index) {
-        topology.executable.update(profile.definition);
+        if (!topology.executable.install(profile.definition, allow_eager)) {
+            topology.installed_profile.reset();
+            topology.eager = true;
+            return nullptr;
+        }
         topology.installed_profile = profile_index;
     }
-    return topology.executable;
+    return &topology.executable;
 }
 
 } // namespace
@@ -382,7 +387,7 @@ ProgramImpl::propose_ngram(std::span<const std::uint32_t> lanes,
         if (lanes[row] >= max_concurrency) {
             throw std::invalid_argument("ngram lane is out of range");
         }
-        matches[row] = propose_ngram_one(lanes[row], budgets[row]);
+        matches[row] = propose_ngram_one(lanes[row], budgets[row], lanes.size() == 1);
     }
     return matches;
 }
@@ -397,7 +402,8 @@ void ProgramImpl::take_ngram_index(RequestControl& request, PreparedPromptData& 
 }
 
 NgramProposer::Match ProgramImpl::propose_ngram_one(std::uint32_t lane,
-                                                    const runtime::RoundBudget& budget) {
+                                                    const runtime::RoundBudget& budget,
+                                                    bool alone) {
     auto& request        = requests[lane];
     const auto& sequence = active_sequence(lane);
     const auto& ledger   = sequence.ledger;
@@ -456,6 +462,26 @@ NgramProposer::Match ProgramImpl::propose_ngram_one(std::uint32_t lane,
         if (!rows.empty() && (rows.size() > match.tokens.size() || !same_table)) {
             match        = {};
             match.tokens = std::move(rows);
+        }
+    }
+    // An escaped copy, as far back as the best of equal tokens, where it is more than the neural
+    // drafts.
+    if (request.token_text) {
+        auto copy = request.lookup_index.escaped.propose(ledger, *request.token_text,
+                                                         ngram_min_match, maximum);
+        if (copy.tokens.size() > draft_window &&
+            (copy.matched > match.matched || (copy.matched == match.matched && !copy.escapes))) {
+            match         = {};
+            match.tokens  = std::move(copy.tokens);
+            match.matched = static_cast<std::uint32_t>(copy.matched);
+        }
+    }
+    if (alone && request.grammar) {
+        auto dictated = request.grammar->dictate(match.tokens, maximum,
+                                                 text::GrammarState::least_beside(draft_window));
+        if (dictated != match.tokens) {
+            match        = {};
+            match.tokens = std::move(dictated);
         }
     }
     // A cursor is only a candidate. Next round rechecks it against committed ledger
@@ -845,8 +871,10 @@ ProgramImpl::decode_ordinary_batch(std::span<const std::uint32_t> lanes,
             DecodeGraphProfile& profile =
                 select_graph_profile(ordinary_graphs, static_cast<std::uint32_t>(lanes.size()),
                                      maximum_frontier, "ordinary batch");
-            executable = &install_graph_profile(ordinary_graphs, profile, "ordinary batch");
-            envelope   = {profile.min_execution_frontier + 1, profile.max_execution_frontier + 1};
+            executable = install_graph_profile(ordinary_graphs, profile, "ordinary batch", allow_eager_on_oom);
+            if (executable) {
+                envelope   = {profile.min_execution_frontier + 1, profile.max_execution_frontier + 1};
+            }
         }
 
         bool logprobs = false;
@@ -1069,9 +1097,11 @@ ProgramImpl::decode_mtp_batch(std::span<const std::uint32_t> lanes,
             DecodeGraphProfile& profile =
                 select_graph_profile(family, static_cast<std::uint32_t>(lanes.size()),
                                      maximum_frontier, "MTP batch", verify_window);
-            executable = &install_graph_profile(family, profile, "MTP batch");
-            envelopes  = mtp_causal_attention_envelopes(profile.max_execution_frontier,
-                                                        verify_window, proposals, capacity);
+            executable = install_graph_profile(family, profile, "MTP batch", allow_eager_on_oom);
+            if (executable) {
+                envelopes  = mtp_causal_attention_envelopes(profile.max_execution_frontier,
+                                                            verify_window, proposals, capacity);
+            }
         }
 
         bool logprobs = false;
@@ -1369,10 +1399,12 @@ ProgramImpl::decode_dflash_batch(std::span<const std::uint32_t> lanes,
             DecodeGraphProfile& profile =
                 select_graph_profile(family, static_cast<std::uint32_t>(lanes.size()),
                                      maximum_frontier, "DFlash batch", verify_drafts);
-            executable = &install_graph_profile(family, profile, "DFlash batch");
-            envelopes =
-                dflash_envelopes(profile.min_execution_frontier, profile.max_execution_frontier);
-            target_envelope = target_envelope_for(profile.max_execution_frontier);
+            executable = install_graph_profile(family, profile, "DFlash batch", allow_eager_on_oom);
+            if (executable) {
+                envelopes =
+                    dflash_envelopes(profile.min_execution_frontier, profile.max_execution_frontier);
+                target_envelope = target_envelope_for(profile.max_execution_frontier);
+            }
         }
 
         bool logprobs = false;
