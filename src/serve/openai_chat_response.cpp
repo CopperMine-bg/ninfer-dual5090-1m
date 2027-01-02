@@ -23,6 +23,7 @@ using Json = nlohmann::json;
 
 struct CompletionUsage {
     int prompt_tokens     = 0;
+    int audio_tokens      = 0; // the prompt's sound
     int completion_tokens = 0;
     int cached_tokens     = 0;
     int reasoning_tokens  = 0;
@@ -179,7 +180,8 @@ Json tool_calls_json(const std::vector<ToolCall>& calls, bool include_index) {
 Json usage_json(const CompletionUsage& usage) {
     const int cached_tokens = std::clamp(usage.cached_tokens, 0, usage.prompt_tokens);
     return Json{{"prompt_tokens", usage.prompt_tokens},
-                {"prompt_tokens_details", Json{{"cached_tokens", cached_tokens}}},
+                {"prompt_tokens_details",
+                 Json{{"cached_tokens", cached_tokens}, {"audio_tokens", usage.audio_tokens}}},
                 {"completion_tokens", usage.completion_tokens},
                 {"completion_tokens_details",
                  Json{{"reasoning_tokens", std::max(0, usage.reasoning_tokens)}}},
@@ -189,6 +191,7 @@ Json usage_json(const CompletionUsage& usage) {
 CompletionUsage usage_from(const GenerationOutcome& outcome) {
     return CompletionUsage{
         .prompt_tokens     = outcome.prompt_tokens,
+        .audio_tokens      = outcome.audio_tokens,
         .completion_tokens = outcome.completion_tokens,
         .cached_tokens     = static_cast<int>(outcome.metrics.prefix_cache_hit_tokens),
         .reasoning_tokens  = outcome.reasoning_tokens,

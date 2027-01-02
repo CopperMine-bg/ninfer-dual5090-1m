@@ -24,7 +24,7 @@ endif()
 
 set(FFMPEG_VCPKG_TREE "${_ninfer_vcpkg_tree}")
 
-set(_ffmpeg_needed avformat avcodec avutil swscale)
+set(_ffmpeg_needed avformat avcodec avutil swscale swresample)
 set(_ffmpeg_libs_found TRUE)
 foreach(_lib IN LISTS _ffmpeg_needed)
   if(NOT EXISTS "${FFMPEG_VCPKG_TREE}/lib/${_lib}.lib")

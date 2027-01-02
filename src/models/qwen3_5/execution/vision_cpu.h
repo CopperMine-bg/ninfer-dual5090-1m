@@ -29,12 +29,14 @@ encode_vision_on_cpu(const CpuVisionWeights& weights, std::span<const std::uint1
                      const VisionItemControl& control, unsigned threads = 0,
                      const std::atomic<bool>* cancelled = nullptr);
 
-// One Vision prefill session's host encoder: at most one item in flight, encoded on a worker
+// One prefill session's host encoder of both towers' items: at most one item in flight, encoded on a worker
 // thread beside other lanes' decode and handed over as BF16 host embeddings. Two result buffers
 // alternate, so the next item can encode while prefill still reads the previous one.
 class CpuVisionSession {
 public:
-    explicit CpuVisionSession(std::shared_ptr<const CpuVisionWeights> weights);
+    // Null without the tower.
+    CpuVisionSession(std::shared_ptr<const CpuVisionWeights> vision,
+                     std::shared_ptr<const whisper::CpuWeights> audio);
     ~CpuVisionSession();
 
     CpuVisionSession(const CpuVisionSession&)            = delete;
@@ -62,7 +64,8 @@ public:
     [[nodiscard]] double encode_seconds() const noexcept { return encode_seconds_; }
 
 private:
-    std::shared_ptr<const CpuVisionWeights> weights_;
+    std::shared_ptr<const CpuVisionWeights> vision_;
+    std::shared_ptr<const whisper::CpuWeights> audio_;
     std::thread worker_;
     std::atomic<bool> finished_{false};
     std::atomic<bool> cancelled_{false};

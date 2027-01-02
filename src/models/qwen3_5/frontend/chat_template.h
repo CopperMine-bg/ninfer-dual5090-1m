@@ -49,11 +49,13 @@ enum class ChatPartKind {
     Text,
     Image,
     Video,
+    Audio,
 };
 
 enum class Modality : std::uint8_t {
     Image = 1,
     Video = 2,
+    Audio = 3,
 };
 
 struct MediaPlaceholderByteSpec {
@@ -78,6 +80,7 @@ struct MediaData {
     std::string source_name;
     ImageResizePolicy image_resize_policy = ImageResizePolicy::Downsize;
     ImageDetail image_detail              = ImageDetail::Auto;
+    bool use_audio_in_video               = true;
 };
 
 struct ChatPart {
@@ -86,6 +89,8 @@ struct ChatPart {
     MediaData media;
     // MessagePart::continues_previous.
     bool continues_previous = false;
+    // A video that brings its sound track into the prompt.
+    bool sound = false;
 
     static ChatPart text_part(std::string value) {
         ChatPart part;
@@ -106,6 +111,13 @@ struct ChatPart {
         part.media = std::move(value);
         return part;
     }
+
+    static ChatPart audio(MediaData value) {
+        ChatPart part;
+        part.kind  = ChatPartKind::Audio;
+        part.media = std::move(value);
+        return part;
+    }
 };
 
 struct ChatMessage {
@@ -116,6 +128,8 @@ struct ChatMessage {
     std::string tool_call_id;
 
     [[nodiscard]] bool has_media() const noexcept;
+    // An image or a video, which a system message may not hold; sound it may.
+    [[nodiscard]] bool has_pictures() const noexcept;
 };
 
 // The syntax a model writes its tool calls in, which decides how a forced call is opened.
@@ -196,6 +210,8 @@ public:
                                       ChatRenderOptions options         = {},
                                       const PreparationControl& control = {}) const;
     [[nodiscard]] ReasoningLayout reasoning_layout() const noexcept { return reasoning_layout_; }
+    // Whether a prompt whose request names no mode opens a reasoning block.
+    [[nodiscard]] bool thinks_by_default() const noexcept { return thinks_by_default_; }
 
 private:
     CompiledChatTemplate(text::JinjaTemplate compiled, nlohmann::ordered_json special_tokens)
@@ -218,6 +234,7 @@ private:
     // Found by rendering a one-message generation prompt with thinking off at resolve; spaced
     // when the probe cannot render.
     ReasoningLayout reasoning_layout_ = ReasoningLayout::Spaced;
+    bool thinks_by_default_           = true;
     std::shared_ptr<const CompiledChatTemplate> fallback_;
 };
 

@@ -117,6 +117,10 @@ output capacity for the inserted suffix and the answer:
   --lm-head-draft
 ```
 
+Use `--device-profile auto` (default) for startup checks and [idle measurements](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html#idle-measurements).
+Use `startup` for startup checks only, `off` for compiled routes only, or `calibrate` for
+a full calibration. Use `--device-profile-path FILE` to select a local cache. The Engine reuses matching local measurements across runs.
+
 ## Startup memory profile
 
 GPU residency is frozen when the Engine starts

@@ -2,6 +2,7 @@
 
 #include "artifact/formats.h"
 #include "artifact/reader.h"
+#include "core/host_memory.h"
 #include "core/startup.h"
 #include "core/tensor_parallel.h"
 #include "models/expert_profile.h"
@@ -141,7 +142,10 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& options, DeviceConte
                                     "--draft-min-p only with --spec dspine, dspark, dflash2 or "
                                     "eagle3");
     }
-    (void)models::inkling2::kv_format(options.kv_cache); // refuses, by name, one it does not store
+    const auto ink_kv = models::inkling2::kv_format(options.kv_cache);
+    const bool interleaves =
+        interleaves_prompts(options, device, "Inkling 2",
+                            ink_kv.sealed() ? "sealed KV (--kv-dtype sk4v4, sk4v2, sk2v2)" : "");
     const auto& hybrid = options.hybrid_experts;
     if (hybrid.mapped_misses || hybrid.tail_skip_rank != 0 || hybrid.prefill_buffers != 0 ||
         hybrid.adaptive_cache) {
@@ -184,7 +188,8 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& options, DeviceConte
             "(convert with --components text,eagle3)");
     }
     inspect.complete();
-    install_device_route_profile_for(options, device);
+    const auto cache_rates = install_device_route_profile_for(
+        options, device, reader.directory(), CacheProbe::Images);
     StartupPhaseScope materialize(options.startup_observer, StartupPhase::TargetPlan);
     models::inkling2::LoadOptions load{.artifact            = options.artifact_path,
                                        .experts_per_token   = hybrid.experts_per_token,
@@ -242,6 +247,7 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& options, DeviceConte
                                 geometry.num_hidden_layers, options.lora_adapters, *steering);
     StartupPhaseScope frontend_phase(options.startup_observer, StartupPhase::FrontendInitialize);
     auto instance = std::make_unique<Inkling2Instance>(Inkling2Instance{
+        .cache_rates = cache_rates,
         .model    = nullptr,
         .frontend = models::qwen3_5::make_frontend(
             model->resources(), {.chat_template_path       = options.chat_template_path,
@@ -270,8 +276,11 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& options, DeviceConte
     executor.max_context   = options.max_context;
     executor.sequences     = std::clamp<std::uint32_t>(options.max_concurrency, 1, kMaximumConcurrency);
     executor.cuda_graphs           = resolve_cuda_graphs(options);
+    executor.allow_eager_on_oom = options.cuda_graph_mode == CudaGraphMode::Auto;
+    executor.kv_transforms = options.kv_transforms;
     executor.kv_cache      = options.kv_cache;
     executor.paged_kv_budget_bytes = std::uint64_t(options.kv_page_budget_mib) << 20;
+    executor.interleave_prompts = interleaves;
     executor.loop_kv       = options.loop_kv;
     executor.loop_cd_omega = options.loop_depth.cd_omega.value_or(0.0F);
     executor.loop_cd_mode  = options.loop_depth.cd_mode;
@@ -318,6 +327,7 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& options, DeviceConte
     executor.expert_route_bias  = hybrid.route_bias;
     executor.expert_route_bias_prompts = hybrid.route_bias_prompts;
     executor.expert_disk        = {hybrid.mirror, hybrid.direct};
+    executor.expert_map         = hybrid.map;
     // An image of `budget` cells has 2 x 2 patches each.
     executor.image_cells = vision_budget;
     // The full-attention blocks carry no rotation and the sliding ones never rotate a distance past

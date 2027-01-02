@@ -1,5 +1,7 @@
 #include "core/snapshot_file.h"
 
+#include "core/thread_batch.h"
+
 #include <algorithm>
 #include <atomic>
 #include <cstring>
@@ -45,8 +47,11 @@ static_assert(sizeof(Trailer) == 24);
 // Written first at its own name.
 [[nodiscard]] std::filesystem::path staging_path(const std::filesystem::path& path) {
     // With the thread's number, so concurrent writers of one path never share a file.
-    return std::filesystem::path(path).concat(
+    auto candidate = std::filesystem::path(path).concat(
         ".tmp." + std::to_string(std::hash<std::thread::id>{}(std::this_thread::get_id())));
+    // A caller can use any sibling name for another slot. Never truncate an existing one.
+    while (std::filesystem::exists(candidate)) { candidate += ".tmp"; }
+    return candidate;
 }
 
 } // namespace
@@ -87,14 +92,14 @@ void for_each_block(std::size_t count, std::size_t threads,
             if (!failure) { failure = std::current_exception(); }
         }
     };
-    std::vector<std::thread> helpers;
+    ThreadBatch helpers;
     try {
-        for (std::size_t i = 1; i < std::min(threads, count); ++i) { helpers.emplace_back(run); }
+        for (std::size_t i = 1; i < std::min(threads, count); ++i) { helpers.start(run); }
     } catch (const std::system_error&) {
         // With fewer threads the rest take more blocks.
     }
     run();
-    for (std::thread& helper : helpers) { helper.join(); }
+    helpers.join();
     if (failure) { std::rethrow_exception(failure); }
 }
 

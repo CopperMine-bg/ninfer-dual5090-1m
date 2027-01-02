@@ -89,6 +89,12 @@ are the same on every tier:
 - The wide hyper-connection reads and the routers' prompt calls multiply BF16 matrices and
   activations as their FP16 values, as on Volta (`sm70::bf16_product`): a value below 2^-14 changes
   by at most 2^-25, and what saturation takes from an activation of 2^16 or more is added in FP32.
+- The prompt products of `sparse_moe` and the BF16-input products of `moe_experts_native` keep their
+  weights in FP16 (`ops/common/sm75_f16_mma.cuh`). Q5, Q6 and Q8 codes of `sparse_moe` are multiplied
+  by their group's binary16 scale and rounded to FP16 once, where the other images round them to BF16;
+  the Q4 gate and up and the integer formats of `moe_experts_native` multiply exact codes and apply
+  the scale in FP32 on every image. Activations are multiplied as their FP16 roundings, and a column
+  that holds a value of 2^16 or more takes the FP32 product.
 - An FP16-accumulated product (`mma_f16_f16acc`) rounds its partial sum to FP16 once more per
   16-value step, because it runs as two 8-value steps.
 
@@ -166,6 +172,11 @@ projection's, which the Turing image has too. Its projection weights take the
 panel layout on the ranks whose device runs Volta's code (`apply_device_layouts`). Its route
 catalog holds the GDN prefill switches alone.
 
+The prompt kernels of `sparse_moe` stage FP16 weights and FP16 columns in the Volta image and multiply
+them as 8x8x4 products (`ops/common/sm70_f16_tile.cuh`). Code for these tiles tests
+`NINFER_VOLTA_DEVICE`: `NINFER_SM70_DEVICE` covers Pascal too, whose image keeps the BF16 tiles and
+multiplies them in FP32. `moe_experts_native` multiplies BF16 operands in FP32 on both.
+
 ### Ada FP8 (`89`)
 
 Both release matrices include `89`. CMake uses the requested architectures to enable
@@ -210,6 +221,14 @@ compile their architectures side by side, on up to four threads (`ninfer_cuda_th
 kernel that one architecture never launches may leave its body out of that image, as the GGUF
 vector products unrolled for a fixed width do from `sm_90` on (`kVecStaticUnused` in
 `src/ops/linear/gguf/ggml_bridge_vec.cuh`).
+
+Linux CI and native builds set `NINFER_PTXAS_VERBOSE=ON`. The job summary compares registers,
+stack bytes, spill stores and spill loads by image and kernel symbol with the last value that
+a master build observed for that Toolkit and symbol. A cache hit can leave an older value in
+the snapshot. The resources artifact contains only entries observed in this build. For repeated symbols,
+each column shows its maximum. The values come from the compiler. They do not measure traffic
+at run time. The report does not gate the build. The compiler cache ignores the diagnostic flag.
+Objects cached without the flag have no data until they compile again.
 
 Most objects carry machine code for each listed architecture. A card of `sm_89`
 runs `sm_86` code, and the compiler emits the same instructions for both except where a kernel

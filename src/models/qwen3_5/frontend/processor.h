@@ -1,6 +1,8 @@
 #pragma once
 
 #include "models/qwen3_5/frontend/chat_template.h"
+#include "models/qwen3_5/frontend/minicpm_media.h"
+#include "models/qwen3_5/frontend/sound_media.h"
 #include "models/qwen3_5/frontend/tokenizer.h"
 
 #include "models/qwen3_5/frontend/prepared_prompt.h"
@@ -52,18 +54,26 @@ struct TokenSpan {
 struct VisionItem {
     Modality modality = Modality::Image;
     VisionGrid grid;
+    // The slices of a MiniCPM-o picture, whose thumbnail `grid` is: their patches follow its own,
+    // and their token spans follow its span.
+    SliceGrid slices;
+    // A sound, whose mel frames `grid` counts, or the one behind a video's frames. The mel frames
+    // follow the patches in the payload.
+    SoundLayout sound;
     std::size_t patch_begin = 0;
     std::size_t patch_count = 0;
     std::array<std::uint8_t, 32> content_digest{};
     std::vector<double> timestamps;
     std::vector<TokenSpan> token_spans;
+    std::vector<TokenSpan> sound_spans; // One a run of the sound
 };
 
 struct PreprocessStats {
     std::size_t media_items              = 0;
     std::size_t media_bytes              = 0;
     std::uint64_t raw_patches            = 0;
-    std::uint64_t vision_tokens          = 0;
+    std::uint64_t vision_tokens          = 0; // of every tower, the sounds' included
+    std::uint64_t audio_tokens           = 0;
     std::uint64_t attention_pairs        = 0;
     std::size_t prompt_tokens            = 0;
     std::size_t patch_bytes              = 0;
@@ -199,7 +209,37 @@ struct MuseSize {
                                                            int width, int height, int out_width,
                                                            int out_height);
 
+// Hy4-Flash's image preprocessing (processor_config.json of the artifact's vision component): an
+// image resized (PIL Lanczos, aspect kept) to sides that are multiples of merge * patch pixels with
+// min_pixels to max_pixels pixels, values (x / 255 - 0.5) / 0.5, patches of `patch` pixels, `merge`
+// x `merge` of them a cell. Its span is a row of cells and a newline position at a time, at most
+// max_tokens positions (--vision-max-merged; the default holds every image within max_pixels of an
+// aspect up to max_ratio); a low-detail image takes at most a quarter of that. Images only.
+struct HyMediaOptions {
+    int patch                = 16;
+    int merge                = 2;
+    int max_ratio            = 200;
+    std::uint64_t min_pixels = 4096;
+    std::uint64_t max_pixels = 4'194'304;
+    std::uint32_t max_tokens = 5120;
+};
+
+// An image's plan: its pixel size after resizing, whole cells.
+struct HyImagePlan {
+    int height = 0, width = 0;
+    [[nodiscard]] std::uint64_t span_tokens(int cell) const noexcept {
+        return std::uint64_t(height / cell) * (std::uint64_t(width / cell) + 1);
+    }
+};
+
+// The release's smart_resize of an image of width x height pixels, with max_pixels lowered until
+// its span takes at most `budget` positions.
+[[nodiscard]] HyImagePlan hy_image_plan(int width, int height, const HyMediaOptions& options,
+                                        std::uint32_t budget);
+
 struct ProcessorOptions {
+    // Present for Hy4-Flash, whose images take their own geometry and placeholder.
+    std::optional<HyMediaOptions> hy;
     // Present for Gemma 4, whose media take its own geometry and placeholders.
     std::optional<GemmaMediaOptions> gemma;
     // Present for Muse Glimmer 1.5, likewise.
@@ -208,6 +248,10 @@ struct ProcessorOptions {
     std::optional<DeepSeekMediaOptions> deepseek;
     // The image grid for Inkling 2 or Mistral 5.
     std::optional<ImageGridOptions> image_grid;
+    // Present for MiniCPM-o 5.5, likewise.
+    std::optional<MiniCpmMediaOptions> minicpm;
+    // Present where the model reads sound: its tower.
+    std::optional<whisper::Config> audio;
     // Nonzero: an image of fewer merged tokens is enlarged, aspect kept, to about this many within
     // its bounds (--vision-min-merged). Low-detail images and videos keep the release's size, and
     // Gemma 4 has its budgets instead (GemmaMediaOptions::image_tokens).
@@ -286,6 +330,11 @@ struct EncodedChat {
 struct MediaPads {
     std::string_view image;
     std::string_view video;
+    std::string_view audio = {};
+
+    [[nodiscard]] std::string_view operator[](Modality modality) const noexcept {
+        return modality == Modality::Image ? image : modality == Modality::Video ? video : audio;
+    }
 };
 inline constexpr MediaPads kQwenMediaPads{"<|image_pad|>", "<|video_pad|>"};
 inline constexpr MediaPads kGemmaMediaPads{"<|image|>", "<|video|>"};
@@ -294,13 +343,22 @@ inline constexpr MediaPads kDeepSeekMediaPads{"<｜deepseek_image｜>", "<｜dee
 // Inkling 2 takes no video; its template writes the image token after <|content_image|>.
 inline constexpr MediaPads kMistralMediaPads{"[IMG]", "[IMG]"};
 inline constexpr MediaPads kInklingMediaPads{"<|unused_200054|>", "<|unused_200054|>"};
+// Hy4-Flash takes no video; its template writes the start and end tokens around the image token.
+inline constexpr MediaPads kHyMediaPads{"<｜hy_image▁pad:opensource｜>",
+                                        "<｜hy_image▁pad:opensource｜>"};
 inline constexpr MediaPads kMuseMediaPads{"<|patch|>", "<|video|>"};
+inline constexpr MediaPads kMiniCpmMediaPads{"<unk>", "<unk>", "<unk>"};
 
 EncodedChat
 encode_rendered_chat(const Tokenizer& tokenizer, const RenderedChat& rendered,
                      std::size_t maximum_tokens = std::numeric_limits<std::size_t>::max(),
                      MediaPads pads             = kQwenMediaPads,
                      SampledRuns* sampled       = nullptr);
+
+// Refuses `rendered`, which takes more tokens than the `room` that `max_context` leaves it, and says
+// how many it takes (runtime::prompt_too_long).
+[[noreturn]] void throw_prompt_too_long(const Tokenizer& tokenizer, const RenderedChat& rendered,
+                                        MediaPads pads, std::size_t room, std::size_t max_context);
 
 // The tokens a prompt of at most `maximum_prompt_tokens` takes with `sampled` runs; a longer one
 // counts in the tokenizer's tokens.

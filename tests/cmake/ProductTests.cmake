@@ -2,6 +2,10 @@ ninfer_add_test(ninfer_media_decode_test NEEDS_SOURCE_DIR
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_media_decode.cpp"
   LIBRARIES ninfer_media_decode)
 
+ninfer_add_test(ninfer_media_sound_test NEEDS_SOURCE_DIR
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_media_sound.cpp"
+  LIBRARIES ninfer_media_decode)
+
 ninfer_add_test(ninfer_prompt_input_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_prompt_input.cpp"
   LIBRARIES ninfer_product_prompt_input)
@@ -46,6 +50,10 @@ ninfer_add_test(ninfer_slot_files_test
 
 ninfer_add_test(ninfer_openai_schema_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_openai_schema.cpp"
+  LIBRARIES ninfer_serve)
+
+ninfer_add_test(ninfer_audio_transcription_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_audio_transcription.cpp"
   LIBRARIES ninfer_serve)
 
 ninfer_add_test(ninfer_openai_responses_test
@@ -152,3 +160,14 @@ ninfer_add_test(ninfer_http_transport_test
 ninfer_add_test(ninfer_media_acquire_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_media_acquire.cpp"
   LIBRARIES ninfer_serve ninfer_media_acquire)
+
+ninfer_add_test(ninfer_calibration_report_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_calibration_report.cpp"
+          ${PROJECT_SOURCE_DIR}/apps/calibrate/report.cpp
+  LIBRARIES ninfer_runtime_support ninfer_calibration ninfer::httplib ninfer::json Threads::Threads)
+target_include_directories(ninfer_calibration_report_test PRIVATE ${PROJECT_SOURCE_DIR}/apps/calibrate)
+
+# Desktop has a name, a hint and help in every language for each documented server option.
+add_test(NAME ninfer_desktop_resources_test
+  COMMAND ${Python3_EXECUTABLE} -B "${PROJECT_SOURCE_DIR}/desktop/resources.py"
+    "${CMAKE_CURRENT_BINARY_DIR}/desktop_resources.inc")

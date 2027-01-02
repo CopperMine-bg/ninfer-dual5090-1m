@@ -97,7 +97,7 @@ bool tool_results_follow_their_calls() {
         for (const std::string& message : messages) {
             json += (json.empty() ? "[" : ",") + message;
         }
-        const auto prompt = ninfer::product::prompt_from_messages_json(json + "]", false, false);
+        const auto prompt = ninfer::product::prompt_from_messages_json(json + "]", false, {});
         std::string order;
         for (const ninfer::ChatMessage& message : prompt.messages) {
             order += message.role == ninfer::ChatRole::Tool ? message.parts.at(0).text : ".";
@@ -111,7 +111,7 @@ bool tool_results_follow_their_calls() {
     const auto prompt = ninfer::product::prompt_from_messages_json(
         "[" + user + "," + calls("a--") + "," + unnamed("1") + "," + result("a") + "," + unnamed("2") +
             "]",
-        false, false);
+        false, {});
     const auto& made = prompt.messages.at(1).tool_calls;
     if (made.at(0).id != "a" || made.at(1).id != "call_1_0" || made.at(2).id != "call_1_1" ||
         prompt.messages.at(2).tool_call_id != "a" ||
@@ -145,11 +145,11 @@ int main() {
     }
 
     const ninfer::PromptInput prompt =
-        ninfer::product::prompt_from_messages(input_file.path(), false, false);
+        ninfer::product::prompt_from_messages(input_file.path(), false, {});
     std::ifstream stream(input_file.path());
     const std::string serialized{std::istreambuf_iterator<char>(stream),
                                   std::istreambuf_iterator<char>()};
-    const auto memory = ninfer::product::prompt_from_messages_json(serialized, false, false);
+    const auto memory = ninfer::product::prompt_from_messages_json(serialized, false, {});
     if (memory.options.tool_jsons != prompt.options.tool_jsons ||
         memory.messages.size() != prompt.messages.size() ||
         memory.messages[1].tool_calls.front().arguments_json != arguments) {
@@ -160,7 +160,7 @@ int main() {
                                "{\"messages\":[{\"role\":\"unknown\",\"content\":\"x\"}]}"}) {
         bool rejected = false;
         try {
-            (void)ninfer::product::prompt_from_messages_json(invalid, false, false);
+            (void)ninfer::product::prompt_from_messages_json(invalid, false, {});
         } catch (const std::invalid_argument&) { rejected = true; }
         if (!rejected) { std::cerr << "invalid messages accepted\n"; return 1; }
     }

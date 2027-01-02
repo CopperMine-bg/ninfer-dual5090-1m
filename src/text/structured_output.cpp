@@ -1,10 +1,12 @@
 #include "text/structured_output.h"
+#include "core/thread_batch.h"
 #include "ninfer/request.h"
 #include "text/bad_words.h"
 #include "text/banned_scripts.h"
 #include "text/schema_forms.h"
 #include "text/schema_normalization.h"
 #include "text/string_constraints.h"
+#include "text/unicode.h"
 #include <bit>
 #include <xgrammar/xgrammar.h>
 #include <nlohmann/json.hpp>
@@ -15,7 +17,7 @@
 #include <optional>
 #include <sstream>
 #include <stdexcept>
-#include <thread>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace ninfer::text {
@@ -301,6 +303,26 @@ void validate_structured_output(const StructuredOutputOptions& options) {
     }
 }
 
+bool has_strict_grammar(const std::string& schema) {
+    // A client sends the same tools with every request, and a conversion takes about half a
+    // millisecond.
+    constexpr std::size_t kKept = 1024;
+    static std::mutex mutex;
+    static std::unordered_map<std::string, bool> known;
+    {
+        std::lock_guard lock(mutex);
+        if (const auto found = known.find(schema); found != known.end()) { return found->second; }
+    }
+    bool converts = true;
+    try {
+        (void)xgrammar::Grammar::FromJSONSchema(schema);
+    } catch (const std::exception&) { converts = false; }
+    std::lock_guard lock(mutex);
+    if (known.size() >= kKept) { known.clear(); }
+    known.emplace(schema, converts);
+    return converts;
+}
+
 struct GrammarState::Impl {
     // None for a state that only bans words.
     std::optional<xgrammar::GrammarMatcher> matcher;
@@ -319,6 +341,12 @@ struct GrammarState::Impl {
     std::uint64_t ban_position     = ~std::uint64_t{0};
     std::vector<TokenId> ban_tokens;
     bool ban_position_completions = false;
+    // dictate(): the tokenizer, and the answer's text from the reasoning's close on, whose layout it
+    // follows: the first line and the last few thousand bytes, since every round copies this state.
+    static constexpr std::size_t kTextHead = 256, kTextTail = 8192;
+    std::shared_ptr<const StructuredCompiler::Encode> encode;
+    std::string reasoning_close;
+    std::string written;
 
     Impl(std::optional<xgrammar::GrammarMatcher> matcher, int vocab_size,
          std::shared_ptr<const std::vector<std::string>> vocabulary,
@@ -328,6 +356,13 @@ struct GrammarState::Impl {
           stops(std::move(stops)), strings(std::move(strings)) {}
     std::string_view semantic_bytes(TokenId token) const {
         return (*stops)[token] ? std::string_view{} : std::string_view((*vocabulary)[token]);
+    }
+    void write(TokenId token) {
+        written += semantic_bytes(token);
+        if (!reasoning_close.empty() && written.ends_with(reasoning_close)) { written.clear(); }
+        if (written.size() > kTextHead + 2 * kTextTail) {
+            written.erase(kTextHead, written.size() - kTextHead - kTextTail);
+        }
     }
 };
 
@@ -350,6 +385,9 @@ std::unique_ptr<GrammarState> GrammarState::fork() const {
     impl->ban_position             = impl_->ban_position;
     impl->ban_tokens               = impl_->ban_tokens;
     impl->ban_position_completions = impl_->ban_position_completions;
+    impl->encode                   = impl_->encode;
+    impl->reasoning_close          = impl_->reasoning_close;
+    impl->written                  = impl_->written;
     return std::unique_ptr<GrammarState>(new GrammarState(std::move(impl)));
 }
 
@@ -421,6 +459,7 @@ void GrammarState::accept(std::span<const TokenId> tokens) {
                 throw GrammarViolation("generated token " + std::to_string(token) +
                                        " violates the structured output grammar");
             if (next) impl_->strings = std::move(next);
+            if (impl_->encode) { impl_->write(token); }
         }
         if (impl_->banned) {
             const auto next = impl_->banned->advance(impl_->banned_at, token);
@@ -431,6 +470,146 @@ void GrammarState::accept(std::span<const TokenId> tokens) {
         }
         ++impl_->accepted;
     }
+}
+
+namespace {
+
+constexpr std::string_view kSpace = " \t\r\n";
+
+// The whitespace before `next`, text the grammar dictates after any whitespace, in an answer that
+// stands at `text`: what it wrote before the same text, then what it wrote between the same two
+// characters, then what its style of JSON (on one line, or a name a line) puts there.
+std::string_view joint(std::string_view text, std::string_view next, std::string& made) {
+    const auto before = [&](std::size_t at) {
+        const std::size_t last =
+            at == 0 ? std::string_view::npos : text.find_last_not_of(kSpace, at - 1);
+        return last == std::string_view::npos ? std::string_view{}
+                                              : text.substr(last, at - last);
+    };
+    if (next.size() > 2 && next.front() == '"') {
+        if (const std::size_t at = text.rfind(next); at != std::string_view::npos && at != 0) {
+            if (const std::string_view gap = before(at); !gap.empty()) { return gap.substr(1); }
+        }
+    }
+    const char last = text.empty() ? '\0' : text.back();
+    constexpr std::size_t kReach = 4096;
+    for (std::size_t at = text.size(); at-- > 0 && text.size() - at < kReach;) {
+        if (text[at] != next.front()) { continue; }
+        if (const std::string_view gap = before(at); !gap.empty() && gap.front() == last) {
+            // A line's indentation depends on its depth.
+            if (gap.find('\n') != std::string_view::npos) { break; }
+            return gap.substr(1);
+        }
+    }
+    // A name a line: the first brace or bracket of the answer ends its line.
+    const std::size_t open = text.find_first_of("{[");
+    const std::size_t line = open == std::string_view::npos ? open : open + 1;
+    const bool lines       = line < text.size() && text[line] == '\n';
+    const bool closes      = next.front() == '}' || next.front() == ']';
+    const bool opened      = last == '{' || last == '[';
+    if (lines && (opened || last == ',' || closes)) {
+        const auto indent = [&](std::size_t from) {
+            const std::size_t end = text.find_first_not_of(" \t", from);
+            return (end == std::string_view::npos ? text.size() : end) - from;
+        };
+        const std::size_t unit = indent(line + 1);
+        std::size_t depth      = indent(text.rfind('\n') + 1);
+        if (opened && !closes) { depth += unit; }
+        if (closes && !opened) { depth -= std::min(unit, depth); }
+        made.assign(1, '\n');
+        made.append(depth, unit != 0 && text[line + 1] == '\t' ? '\t' : ' ');
+        return made;
+    }
+    return last == ':' || last == ',' ? std::string_view(" ") : std::string_view{};
+}
+
+// The one byte that JSON may go on with where `matcher` also takes whitespace; none where it takes
+// no whitespace or leaves a choice, as inside a string or after a digit.
+std::optional<char> after_space(xgrammar::GrammarMatcher& matcher) {
+    const auto takes = [&](char byte) {
+        if (!matcher.AcceptString(std::string(1, byte))) { return false; }
+        matcher.Rollback(1);
+        return true;
+    };
+    if (!takes(' ')) { return std::nullopt; }
+    std::optional<char> only;
+    for (const char byte : std::string_view("\",:}]{[tfn-.0a")) {
+        if (!takes(byte)) { continue; }
+        if (only) { return std::nullopt; }
+        only = byte;
+    }
+    return only;
+}
+
+// What the grammar leaves no choice about after `text`, up to `most` bytes. `matcher` is where it
+// was when this returns.
+std::string dictated(xgrammar::GrammarMatcher& matcher, std::string text, std::size_t most) {
+    std::string out, made;
+    int accepted = 0;
+    while (out.size() < most && !matcher.IsTerminated()) {
+        std::string next = matcher.FindJumpForwardString();
+        if (next.empty()) {
+            const std::optional<char> byte = after_space(matcher);
+            if (!byte) { break; }
+            next.assign(1, *byte);
+            if (!matcher.AcceptString(next)) { break; }
+            next += matcher.FindJumpForwardString();
+            matcher.Rollback(1);
+            // A token may end inside the whitespace, as one of a comma and a newline does: what is
+            // left of it follows, if the answer's whitespace begins like the usual one.
+            const std::string_view whole = text;
+            const std::string_view said  = whole.substr(0, whole.find_last_not_of(kSpace) + 1);
+            const std::string_view begun = whole.substr(said.size());
+            const std::string_view usual = joint(said, next, made);
+            if (usual.starts_with(begun)) { next.insert(0, usual.substr(begun.size())); }
+        }
+        if (!matcher.AcceptString(next)) { break; }
+        ++accepted;
+        out += next;
+        text += next;
+    }
+    matcher.Rollback(accepted);
+    return out;
+}
+
+} // namespace
+
+std::vector<TokenId> GrammarState::dictate(std::span<const TokenId> drafts, std::size_t room,
+                                           std::size_t least) const {
+    drafts = drafts.first(std::min(room, drafts.size()));
+    std::vector<TokenId> out(drafts.begin(), drafts.end());
+    if (!impl_->matcher || !impl_->encode || impl_->matcher->IsTerminated()) { return out; }
+    xgrammar::GrammarMatcher matcher = impl_->matcher->Fork();
+    std::string text                 = impl_->written;
+    std::size_t kept                 = 0;
+    for (const TokenId token : out) {
+        if (token < 0 || token >= impl_->vocab_size || matcher.IsTerminated() ||
+            !matcher.AcceptToken(token)) {
+            break;
+        }
+        text += impl_->semantic_bytes(token);
+        ++kept;
+    }
+    // Drafts that all stand get nothing after them: a value they guessed may be wrong, and the text
+    // past it would only widen the round.
+    if ((kept != 0 && kept == out.size()) || matcher.IsTerminated()) { return out; }
+    // A token is a byte at least; the longest names take a few tokens.
+    constexpr std::size_t kTokenBytes = 16;
+    std::string next = dictated(matcher, std::move(text), (room - kept) * kTokenBytes);
+    // A grammar works on bytes: two values that begin with the same bytes of different characters
+    // dictate a part of a character, and a token that ends inside one leaves the rest of it.
+    next.resize(unicode_internal::whole_characters(next));
+    if (next.empty()) { return out; }
+    out.resize(kept);
+    for (const TokenId token : (*impl_->encode)(next)) {
+        if (out.size() == room || token < 0 || token >= impl_->vocab_size ||
+            !matcher.AcceptToken(token)) {
+            break;
+        }
+        out.push_back(token);
+    }
+    if (out.size() < least) { out.assign(drafts.begin(), drafts.end()); }
+    return out;
 }
 
 void GrammarState::fill_masks(std::span<std::uint32_t> masks,
@@ -456,12 +635,16 @@ void GrammarState::fill_masks(std::span<std::uint32_t> masks,
     BadWordsFilter::State banned_at = impl_->banned_at;
     for (std::size_t col = 0; col <= drafts.size(); ++col) {
         if (matcher && matcher->IsTerminated()) break;
+        // No later column needs this state after the last draft.
+        if (col == drafts.size()) {
+            columns.push_back({std::move(matcher), std::move(strings), banned_at});
+            break;
+        }
         std::optional<xgrammar::GrammarMatcher> column;
         if (matcher) { column = matcher->Fork(); }
         columns.push_back({std::move(column),
                            strings ? std::make_unique<StringConstraintState>(*strings) : nullptr,
                            banned_at});
-        if (col == drafts.size()) break;
         const TokenId token = drafts[col];
         if (token < 0 || token >= impl_->vocab_size ||
             (impl_->banned_tokens && impl_->banned_tokens->banned(token)) ||
@@ -518,18 +701,18 @@ void GrammarState::fill_masks(std::span<std::uint32_t> masks,
                                          : "the request's bans leave no admissible next token");
     };
     std::vector<std::exception_ptr> errors(columns.size());
-    std::vector<std::thread> threads;
+    ThreadBatch threads;
     // Banned words and scripts alone cost microseconds a column: without a grammar the columns fill here.
     const std::size_t here = impl_->matcher ? std::min<std::size_t>(1, columns.size()) : columns.size();
     for (std::size_t col = here; col < columns.size(); ++col) {
-        threads.emplace_back([&, col] {
+        threads.start([&, col] {
             try { fill(col); } catch (...) { errors[col] = std::current_exception(); }
         });
     }
     for (std::size_t col = 0; col < here; ++col) {
         try { fill(col); } catch (...) { errors[col] = std::current_exception(); }
     }
-    for (auto& thread : threads) thread.join();
+    threads.join();
     for (const auto& error : errors) {
         if (error) std::rethrow_exception(error);
     }
@@ -540,12 +723,15 @@ struct StructuredCompiler::Impl {
     std::shared_ptr<const std::vector<std::uint8_t>> stops;
     xgrammar::TokenizerInfo tokenizer;
     xgrammar::GrammarCompiler compiler;
+    std::shared_ptr<const Encode> encode;
     std::mutex mutex;
 
-    Impl(std::vector<std::string> vocab, std::vector<int> stop_ids, std::int64_t cache_bytes)
+    Impl(std::vector<std::string> vocab, std::vector<int> stop_ids, std::int64_t cache_bytes,
+         Encode tokens)
         : vocabulary(std::make_shared<const std::vector<std::string>>(std::move(vocab))),
           tokenizer(*vocabulary, xgrammar::VocabType::RAW, static_cast<int>(vocabulary->size()), stop_ids),
-          compiler(tokenizer, 4, true, cache_bytes) {
+          compiler(tokenizer, 4, true, cache_bytes),
+          encode(tokens ? std::make_shared<const Encode>(std::move(tokens)) : nullptr) {
         auto flags = std::make_shared<std::vector<std::uint8_t>>(vocabulary->size());
         for (int token : stop_ids) {
             if (token < 0 || static_cast<std::size_t>(token) >= flags->size())
@@ -554,11 +740,23 @@ struct StructuredCompiler::Impl {
         }
         stops = std::move(flags);
     }
+
+    std::shared_ptr<GrammarState> state(const xgrammar::CompiledGrammar& grammar,
+                                        std::unique_ptr<StringConstraintState> strings,
+                                        const std::string& reasoning_close) const {
+        auto made = std::make_unique<GrammarState::Impl>(xgrammar::GrammarMatcher(grammar),
+                                                         tokenizer.GetVocabSize(), vocabulary,
+                                                         stops, std::move(strings));
+        made->encode          = encode;
+        made->reasoning_close = reasoning_close;
+        return std::shared_ptr<GrammarState>(new GrammarState(std::move(made)));
+    }
 };
 
 StructuredCompiler::StructuredCompiler(std::vector<std::string> vocab, std::vector<int> stops,
-                                       std::int64_t cache_bytes)
-    : impl_(std::make_unique<Impl>(std::move(vocab), std::move(stops), cache_bytes)) {}
+                                       std::int64_t cache_bytes, Encode encode)
+    : impl_(std::make_unique<Impl>(std::move(vocab), std::move(stops), cache_bytes,
+                                   std::move(encode))) {}
 
 StructuredCompiler::~StructuredCompiler() = default;
 
@@ -644,9 +842,7 @@ StructuredCompiler::compile(const StructuredOutputOptions& options,
             grammar = impl_->compiler.CompileStructuralTag(
                 Json{{"type", "structural_tag"}, {"format", content}}.dump());
         }
-        return std::shared_ptr<GrammarState>(new GrammarState(std::make_unique<GrammarState::Impl>(
-            xgrammar::GrammarMatcher(*grammar), impl_->tokenizer.GetVocabSize(), impl_->vocabulary,
-            impl_->stops, std::move(strings))));
+        return impl_->state(*grammar, std::move(strings), envelope.reasoning_close);
     } catch (const std::exception& e) {
         throw std::invalid_argument(std::string("cannot compile ") + kind_name(options.kind) +
                                     ": " + e.what());
@@ -678,9 +874,7 @@ StructuredCompiler::compile_format(const std::string& format,
         }
         auto grammar = impl_->compiler.CompileStructuralTag(
             Json{{"type", "structural_tag"}, {"format", content}}.dump());
-        return std::shared_ptr<GrammarState>(new GrammarState(std::make_unique<GrammarState::Impl>(
-            xgrammar::GrammarMatcher(grammar), impl_->tokenizer.GetVocabSize(), impl_->vocabulary,
-            impl_->stops, nullptr)));
+        return impl_->state(grammar, nullptr, envelope.reasoning_close);
     } catch (const std::exception& e) {
         throw std::invalid_argument(std::string("cannot compile tool calls: ") + e.what());
     }

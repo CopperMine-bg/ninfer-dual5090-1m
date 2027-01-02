@@ -160,9 +160,10 @@ wait on the device for each list and copy the experts, their table entries and t
 from where they are. Experts from the files pass through 128 MiB of pinned memory, in as many lists
 as the call could need. Before such a graph starts, the engine ends the copies that a prompt's calls
 left under way; those run eagerly, with the copy engine, and only the host waits for them.
-`NINFER_MISS_COPY_KERNEL=0` forces the copy engine, `1` the lists on any driver. Native Linux keeps
-the copy engine: on an RTX PRO 4500 Blackwell with 3,072 MiB of experts cached (8,192 MiB for
-Mistral 5 Nano) the lists decoded Flint, Mistral 5 Nano and Qwen3.6-35B-A3B within 2% of it from host
+`NINFER_MISS_COPY_KERNEL=0` forces the copy engine, `1` the lists on any driver. On native Linux,
+[the GPU generation and queue limits](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#host-experts-that-do-not-all-fit) also affect the choice.
+On an RTX PRO 4500 Blackwell with 3,072 MiB of experts cached (8,192 MiB for
+Mistral 5 Nano) the lists decoded Flint, Mistral 5 Nano and Qwen3.6-35B-A3B within 2% of the copy engine from host
 memory, Gemma 4 and Inkling 2 4 to 8% slower, and Inkling 2 9 to 15% slower from its files.
 
 Under WSL2 on an RTX 5080 (16 GB, 360 W, driver 610.88) beside a Ryzen 9 9950X, in a container of
@@ -208,8 +209,10 @@ DXGI (or WSL2 `/dev/dxg`) reports dedicated VRAM usage above the WDDM local budg
 The [Flash-Next expert cache](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#the-expert-cache)
 uses this budget when it grows, and the other families' host and disk experts size their layer
 banks and automatic expert caches (and grow an elastic cache) in no more of it than the budget
-less the process's use leaves, on each GPU of expert parallelism. An overrun puts allocations at
-risk of eviction. A request for device memory that follows GPU work can wait for seconds under
+less the process's use leaves, on each GPU of expert parallelism. The automatic shares of several
+GPUs and the place of the Flash-Next family's sequence snapshots (the GPU or pinned host memory)
+count the free memory of each GPU the same way. An overrun puts allocations at risk of eviction. A
+request for device memory that follows GPU work can wait for seconds under
 WDDM, so an elastic expert cache, the KV cache, the prompt workspace and the buffers of long prompts
 pass memory to each other in pieces of 2 MiB inside the process, without the driver. The memory
 for a kernel's code waits the same way, so the Qwen3.5 family loads the kernels of its projections
@@ -261,9 +264,10 @@ One job per Toolkit compiles what the compiler cache lacks, links the executable
 package. When that takes longer than a quarter of an hour, up to eight object jobs per Toolkit
 compile it, and a package job restores their HF cache families. The backend
 supports the full architecture set above. Individual kernels need images only for the cards
-that can launch them. Each runner uses two compiler processes with two nvcc optimization threads each,
-to limit the memory pressure observed on the four-CPU Windows runners. The source files that take
-longest compile their architectures side by side, on up to four threads.
+that can launch them. Each Windows release runner uses two compiler processes and limits each
+ptxas process to two threads (`-DNINFER_PTXAS_SPLIT_COMPILE=2`) to limit memory use on four CPUs.
+Local builds allow four threads per assembler by default. Set `-DNINFER_PTXAS_SPLIT_COMPILE=1` for
+a single thread. The largest source files can compile up to four architectures at once.
 
 Release builds set `NINFER_CUDA_PTX=OFF`: their objects hold machine code only, and the packages
 run on the cards their launchers list. Local builds embed PTX by default
@@ -290,12 +294,12 @@ with their original assets. See [release process](https://iamwavecut.github.io/n
 For a local build, `scripts\package-release.ps1` (or `.\scripts\build.ps1 -Package`) derives the
 Toolkit and device images from `CMakeCache.txt`. It requires `cuobjdump` in that Toolkit and `7z`
 on `PATH` and `NINFER_SHARED_RUNTIME=ON` in the build. It packages all six command EXEs, their runtime DLLs,
-licences and launchers into `.7z.001` volumes of at most 1900 MiB. Download every volume of one
-package into the same folder and extract the first with 7-Zip. Keep the backend subdirectories intact.
+licences and launchers in a `.7z` archive. Archives above 1900 MiB have numbered volumes.
+Download all volumes to one folder and open `.7z.001` with 7-Zip. Keep the backend subdirectories intact.
 
 `BUILD-INFO.json` records the version, source revision, source modifications, CUDA version and device
 images. Archive names use the platform, CUDA version, GPU architectures and 12-character source commit,
-for example `ninfer-windows-x64-cuda13.4-sm75-80-86-89-120a-0123456789ab.7z.001`.
+for example `ninfer-windows-x64-cuda13.4-sm75-80-86-89-120a-0123456789ab.7z`.
 
 The packager reads each device module's `SizeOfImage` and rejects one above
 `0x77000000`. Archive splitting only addresses GitHub's asset limit.

@@ -64,8 +64,8 @@ namespace ninfer {
 //            since that order holds whichever rows the exchange in between used. Rows start
 //            zeroed, as if carrying epoch 0, so after 2^32 - 1 exchanges the count goes on at 2,
 //            which no unwritten word matches and which keeps the parity alternating. A wait that
-//            outlasts kWordsTimeoutNs traps the context. Ranks that share a card exchange no words,
-//            since two spinning kernels on one device need not run together.
+//            outlasts kWordsTimeoutNs (core/epoch_words.cuh) traps the context. Ranks that share a
+//            card exchange no words, since two spinning kernels on one device need not run together.
 //   Whole    every rank reduces every value.
 //   Scatter  each rank owns one contiguous range of the values, whole 64-value blocks as even as
 //            they divide. A rank's reduce sums only its own range of the contributors' partials, in
@@ -227,7 +227,6 @@ class TensorParallelExchange {
 public:
     static constexpr std::size_t kSlots                 = 2;
     static constexpr std::size_t kPieces                = 4;
-    static constexpr unsigned long long kWordsTimeoutNs = 300'000'000'000ULL;
     // Largest partial exchanged as scatter flags.
     static constexpr std::size_t kScatterFlagsBytes = 1U << 20U;
     // A PeerWrite inbox row holds an owner's range of a full slot or this much, whichever is more
@@ -468,9 +467,6 @@ private:
 // Each rank's bus speed: the bandwidth of a copy from pinned host memory to its card in bytes per
 // second, shared evenly by the ranks one card holds. Median of three timed copies per card.
 [[nodiscard]] std::vector<double> rank_host_copy_bandwidth(const DeviceContext& context);
-
-// Each rank's free device memory now, shared evenly by the ranks one card holds.
-[[nodiscard]] std::vector<std::uint64_t> rank_free_bytes(const DeviceContext& context);
 
 // "host", "peer-read", "peer-write" (Auto: "auto"); "words", "whole", "scatter", "scatter-flags".
 [[nodiscard]] const char* tensor_parallel_transport_name(TensorParallelTransport transport) noexcept;

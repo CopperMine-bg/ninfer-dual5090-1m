@@ -359,7 +359,7 @@ the same pages, and all the mappings share one WDDM budget, the smallest a GPU r
 subtracts what every GPU has mapped already, divides the rest by the number of physical GPUs in the
 group, then reserves 4 GiB and the sizes `--host-cache-mib N` and `--kv-host-mib N` ask for.
 Where a KV cache that streams from RAM (`--kv-resident`) needs more than 3.5 GiB, the reserve is
-its size and 512 MiB instead of 4 GiB. Requests that may share one context on one GPU count as one.
+its size and 512 MiB instead of 4 GiB. Requests that may share one context count as one.
 Repeated ranks on one card count once. This allowance can move more experts to ordinary RAM or
 files, which can increase transfer time. The engine checks the allowance again after uploading
 device weights. Required blocks such as streamed Vision weights take priority.
@@ -427,7 +427,8 @@ An expert outside the block is copied from the locked block, or read from the
 artifact's files through the OS page cache past it, when a call needs it and no cache slot holds it. The expert profile
 (`--expert-profile`, embedded v4 counts or the built-in counts) keeps such reads rare: the block takes first the most
 routed experts past those the device cache will hold, since a miss falls on them, then the cached
-ones, and the rarest stay in the files. Without a profile the block holds the first experts in the
+ones, and the rarest stay in the files. From there on experts
+[trade places](#each-expert-in-the-cache-or-in-pinned-memory) between the cache and the block. Without a profile the block holds the first experts in the
 artifact's order. The results equal a run with every expert pinned and a disk run. Qwen3.8-Flash-Next
 UD-IQ3_XXS with its IQ4_NL table on an RTX 3090 (350 W, PCIe 4.0 x16, 24 GB, EPYC 7B12, automatic
 cache, DFlash2 with four drafts, equal tokens), prompt then decode speed; the two partial rows are
@@ -468,8 +469,48 @@ the list is published, then copies it, and the call's second stage follows, so t
 no device work there. On a card that reads weights ahead
 ([weight read-ahead](https://iamwavecut.github.io/ninfer-all/docs/flash-performance.html#weight-read-ahead)) a call of one token copies its misses with that kernel
 on every driver, because the lanes are a branch beside the graph's wait: device work the service
-submitted there never finished. Latent experts read nothing ahead there and keep the copy engine
-([Edge0](https://iamwavecut.github.io/ninfer-all/docs/edge0.html#run)).
+submitted there never finished. [Latent experts](https://iamwavecut.github.io/ninfer-all/docs/edge0.html#run)
+read nothing ahead there. They follow the same queue rules as the other experts.
+
+On native Linux, a CUDA Graph can also stall if its host worker needs a queue that the graph holds.
+On Pascal, Volta and Turing the engine uses mapped copies for these exchanges even with
+the default connection count. A Qwen4 decode with host experts
+stalled on an RTX 2080 Ti with both connection limits unset. On Ampere and newer GPUs, which
+support a separate copy limit, the engine uses this path if either
+[CUDA connection limit](https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/environment-variables.html#cuda-device-max-connections)
+(`CUDA_DEVICE_MAX_CONNECTIONS` or `CUDA_DEVICE_MAX_COPY_CONNECTIONS`) is below eight.
+Ranks that share a service use mapped copies if any of them needs that path.
+The same rule applies to host and disk experts in other families that wait for copies inside a graph.
+
+### Each expert in the cache or in pinned memory
+
+Where the files hold some of the experts, the expert cache and the pinned block hold different
+ones. An expert from the files that leaves the cache is copied into the pinned place of one that the
+cache holds, or of the coldest one outside it. One that the CPU reads from the files is read into
+such a place. So the two memories together hold the experts in use, and the files are read only for
+those that neither has. Each pool of eight slots or more keeps a few free, so that misses seldom wait
+for an expert to leave. A miss that finds none free takes a slot at once, and the expert it held goes
+back to the files. The copies to the host run on a stream of their own, in the bus direction the
+misses leave idle. The places an expert can take are those of experts of its size on the same device.
+
+This needs no option and covers the host experts of every family. Experts in ordinary host memory
+stay there, since a miss on them reads no file: as `--expert-locked-mib` by default takes what the
+available memory holds, experts move only where RAM cannot hold them all. Flash-Next's MTP experts
+and its native (non-GGUF) banks keep their places. Nothing moves with `--expert-residency disk`,
+which pins no experts, or where the block holds them all. The results are those of a run with every
+expert pinned.
+
+An RTX 3090 (350 W, PCIe 4.0 x16, Ryzen 9 5900, 84 GB of RAM), `--expert-locked-mib 0`, one request,
+six greedy answers of 400 tokens. Decode speed in tok/s, the harmonic mean over the answers of two
+runs (Flash-Next from the page cache: of one, after a run that filled it); every run gave the same
+text:
+
+| Model, pinned experts | The files are in | Places fixed | Places shared | Every expert pinned |
+|---|---|---:|---:|---:|
+| Mistral 5 Nano, 25,600 MiB | page cache | 84.3 | 92.0 | 109.2 |
+| | SSD | 52.3 | 83.1 | |
+| Qwen3.8-Flash-Next Q2_0, 16,384 MiB | page cache | 142.0 | 145.5 | 156.3 |
+| | SSD | 97.2 | 133.7 | |
 
 ## The CPU share
 
@@ -506,21 +547,23 @@ experts from the bytes read from the file. Wider calls run every expert on the G
 row-scaled FP8 experts. This also applies to Qwen4-35B-A3B and Edge0. `--expert-dma-share`,
 `--expert-cpu-threads` and `--expert-route-bias` act on those narrow calls as with host experts.
 
-With GGUF host experts, CPU threads compute part of a call's missing experts from their stored
-blocks while the GPU copies and runs the rest (`--expert-dma-share auto`, the default, or a fixed
-share below `1`); the GPU then adds the CPU's products into the same fixed-point sum as its own.
-The CPU reproduces the vector kernel, which rounds each 32 activations' q8_1 scale to binary16
-where the matrix kernel keeps it in FP32 and sums in another order, so it takes only experts that
-the GPU would run on the vector kernel in every placement: in a call of up to eight tokens (a
-decode step, one request's verification) any missing expert, and in a call of 9 to 64 tokens (a
-round of several requests' verifications, a short prompt chunk) those with at most eight pairs,
-which `ops::moe_experts_gguf` runs on the vector kernel there while the others take the matrix
-kernel. Wider calls (prompt chunks) run every expert on the GPU with the matrix kernel. A call's
-result therefore does not depend on where its experts reside. A fixed share gives the CPU the
-experts with the fewest pairs. `auto` gives each call the split whose copies and CPU products end
+With GGUF or STQ host experts, CPU threads compute part of a call's missing experts from their
+stored rows while the GPU copies and runs the rest (`--expert-dma-share auto`, the default, or a
+fixed share below `1`); the GPU then adds the CPU's products into the same fixed-point sum as its
+own. Of GGUF experts the CPU reproduces the vector kernel, which rounds each 32 activations' q8_1
+scale to binary16 where the matrix kernel keeps it in FP32 and sums in another order, so it takes
+only experts that the GPU would run on the vector kernel in every placement: in a call of up to
+eight tokens (a decode step, one request's verification) any missing expert, and in a call of 9 to
+64 tokens (a round of several requests' verifications, a short prompt chunk) those with at most
+eight pairs, which `ops::moe_experts_gguf` runs on the vector kernel there while the others take the
+matrix kernel. STQ rows are integer sums, the same bits in every kernel, and the CPU takes them in
+the same calls. Wider calls (prompt chunks) run every expert on the GPU. A call's result therefore
+does not depend on where its experts reside. A fixed share gives the CPU the experts with the fewest
+pairs. `auto` gives each call the split whose copies and CPU products end
 soonest by two straight lines fitted to earlier calls' copy and CPU times (a sample counts at most
 four times or a quarter of its line's value); a side left unused for eight calls takes one expert,
-so both lines follow the machine.
+so both lines follow the machine. While it stays out, each such probe comes after twice as many
+calls as the one before, up to 128, and its time counts for the calls it stands for.
 
 The vector kernel computes a few-pair expert's products more slowly than the matrix kernel, so the
 division costs cached and device experts some speed. On an RTX A6000 (two Xeon E5-2699 v4 sockets

@@ -884,10 +884,16 @@ void media() {
         expect(refusal.status == 400 && refusal.param == "images[0]",
                std::string("System One accepted the media source ") + source);
     }
-    expect(systemone_refusal(R"({"state": "s", "files": ["data:audio/wav;base64,AA=="],
-                                 "questions": {"q": {"type": "noul", "instructions": "i"}}})")
-                   .status == 501,
-           "an audio file is not implemented");
+    const DecisionRequest sounds = parse_systemone_request(RequestJson::parse(
+        R"({"files": ["data:audio/wav;base64,AA=="],
+            "state": [{"role": "user", "content": [
+                {"type": "input_audio", "input_audio": {"data": "AA==", "format": "mp3"}},
+                {"type": "text", "text": "t"}]}],
+            "questions": {"q": {"type": "noul", "instructions": "i"}}})"));
+    expect(sounds.media.size() == 2 && sounds.media[0].kind == ContentKind::Audio &&
+               sounds.media[1].kind == ContentKind::Audio &&
+               sounds.media[1].source.value == "data:audio/mp3;base64,AA==",
+           "System One reads sound from its files and its conversation");
     expect(systemone_refusal(R"({"state": "s", "videos": ["data:video/mp4;base64,AA=="],
                                  "questions": {"q": {"type": "noul", "instructions": "i"}}})")
                    .status == 501,

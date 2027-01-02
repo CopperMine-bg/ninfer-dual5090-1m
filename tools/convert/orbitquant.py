@@ -43,6 +43,7 @@ from .methods import AuxiliaryValue, PreparedMethod, PrepareRequest, fp8_row_max
 from .model import Parameter
 from .official_recipes import FP8, _optional
 from .sources.logical import LogicalSource, select_rows
+from .sources.orbitquant import DRAFT_HEAD
 
 
 def package_config(store):
@@ -206,19 +207,44 @@ def _local(model, key: str) -> str | None:
     return "/".join((component, *path))
 
 
-def add_orbitquant(recipe, folder) -> None:
+def _based(recipe, name: str, basis) -> None:
+    parameter = recipe.model.parameters[name]
+    for use in parameter.inputs:
+        recipe.use(name, use, activation_policy="AllowA8", auxiliaries=basis(parameter.shape[1]))
+
+
+def _place(recipe, folder, key: str, name: str, basis) -> None:
+    """The folder's matrix `key` as the parameter `name`, as it is stored."""
+    source = folder.source(key, recipe.model.parameters[name].shape)
+    recipe.assign(name, format=source.read_encoded(0, TRELLIS_TILE_ROWS).format, layout="auto",
+                  method=import_encoded, source=source, parameters={})
+    _based(recipe, name, basis)
+
+
+def add_draft_head(recipe, folder) -> None:
+    """The folder's draft head in place of the rows that --proposal rounds without a calibration."""
+    if DRAFT_HEAD in folder:
+        chosen = recipe.model.parameters["proposal/token_ids"].source.values()
+        if not np.array_equal(folder.draft_ids().numpy(), chosen.reshape(-1).numpy()):
+            raise ValueError(f"{folder.path}: the rows of {DRAFT_HEAD} are not of the tokens that --proposal "
+                             "chose, in their order")
+        _place(recipe, folder, DRAFT_HEAD, DRAFT_HEAD,
+               lambda width: input_basis(folder.basis_config(), width))
+
+
+def add_orbitquant(recipe, folder, *, proposal: bool = False) -> None:
     """Every matrix and routed expert of the folder (sources/orbitquant.py StqFolder) in place of what
-    `recipe` has given its parameter, bit for bit, with the tables of its inputs' basis."""
+    `recipe` has given its parameter, bit for bit, with the tables of its inputs' basis. With
+    `proposal` a draft head stays in the folder for `add_draft_head`."""
     model = recipe.model
     basis = cache(lambda width: input_basis(folder.basis_config(), width))
-
-    def based(name: str) -> None:
-        parameter = model.parameters[name]
-        for use in parameter.inputs:
-            recipe.use(name, use, activation_policy="AllowA8", auxiliaries=basis(parameter.shape[1]))
+    if DRAFT_HEAD in folder and not proposal:
+        raise ValueError(f"{folder.path}: {DRAFT_HEAD} needs --proposal, which chooses its rows")
 
     placed, omitted = set(), []
     for key in folder.matrices():
+        if key == DRAFT_HEAD:
+            continue
         name = _local(model, key)
         if name is None:
             folder.skip(key)
@@ -236,10 +262,7 @@ def add_orbitquant(recipe, folder) -> None:
                 recipe.add_input(name, name + "/input")
             else:
                 raise ValueError(f"{folder.path}: {key} takes no input, so it has no basis")
-        source = folder.source(key, parameter.shape)
-        recipe.assign(name, format=source.read_encoded(0, TRELLIS_TILE_ROWS).format, layout="auto",
-                      method=import_encoded, source=source, parameters={})
-        based(name)
+        _place(recipe, folder, key, name, basis)
         placed.add(name)
     for key in folder.expert_layers():
         layer = _local(model, key)
@@ -249,8 +272,8 @@ def add_orbitquant(recipe, folder) -> None:
                 omitted.append(f"{key}.{bank}")
         if layer is not None:
             for name in _add_experts(recipe, folder, key, layer):
-                based(name)
-    if left := folder.left():
+                _based(recipe, name, basis)
+    if left := [key for key in folder.left() if key != DRAFT_HEAD]:
         raise ValueError(f"{folder.path}: the model has no place for {left[:4]}")
     if omitted:
         print(f"{folder.path}: left out {len(omitted)} STQ matrices and banks of components or layers "

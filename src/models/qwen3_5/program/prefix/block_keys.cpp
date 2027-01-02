@@ -37,6 +37,7 @@ std::vector<VisionTokenRange> vision_ranges(const PreparedPromptData& prompt) {
         key = mix64(key, static_cast<std::uint32_t>(item.grid.height));
         key = mix64(key, static_cast<std::uint32_t>(item.grid.width));
         key = mix64(key, item.patch_count);
+        if (item.row_begin != 0) { key = mix64(key, item.row_begin); }
         for (const double timestamp : item.timestamps) {
             key = mix64(key, std::bit_cast<std::uint64_t>(timestamp));
         }
@@ -69,11 +70,12 @@ std::uint64_t prompt_extra_seed(const PreparedPromptData& prompt) noexcept {
     return seed == 0 ? 1 : seed;
 }
 
-void prompt_block_keys(const PreparedPromptData& prompt, std::vector<std::uint64_t>& hashes,
-                       std::vector<std::uint64_t>& extras) {
+void prompt_block_keys(PreparedPromptData& prompt) {
     const std::size_t blocks = prompt.token_ids.size() / pc::kBlockTokens;
     const std::uint64_t seed = prompt_extra_seed(prompt);
+    auto& extras = prompt.block_extras;
     extras.clear();
+    prompt.trailing_extra = seed;
     if (!prompt.vision_items.empty() || seed != 0) {
         const std::vector<VisionTokenRange> ranges =
             prompt.vision_items.empty() ? std::vector<VisionTokenRange>{} : vision_ranges(prompt);
@@ -88,8 +90,12 @@ void prompt_block_keys(const PreparedPromptData& prompt, std::vector<std::uint64
             }
             extras[block] = cumulative;
         }
+        while (next < ranges.size()) {
+            cumulative = accumulate_vision(cumulative, ranges[next++].key);
+        }
+        prompt.trailing_extra = cumulative;
     }
-    hashes = pc::block_lookup_hashes(prompt.token_ids, extras);
+    prompt.block_hashes = pc::block_lookup_hashes(prompt.token_ids, extras);
 }
 
 } // namespace ninfer::models::qwen3_5::detail

@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <iostream>
 #include <memory>
 #include <optional>
@@ -80,21 +81,81 @@ int main() {
     };
 
     int failures = 0;
+    ninfer::RuntimeStats stats;
+    ninfer::runtime::record_cancelled_prefill(stats, 4096, true);
+    ninfer::runtime::record_cancelled_prefill(stats, 2048, false);
+    ninfer::runtime::record_cancelled_prefill(stats, 0, false);
+    failures += check(stats.cancelled_prefills == 3 && stats.cancelled_prefill_computed_tokens == 6144 &&
+                          stats.cancelled_prefills_salvaged == 1,
+                      "cancelled prefills must count all work, including unsaved work");
     using ninfer::runtime::PrefillPriority;
-    using ninfer::runtime::is_long_prefill;
-    using ninfer::runtime::reserve_short_prefill_lane;
+    {
+        using ninfer::runtime::WaitingPrefix;
+        using ninfer::runtime::waits_for_turn;
+        constexpr std::uint32_t chunk = 2048, span = 65'536;
+        const auto cold  = [] { return WaitingPrefix{.epoch = 1}; };
+        const auto waits = [&](std::vector<std::size_t> running, std::size_t tokens,
+                               std::uint32_t step, auto&& prefix) {
+            return waits_for_turn(running, tokens, chunk, step, prefix);
+        };
+        failures += check(waits({50'000}, 900'000, chunk, cold) &&
+                              waits({50'000}, 50'000, chunk, cold),
+                          "a long prompt took a slot before its turn to compute");
+        failures += check(!waits({}, 900'000, chunk, cold) &&
+                              !waits({900'001}, 900'000, chunk, cold),
+                          "a long prompt that computes next was kept out of its slot");
+        failures += check(!waits({50'000}, 4 * chunk, chunk, cold) &&
+                              waits({8'000}, 4 * chunk + 1, chunk, cold),
+                          "the longest short prompt is four chunks");
+        failures += check(!waits({chunk}, 900'000, chunk, cold) &&
+                              waits({chunk + 1}, 900'000, chunk, cold) &&
+                              !waits({span}, 900'000, span, cold) &&
+                              waits({span + 1}, 900'000, span, cold),
+                          "a prompt at its last step holds nothing back");
+        const auto kept = [](std::uint32_t n, std::uint32_t shared = 0) {
+            return [=] { return WaitingPrefix{.epoch = 1, .kept = n, .shared = shared}; };
+        };
+        failures += check(!waits({50'000}, 900'000, chunk, kept(899'976)) &&
+                              !waits({50'000}, 900'000, chunk, kept(860'000)) &&
+                              waits({50'000}, 900'000, chunk, kept(100'000)),
+                          "a continuation counts the tokens it has left to compute");
+        failures += check(!waits({50'000}, 900'000, chunk, kept(0, 30'000)) &&
+                              !waits({50'000}, 900'000, chunk, kept(0, UINT32_MAX)) &&
+                              waits({50'000}, 900'000, chunk, kept(30'000, 30'500)),
+                          "a prompt that shares an unkept prefix with a running one waited");
+        bool asked = false;
+        const auto ask = [&] { asked = true; return WaitingPrefix{}; };
+        failures += check(!waits({50'000}, 24, chunk, ask) && !waits({}, 900'000, chunk, ask) &&
+                              !asked,
+                          "the prefix lookup ran where it decides nothing");
 
-    failures += check(reserve_short_prefill_lane(4, 3) && !reserve_short_prefill_lane(4, 2) &&
-                          !reserve_short_prefill_lane(1, 0) && !reserve_short_prefill_lane(0, 0),
-                      "only the last lane beside exclusively long prefills is reserved");
-    failures += check(is_long_prefill(900'000, 0, 8192) &&
-                          !is_long_prefill(900'000, 899'976, 8192) &&
-                          !is_long_prefill(24, 0, 8192),
-                      "cold long requests defer while cached continuations and short prompts fit");
-    failures += check(!is_long_prefill(32'768, 0, 8192) &&
-                          is_long_prefill(32'769, 0, 8192) &&
-                          !is_long_prefill(24, 25, 8192) && is_long_prefill(5, 0, 0),
-                      "remaining-token accounting handles the boundary and empty chunk safely");
+        struct Queued {
+            std::atomic<bool> cancelled{false};
+            int submitted = 100, deadline = 700;
+        } queued;
+        using ninfer::runtime::may_wait_for_turn;
+        failures += check(may_wait_for_turn(queued, 399) && !may_wait_for_turn(queued, 400),
+                          "a queued prompt waited past half its time");
+        queued.cancelled = true;
+        failures += check(!may_wait_for_turn(queued, 100), "a cancelled prompt kept waiting");
+
+        struct Running {
+            std::vector<int> prompt_tokens;
+            std::uint32_t prefilled = 0;
+            bool decoding           = false;
+        };
+        struct RunningSlot {
+            std::shared_ptr<Running> request;
+        };
+        const auto running = [](std::size_t tokens, std::uint32_t done, bool decoding) {
+            return RunningSlot{std::make_shared<Running>(
+                Running{std::vector<int>(tokens), done, decoding})};
+        };
+        failures += check(ninfer::runtime::running_prompts(std::vector<RunningSlot>{
+                              running(10, 4, false), {}, running(9, 9, true), running(8, 0, false)}) ==
+                              std::vector<std::size_t>{6, 8},
+                          "only prompts still computing count");
+    }
     using ninfer::runtime::kPrefillMaxSkip;
     using ninfer::runtime::prefill_delay;
     const auto long_wait = PrefillPriority::prompt(4096, 0, 3, kPrefillMaxSkip);

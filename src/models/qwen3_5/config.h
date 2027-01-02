@@ -4,6 +4,7 @@
 #include "models/dspine/config.h"
 #include "models/load_options.h"
 #include "models/registry.h"
+#include "models/whisper/config.h"
 
 #include <array>
 #include <algorithm>
@@ -45,6 +46,7 @@ struct RopeConfig {
     float rope_theta            = 0;
     float partial_rotary_factor = 0;
     std::array<std::uint32_t, 3> mrope_section{};
+    float yarn_factor        = 1; // the checkpoint's own YaRN, over max_position_embeddings
     std::uint32_t rotary_dim = 0;
     std::vector<std::uint8_t> pair_axes;
 };
@@ -171,6 +173,18 @@ struct TextConfig {
     }
 };
 
+// MiniCPM-o's second spatial merge, inside its tower: after block `after_layer` each 2x2 square of
+// patches attends to itself and a two-layer MLP turns it into one, so the remaining blocks run over
+// a quarter of the patches.
+struct VisionWindowMerger {
+    std::uint32_t after_layer       = 0;
+    std::uint32_t intermediate_size = 0;
+};
+
+// How a patch takes its row and column: four interpolated rows of the position table and a two-axis
+// rotation of queries and keys, or the nearest row of the table alone.
+enum class VisionPositions : std::uint8_t { InterpolatedRotary, Nearest };
+
 struct VisionConfig {
     std::uint32_t depth                   = 0;
     std::uint32_t hidden_size             = 0;
@@ -182,9 +196,20 @@ struct VisionConfig {
     std::uint32_t num_position_embeddings = 0;
     std::uint32_t position_grid_side      = 0;
     // Norms, biases and position embeddings; projection matrices retain their own formats.
-    QType direct_format = QType::BF16;
+    QType direct_format       = QType::BF16;
+    VisionPositions positions = VisionPositions::InterpolatedRotary;
+    std::optional<VisionWindowMerger> window_merger;
+    // Columns of the patch projection where the artifact pads the patch's values with zeros.
+    std::uint32_t padded_patch_width = 0;
     [[nodiscard]] std::uint64_t patch_width() const;
     [[nodiscard]] std::uint64_t merger_width() const;
+    // Patches along one side of the square that becomes one prompt position, and in that square.
+    [[nodiscard]] std::uint32_t patches_per_side() const noexcept {
+        return spatial_merge_size * (window_merger ? 2U : 1U);
+    }
+    [[nodiscard]] std::uint32_t patches_per_token() const noexcept {
+        return patches_per_side() * patches_per_side();
+    }
 };
 
 struct DFlash2Config {
@@ -249,6 +274,8 @@ struct DraftConfig {
 struct Config {
     TextConfig text;
     std::optional<VisionConfig> vision;
+    // The encoder of sound (the artifact's `audio` component), for prompts with audio.
+    std::optional<whisper::Config> audio;
     bool mtp = false;
     // The MTP head reads the last layer's residual before the final norm (its config's
     // `hidden_input: pre_norm`, a head calibrated on it) instead of the final-normed hidden.

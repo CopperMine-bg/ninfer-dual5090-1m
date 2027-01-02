@@ -23,6 +23,10 @@ from .safetensors import SafetensorsSource
 TILES = ".packed_weight_indices"
 NORMS = ".row_norms"
 
+# The rows of the most frequent tokens that draft (tools.convert.proposal), and which tokens they are.
+DRAFT_HEAD = "proposal/head"
+DRAFT_IDS = DRAFT_HEAD + ".token_ids"
+
 
 def stq_format(store: SafetensorsSource, prefix: str, shape: tuple[int, int]) -> str:
     """The format of a packed matrix, whose width the size of its tiles tells."""
@@ -180,7 +184,7 @@ class StqFolder:
                 elif bank := self.BANK.fullmatch(role):
                     if bank[1] and self._banks.setdefault((key, bank[1]), store) is not store:
                         raise ValueError(f"{file}: {key} repeats another file's experts")
-                elif not role.startswith("codes_n"):
+                elif not role.startswith("codes_n") and name != DRAFT_IDS:
                     raise ValueError(f"{file}: {name} has no form here")
         if not self._matrices and not self._banks:
             raise ValueError(f"{self.path}: no STQ matrices")
@@ -209,6 +213,13 @@ class StqFolder:
     def left(self) -> list[str]:
         """The matrices and banks that no ``source`` or ``bank`` call has taken."""
         return sorted(self._left)
+
+    def draft_ids(self) -> torch.Tensor:
+        """The tokens of the draft head's rows."""
+        store = self._matrices[DRAFT_HEAD]
+        if not store.has(DRAFT_IDS) or store.describe(DRAFT_IDS).dtype != "I32":
+            raise ValueError(f"{store.path}: {DRAFT_HEAD} needs the INT32 tokens of its rows, {DRAFT_IDS}")
+        return store.read_flat(DRAFT_IDS)
 
     def matrices(self) -> list[str]:
         return sorted(self._matrices)

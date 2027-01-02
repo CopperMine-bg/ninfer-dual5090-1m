@@ -10,6 +10,7 @@
 
 #include "models/qwen3_5/program/prefix/hybrid_cache.h"
 #include "ninfer/request.h"
+#include "runtime/session_file.h"
 
 #include <array>
 #include <chrono>
@@ -52,7 +53,7 @@ Geometry geometry_of(const HybridHostLayout& layout) {
     return Geometry{
         .slab_bytes          = layout.slab_bytes,
         .image_bytes         = layout.image_bytes,
-        .block_payload_bytes = layout.block_payload_bytes,
+        .block_payload_bytes = layout.block_record_bytes,
         .text_page_stride    = layout.text.page_stride,
         .backend_page_stride = layout.backend ? layout.backend->page_stride : 0U,
         .backend_offset      = layout.backend_offset,
@@ -181,6 +182,10 @@ HybridPersistResult HybridPrefixCache::save(const std::filesystem::path& path,
 
     std::filesystem::path temporary = path;
     temporary += ".tmp";
+    // Check both paths before entering the cleanup scope. A failed save must not
+    // remove an older session that already occupies the staging path.
+    require_current_session_path(path);
+    require_current_session_path(temporary);
     try {
         Writer writer(temporary);
         writer.bytes(kMagic.data(), kMagic.size());
@@ -357,8 +362,14 @@ HybridPersistResult HybridPrefixCache::load(const std::filesystem::path& path,
         out.required_host_bytes = slabs * slab_bytes;
         out.host_bytes          = static_cast<std::uint64_t>(config_.host_slabs) * slab_bytes;
 
-        const pc::HostRestorePlan plan =
+        pc::HostRestorePlan plan =
             pc::plan_host_restore(parents, shapes, config_.host_slabs, config_);
+        if (!index_->back_slabs(static_cast<std::uint32_t>(plan.slabs))) {
+            // The host has no memory for all of it: the choice again, for what it holds.
+            const pc::PrefixIndexConfig& held = index_->config();
+            plan           = pc::plan_host_restore(parents, shapes, held.host_slabs, held);
+            out.host_bytes = static_cast<std::uint64_t>(held.host_slabs) * slab_bytes;
+        }
         const std::uint64_t planned = reader.read() + plan.slabs * slab_bytes + kFooterBytes;
         phase.emplace(observer, StartupPhase::PrefixCacheLoad, StartupProgressUnit::Bytes, planned);
         phase->progress(reader.read(), planned);
@@ -415,6 +426,10 @@ HybridPersistResult HybridPrefixCache::load(const std::filesystem::path& path,
             reader.value<std::uint32_t>() != snapshot_count) {
             throw std::runtime_error("prefix cache file footer is damaged");
         }
+        if (!index_->trim_owners({})) {
+            throw std::logic_error("restored tree still has a pinned owner");
+        }
+        out.snapshots = index_->stats().snapshots;
         phase->complete(reader.read());
     } catch (const std::exception& error) {
         if (phase) { phase->complete(reader.read()); }

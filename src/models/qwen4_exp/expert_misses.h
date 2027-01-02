@@ -40,6 +40,8 @@
 #include "core/weight.h"
 #include "models/qwen4_exp/expert_cache.h"
 #include "models/qwen4_exp/expert_location.h"
+#include "models/qwen4_exp/expert_maps.h"
+#include "models/stq_cpu_experts.h"
 #include "ninfer/ops/moe_experts.h"
 
 #include <array>
@@ -99,6 +101,11 @@ struct MissLayer {
     // before s_down (ops::moe_latent_gguf_add_products).
     std::int32_t latent_width = 0;
     std::vector<float> latent_scales;
+    // STQ experts: the gate projection has an expert's gate rows, then its up rows, and the up
+    // projection no bytes. The norms of its rows start stq_gate_up_norms[e] and stq_down_norms[e]
+    // bytes into its matrices.
+    StqCpuExperts stq;
+    std::vector<std::uint64_t> stq_gate_up_norms, stq_down_norms;
 };
 
 // The widest narrow call: ops::moe_experts_gguf takes the vector products up to this width; past
@@ -146,13 +153,16 @@ struct MissOptions {
     // copies queue behind one another (serialized_copy_queue), the service's copy-engine copies
     // would wait behind the copies a graph queued after a replayed layer's wait for them, and under
     // WDDM a copy kernel the service launched beside that wait never ran either (#357). Unset:
-    // NINFER_MISS_COPY_KERNEL=0|1 for A/B runs and diagnosis, else serialized_copy_queue() or
+    // NINFER_MISS_COPY_KERNEL=0|1 for A/B runs and diagnosis, else constrained_expert_copies() or
     // `read_ahead` (copy_kernel_default). Wide calls copy with the copy engine.
     std::optional<bool> copy_kernel;
     // The graphs of narrow calls up to kReadAheadMissTokens tokens read weights ahead on a lane
     // beside their wait for the service (the executor's weight read-ahead). Where nothing else
     // asks for the copy kernel, it then serves those calls only.
     bool read_ahead = false;
+    // For the expert map: every CPU-computed pair is counted in `map` (Served::Cpu) where it runs,
+    // separately from the cache/stream lookup counts. Must outlive ExpertMisses.
+    ExpertMaps* map = nullptr;
 };
 
 struct MissStats {
@@ -179,7 +189,8 @@ public:
     ExpertMisses& operator=(const ExpertMisses&) = delete;
 
     // Device views a layer's call uses: the cached pairs' ids, then the missing pairs' ids, tables
-    // and CPU products the host fills (a wide call's counted by stage_wide).
+    // and CPU products the host fills. `count`: in device memory for a narrow call, on the host for a
+    // wide one, whose products stage_wide counts.
     struct Call {
         Tensor cached_ids;
         Tensor missing_ids;

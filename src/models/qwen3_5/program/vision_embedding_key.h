@@ -55,9 +55,7 @@ vision_embedding_key(const runtime::VisionDigest& encoder, const VisionItem& ite
         }
         return {.encoder  = encoder,
                 .input    = frontend::sha256(std::span<const std::uint8_t>(bytes)),
-                .modality = item.modality == PromptModality::Image
-                                ? runtime::VisionEmbeddingModality::Image
-                                : runtime::VisionEmbeddingModality::Video,
+                .modality = static_cast<runtime::VisionEmbeddingModality>(item.modality),
                 .rows     = rows,
                 .width    = width};
     } catch (...) { return {}; }
@@ -72,7 +70,7 @@ struct VisionEmbeddings {
     VisionEmbeddings() = default;
 
     VisionEmbeddings(runtime::VisionEmbeddingCache* frontend_cache, const EngineOptions& options)
-        : cache(options.enable_vision && options.vision_embedding_cache &&
+        : cache((options.enable_vision || options.enable_audio) && options.vision_embedding_cache &&
                         options.media_cache_bytes != 0
                     ? frontend_cache
                     : nullptr),

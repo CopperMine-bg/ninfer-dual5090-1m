@@ -123,18 +123,21 @@ std::size_t CpuVisionWeights::bytes() const noexcept {
     std::size_t total = 0;
     const auto add    = [&](const std::vector<float>& tensor) { total += tensor.size() * 4; };
     for (const auto* tensor :
-         {&patch_embedding, &patch_embedding_bias, &position_embedding, &merger_norm_weight,
-          &merger_norm_bias, &merger_fc1, &merger_fc1_bias, &merger_fc2, &merger_fc2_bias}) {
+         {&patch_embedding, &patch_embedding_bias, &position_embedding, &post_norm_weight,
+          &post_norm_bias, &merger_norm_weight, &merger_norm_bias, &merger_fc1, &merger_fc1_bias,
+          &merger_fc2, &merger_fc2_bias}) {
         add(*tensor);
     }
-    for (const Layer& layer : layers) {
+    const auto add_layer = [&](const Layer& layer) {
         for (const auto* tensor :
              {&layer.norm1_weight, &layer.norm1_bias, &layer.qkv, &layer.qkv_bias, &layer.output,
               &layer.output_bias, &layer.norm2_weight, &layer.norm2_bias, &layer.fc1,
               &layer.fc1_bias, &layer.fc2, &layer.fc2_bias}) {
             add(*tensor);
         }
-    }
+    };
+    for (const Layer& layer : layers) { add_layer(layer); }
+    if (window_merger) { add_layer(window_merger->block); }
     return total;
 }
 
@@ -142,33 +145,45 @@ void CpuVisionWeights::validate() const {
     if (hidden <= 0 || heads <= 0 || hidden % heads != 0 ||
         (head_dim() != 72 && head_dim() != 64) || intermediate <= 0 || patch_width <= 0 ||
         merge_unit <= 0 || output_hidden <= 0 || position_rows <= 0 || layers.empty()) {
-        throw std::invalid_argument(
-            "CPU Vision needs the two-axis rotary tower geometry (heads 72 or 64 wide)");
+        throw std::invalid_argument("CPU Vision needs a tower whose heads are 72 or 64 wide");
     }
     const auto h = static_cast<std::size_t>(hidden);
-    const auto i = static_cast<std::size_t>(intermediate);
     const auto m = static_cast<std::size_t>(merger_width());
     const auto o = static_cast<std::size_t>(output_hidden);
     check_size(patch_embedding, h * static_cast<std::size_t>(patch_width), "patch_embedding");
     check_size(patch_embedding_bias, h, "patch_embedding_bias");
     check_size(position_embedding, static_cast<std::size_t>(position_rows) * h,
                "position_embedding");
-    for (const Layer& layer : layers) {
+    // `width` features enter the MLP, `i` leave its first projection.
+    const auto check_layer = [&](const Layer& layer, std::size_t width, std::size_t i) {
         check_size(layer.norm1_weight, h, "norm1_weight");
         check_size(layer.norm1_bias, h, "norm1_bias");
         check_size(layer.qkv, 3 * h * h, "attention projections");
         check_size(layer.qkv_bias, 3 * h, "attention biases");
         check_size(layer.output, h * h, "attention output");
         check_size(layer.output_bias, h, "attention output bias");
-        check_size(layer.norm2_weight, h, "norm2_weight");
-        check_size(layer.norm2_bias, h, "norm2_bias");
-        check_size(layer.fc1, i * h, "fc1");
+        check_size(layer.norm2_weight, width, "norm2_weight");
+        check_size(layer.norm2_bias, width, "norm2_bias");
+        check_size(layer.fc1, i * width, "fc1");
         check_size(layer.fc1_bias, i, "fc1_bias");
         check_size(layer.fc2, h * i, "fc2");
         check_size(layer.fc2_bias, h, "fc2_bias");
+    };
+    for (const Layer& layer : layers) {
+        check_layer(layer, h, static_cast<std::size_t>(intermediate));
     }
-    check_size(merger_norm_weight, h, "merger norm weight");
-    check_size(merger_norm_bias, h, "merger norm bias");
+    if (window_merger) {
+        if (window_merger->after_layer < 0 || window_merger->intermediate <= 0 ||
+            static_cast<std::size_t>(window_merger->after_layer) >= layers.size()) {
+            throw std::invalid_argument("CPU Vision weights: invalid window merger");
+        }
+        check_layer(window_merger->block, h * kWindowPatches,
+                    static_cast<std::size_t>(window_merger->intermediate));
+    }
+    check_size(post_norm_weight, window_merger ? h : 0, "post norm weight");
+    check_size(post_norm_bias, window_merger ? h : 0, "post norm bias");
+    check_size(merger_norm_weight, window_merger ? m : h, "merger norm weight");
+    check_size(merger_norm_bias, window_merger ? m : h, "merger norm bias");
     check_size(merger_fc1, m * m, "merger fc1");
     check_size(merger_fc1_bias, m, "merger fc1 bias");
     check_size(merger_fc2, o * m, "merger fc2");
@@ -266,47 +281,89 @@ std::vector<float> decode_tensor(const WeightGeometry& geometry, std::span<const
 
 namespace loading {
 
-std::shared_ptr<const CpuVisionWeights>
-load_cpu_vision(artifact::Binder& binder, const VisionConfig& config, const TextConfig& target) {
-    const artifact::Reader& reader = binder.reader();
-    std::unordered_map<std::size_t, std::vector<float>> decoded;
-    const auto tensor = [&](const std::string& name, artifact::Shape shape) {
+namespace {
+
+// Reads tensors of the artifact as FP32. An object that holds several is read and decoded once,
+// until forget().
+class TowerReader {
+public:
+    explicit TowerReader(artifact::Binder& binder) : binder_(binder) {}
+
+    std::vector<float> tensor(const std::string& name, artifact::Shape shape) {
+        const artifact::Reader& reader = binder_.reader();
         const artifact::ParameterReference reference =
-            binder.parameter(name, std::move(shape), artifact::Residency::Values);
+            binder_.parameter(name, std::move(shape), artifact::Residency::Values);
         std::vector<float> out;
         out.reserve(static_cast<std::size_t>(reference.binding.elements));
         for (const artifact::Part& part : reference.binding.parts) {
-            auto found = decoded.find(part.object.index);
-            if (found == decoded.end()) {
-                found =
-                    decoded
-                        .emplace(part.object.index, decode_tensor(reader.geometry(part.object),
-                                                                  reader.read_object(part.object)))
-                        .first;
+            auto found = decoded_.find(part.object.index);
+            if (found == decoded_.end()) {
+                found = decoded_
+                            .emplace(part.object.index,
+                                     decode_tensor(reader.geometry(part.object),
+                                                   reader.read_object(part.object)))
+                            .first;
             }
             out.insert(out.end(), found->second.begin() + static_cast<std::ptrdiff_t>(part.begin),
                        found->second.begin() + static_cast<std::ptrdiff_t>(part.end));
         }
         return out;
-    };
-    const auto projection = [&](const std::string& name, artifact::Shape shape,
-                                const std::string& input) {
-        for (const auto& [role, auxiliary] : binder.use(name, input).auxiliaries) {
+    }
+
+    std::vector<float> projection(const std::string& name, artifact::Shape shape,
+                                  const std::string& input) {
+        for (const auto& [role, auxiliary] : binder_.use(name, input).auxiliaries) {
             (void)auxiliary;
             if (role == "hadamard_signs" || role == "input_columns" || role == "rpbh_permutation") {
-                throw artifact::ArtifactError(name + "@" + input + ": the CPU Vision residency " +
+                throw artifact::ArtifactError(name + "@" + input + ": --vision-residency cpu " +
                                               "cannot apply " + role + "; use a device residency");
             }
         }
         return tensor(name, std::move(shape));
-    };
-    const auto stack = [](std::vector<float> first, const std::vector<float>& second,
-                          const std::vector<float>& third) {
-        first.insert(first.end(), second.begin(), second.end());
-        first.insert(first.end(), third.begin(), third.end());
-        return first;
-    };
+    }
 
+    // A pre-norm block whose parameters' names begin with `p`, its norms with `norm1` and `norm2`
+    // and its MLP with `mlp`; `width` features enter the MLP.
+    template <class Layer>
+    void block(const std::string& p, const std::string& norm1, const std::string& norm2,
+               const std::string& mlp, std::uint64_t h, std::uint64_t width, std::uint64_t inner,
+               Layer& layer) {
+        const auto stack = [](std::vector<float> first, const std::vector<float>& second,
+                              const std::vector<float>& third) {
+            first.insert(first.end(), second.begin(), second.end());
+            first.insert(first.end(), third.begin(), third.end());
+            return first;
+        };
+        layer.norm1_weight = tensor(norm1 + "_weight", {h});
+        layer.norm1_bias   = tensor(norm1 + "_bias", {h});
+        layer.qkv = stack(projection(p + "attention/query", {h, h}, p + "attention_input"),
+                          projection(p + "attention/key", {h, h}, p + "attention_input"),
+                          projection(p + "attention/value", {h, h}, p + "attention_input"));
+        layer.qkv_bias =
+            stack(tensor(p + "attention/query_bias", {h}), tensor(p + "attention/key_bias", {h}),
+                  tensor(p + "attention/value_bias", {h}));
+        layer.output       = projection(p + "attention/output", {h, h}, p + "attention_output");
+        layer.output_bias  = tensor(p + "attention/output_bias", {h});
+        layer.norm2_weight = tensor(norm2 + "_weight", {width});
+        layer.norm2_bias   = tensor(norm2 + "_bias", {width});
+        layer.fc1          = projection(mlp + "fc1", {inner, width}, p + "mlp_input");
+        layer.fc1_bias     = tensor(mlp + "fc1_bias", {inner});
+        layer.fc2          = projection(mlp + "fc2", {h, inner}, p + "mlp_activation");
+        layer.fc2_bias     = tensor(mlp + "fc2_bias", {h});
+        // A later block never shares this one's objects.
+        decoded_.clear();
+    }
+
+private:
+    artifact::Binder& binder_;
+    std::unordered_map<std::size_t, std::vector<float>> decoded_;
+};
+
+} // namespace
+
+std::shared_ptr<const CpuVisionWeights>
+load_cpu_vision(artifact::Binder& binder, const VisionConfig& config, const TextConfig& target) {
+    TowerReader read(binder);
     const auto h            = config.hidden_size;
     const auto intermediate = config.intermediate_size;
     const auto merger       = config.merger_width();
@@ -318,42 +375,68 @@ load_cpu_vision(artifact::Binder& binder, const VisionConfig& config, const Text
     weights->merge_unit     = static_cast<std::int32_t>(merger / h);
     weights->output_hidden  = static_cast<std::int32_t>(target.hidden_size);
     weights->position_rows  = static_cast<std::int32_t>(config.num_position_embeddings);
+    weights->rotary         = config.positions == VisionPositions::InterpolatedRotary;
 
     weights->patch_embedding =
-        projection("vision/patch_embedding", {h, config.patch_width()}, "vision/patch_input");
-    weights->patch_embedding_bias = tensor("vision/patch_embedding_bias", {h});
+        read.projection("vision/patch_embedding", {h, config.patch_width()}, "vision/patch_input");
+    weights->patch_embedding_bias = read.tensor("vision/patch_embedding_bias", {h});
     weights->position_embedding =
-        tensor("vision/position_embedding", {config.num_position_embeddings, h});
+        read.tensor("vision/position_embedding", {config.num_position_embeddings, h});
     weights->layers.resize(config.depth);
     for (std::uint32_t index = 0; index < config.depth; ++index) {
-        const std::string p            = "vision/layers/" + std::to_string(index) + "/";
-        CpuVisionWeights::Layer& layer = weights->layers[index];
-        layer.norm1_weight             = tensor(p + "norm1_weight", {h});
-        layer.norm1_bias               = tensor(p + "norm1_bias", {h});
-        layer.qkv = stack(projection(p + "attention/query", {h, h}, p + "attention_input"),
-                          projection(p + "attention/key", {h, h}, p + "attention_input"),
-                          projection(p + "attention/value", {h, h}, p + "attention_input"));
-        layer.qkv_bias =
-            stack(tensor(p + "attention/query_bias", {h}), tensor(p + "attention/key_bias", {h}),
-                  tensor(p + "attention/value_bias", {h}));
-        layer.output       = projection(p + "attention/output", {h, h}, p + "attention_output");
-        layer.output_bias  = tensor(p + "attention/output_bias", {h});
-        layer.norm2_weight = tensor(p + "norm2_weight", {h});
-        layer.norm2_bias   = tensor(p + "norm2_bias", {h});
-        layer.fc1          = projection(p + "mlp/fc1", {intermediate, h}, p + "mlp_input");
-        layer.fc1_bias     = tensor(p + "mlp/fc1_bias", {intermediate});
-        layer.fc2          = projection(p + "mlp/fc2", {h, intermediate}, p + "mlp_activation");
-        layer.fc2_bias     = tensor(p + "mlp/fc2_bias", {h});
-        // Each object is read and decoded once; a later layer never shares this one's objects.
-        decoded.clear();
+        const std::string p = "vision/layers/" + std::to_string(index) + "/";
+        read.block(p, p + "norm1", p + "norm2", p + "mlp/", h, h, intermediate,
+                   weights->layers[index]);
     }
-    weights->merger_norm_weight = tensor("vision/merger/norm_weight", {h});
-    weights->merger_norm_bias   = tensor("vision/merger/norm_bias", {h});
-    weights->merger_fc1 = projection("vision/merger/fc1", {merger, merger}, "vision/merger/input");
-    weights->merger_fc1_bias = tensor("vision/merger/fc1_bias", {merger});
+    if (config.window_merger) {
+        const std::string p = "vision/vit_merger/";
+        auto& window        = weights->window_merger.emplace();
+        window.after_layer  = static_cast<std::int32_t>(config.window_merger->after_layer);
+        window.intermediate = static_cast<std::int32_t>(config.window_merger->intermediate_size);
+        read.block(p, p + "norm1", p + "pre_norm", p, h,
+                   std::uint64_t{h} * CpuVisionWeights::kWindowPatches,
+                   config.window_merger->intermediate_size, window.block);
+        weights->post_norm_weight = read.tensor("vision/post_layernorm_weight", {h});
+        weights->post_norm_bias   = read.tensor("vision/post_layernorm_bias", {h});
+    }
+    // The window merger's tower normalizes the merged square as one vector.
+    const auto merger_norm      = config.window_merger ? merger : std::uint64_t{h};
+    weights->merger_norm_weight = read.tensor("vision/merger/norm_weight", {merger_norm});
+    weights->merger_norm_bias   = read.tensor("vision/merger/norm_bias", {merger_norm});
+    weights->merger_fc1 = read.projection("vision/merger/fc1", {merger, merger}, "vision/merger/input");
+    weights->merger_fc1_bias = read.tensor("vision/merger/fc1_bias", {merger});
     weights->merger_fc2 =
-        projection("vision/merger/fc2", {target.hidden_size, merger}, "vision/merger/activation");
-    weights->merger_fc2_bias = tensor("vision/merger/fc2_bias", {target.hidden_size});
+        read.projection("vision/merger/fc2", {target.hidden_size, merger}, "vision/merger/activation");
+    weights->merger_fc2_bias = read.tensor("vision/merger/fc2_bias", {target.hidden_size});
+    weights->validate();
+    return weights;
+}
+
+std::shared_ptr<const whisper::CpuWeights> load_cpu_audio(artifact::Binder& binder,
+                                                          const whisper::Config& config) {
+    TowerReader read(binder);
+    const std::uint64_t h = config.hidden_size, o = config.output_hidden;
+    auto weights        = std::make_shared<whisper::CpuWeights>();
+    weights->config     = config;
+    weights->conv1      = read.tensor("audio/conv1/weight", {h, config.mel_bins, 3});
+    weights->conv1_bias = read.tensor("audio/conv1/bias", {h});
+    weights->conv2      = read.tensor("audio/conv2/weight", {h, h, 3});
+    weights->conv2_bias = read.tensor("audio/conv2/bias", {h});
+    weights->positions  = read.tensor("audio/position_embedding", {config.num_positions, h});
+    weights->layers.resize(config.num_layers);
+    for (std::uint32_t index = 0; index < config.num_layers; ++index) {
+        const std::string p = "audio/layers/" + std::to_string(index) + "/";
+        read.block(p, p + "self_attn_norm", p + "final_norm", p + "mlp/", h, h,
+                   config.intermediate_size, weights->layers[index]);
+    }
+    weights->final_norm_weight = read.tensor("audio/post_norm_weight", {h});
+    weights->final_norm_bias   = read.tensor("audio/post_norm_bias", {h});
+    weights->projector1 =
+        read.projection("audio/projector/linear1", {o, h}, "audio/projector/input");
+    weights->projector1_bias = read.tensor("audio/projector/linear1_bias", {o});
+    weights->projector2 =
+        read.projection("audio/projector/linear2", {o, o}, "audio/projector/activation");
+    weights->projector2_bias = read.tensor("audio/projector/linear2_bias", {o});
     weights->validate();
     return weights;
 }

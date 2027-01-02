@@ -38,13 +38,14 @@ export const sidebar = [
     ['N-gram proposals', 'ngram']
   ]),
   group('HTTP API', [
+    ['Desktop preview', 'desktop'],
     ['Start the server', 'serving'],
     ['Endpoints', 'server-endpoints'],
     ['Chat Completions', 'chat-completions'],
     ['Responses', 'responses'],
     ['Anthropic Messages', 'messages'],
     ['Text and reranking', 'completion'],
-    ['Images and video', 'media'],
+    ['Images, video and sound', 'media'],
     ['Structured output', 'structured-output'],
     ['Typed decisions', 'decisions'],
     ['Grafts and adapters', 'adapters']
@@ -56,6 +57,7 @@ export const sidebar = [
     ['Request scheduling', 'scheduling'],
     ['Context cache', 'context-cache'],
     ['Logs and timing', 'request-logs'],
+    ['Expert map', 'expert-map'],
     ['Monitor and watchdog', '/tools/monitor/']
   ]),
   group('Model families', [
@@ -71,6 +73,7 @@ export const sidebar = [
     ['Inkling 2 Mini', 'inkling2'],
     ['Neutrino-2', 'neutrino2'],
     ['Muse Glimmer 1.5', 'muse-glimmer'],
+    ['MiniCPM-o 5.5', 'minicpm-o'],
     ['Dexter-1', 'dexter'],
     ['Qwen loop adapters', 'looped-qwen'],
     ['Looped Flash-Next', 'looped-flash'],

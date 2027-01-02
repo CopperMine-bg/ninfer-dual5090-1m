@@ -4,6 +4,8 @@ ninfer_text_literals(NINFER_QWEN3_6_TEMPLATE
   "${PROJECT_SOURCE_DIR}/tools/chat_templates/qwen3_6.jinja")
 ninfer_text_literals(NINFER_QWEN3_8_TEMPLATE
   "${PROJECT_SOURCE_DIR}/tools/chat_templates/qwen3_8.jinja")
+ninfer_text_literals(NINFER_MINICPM_O_5_5_TEMPLATE
+  "${PROJECT_SOURCE_DIR}/tools/chat_templates/minicpm_o_5_5.jinja")
 ninfer_text_literals(NINFER_DEEPSEEK_V41_TEMPLATE
   "${PROJECT_SOURCE_DIR}/tools/convert/templates/deepseek_v41/chat_template.jinja")
 configure_file("${CMAKE_CURRENT_LIST_DIR}/frontend/maintained_template.cpp.in"
@@ -20,6 +22,9 @@ target_sources(ninfer_model_runtime PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/frontend/graft.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/frontend/steering.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/frontend/processor.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/frontend/canvas_positions.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/frontend/minicpm_media.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/frontend/sound_media.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/frontend/media_cache.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/frontend/tool_call_parser.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/frontend/flint_output.cpp"

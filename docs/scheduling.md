@@ -36,10 +36,10 @@ On Qwen3.5-core models (including Qwen3.6 and Qwen3.8-27B), concurrent prefill i
 Waiting requests can enter free lanes while other prompts prefill. This can change the order of
 first tokens and when requests leave the queue. Use `--no-concurrent-prefill` to delay admission
 until every staged prompt finishes or has only a last chunk that can share a pass. Qwen4 and
-Flash-Next have a separate scheduler that fills free slots regardless of this switch.
+Flash-Next have a separate scheduler that admits requests regardless of this switch.
 
 Whenever admission is open, every waiting request a free lane can take is admitted at
-once. Each prefill unit advances one chunk of the staged lane with the shortest remaining prompt,
+once, except a [long prompt whose turn has not come](#long-prompts-and-free-slots). Each prefill unit advances one chunk of the staged lane with the shortest remaining prompt,
 so a short or prefix-cached request is not held behind a long prompt for its whole prefill; a lane
 passed over eight times runs next, so a long prompt is not starved. Over
 [pipeline stages](https://iamwavecut.github.io/ninfer-all/docs/maintainer/pipeline-stages.html#overlapped-prompt-chunks)
@@ -54,6 +54,25 @@ these passes as `shared_prefill_passes`. Requests that arrive together share the
 `submit_group` puts several requests in the queue at once, so the first does not start alone before
 the others arrive. A branched read, the decision and rerank endpoints' reads of one request, runs
 its state's last chunk and its branches as blocks of these passes, up to 64 blocks a pass.
+
+### Long prompts and free slots
+
+A prompt with more than four chunks (`--prefill-chunk`) left to compute takes a slot only when its turn to
+compute comes. Every model family computes the shortest remaining prompt first, so beside a shorter
+one the long prompt would only hold the slot. Until then it stays in the queue, and a short request
+or a continuation of a cached conversation behind it can take the slot and start at once. The long
+prompt takes the next free slot when:
+
+- No running prompt with less left to compute has more than one step to go.
+- A running prompt shares more than a chunk of tokens with it that no slot or cache holds yet, so that
+  both start from one state.
+- Half of its time in the queue (`--pending-timeout-ms`) has passed.
+
+If short requests hold every slot when its turn comes, it takes the first slot that becomes free.
+`/stats` counts it among the waiting requests although a slot is free. One slot
+(`--max-concurrency 1`) works in arrival order.
+
+### Shared prompt passes
 
 Gemma 4, Flint, Inkling 2, DeepSeek-V4.1, Hy4-Flash, Mistral 5 Nano and Muse Glimmer share prompt passes too. The prompt step of the
 request with the shortest remaining prompt takes the next steps of other text prompts that are
@@ -76,7 +95,8 @@ On a Qwen3.5-core model the waiting one-token requests (decision reads) are orde
 work, as PrefillOnly (arXiv 2505.07203) schedules prefill-only jobs: they trade the queue positions
 they hold, the fewest prompt tokens (branches included) first, less 4,096 tokens per second waited,
 so a long read is not starved. Other requests keep their positions, and while the scheduler protects
-a blocked head nothing moves. Gemma 4 and Flash-Next admit in arrival order.
+a blocked head nothing moves. Every other model family admits in arrival order but for the long
+prompts that wait for their turn.
 
 `--max-pending-requests` bounds the requests waiting behind the active set. The total generation
 request lifetime capacity is `max_concurrency + max_pending_requests`, including requests still in
@@ -161,16 +181,17 @@ network serialization run outside the GPU executor and do not delay formation of
 
 `--max-context` is each sequence's logical ceiling. `--kv-capacity` fixes the shared Main Text KV
 pool used by active requests and retained prefixes. `auto` accounts for the complete enabled runtime
-and leaves 1 GiB of sizing headroom. Without the option, the hybrid prefix cache and any server
-with more than eight requests at once take `auto`; the checkpoint catalog with up to eight follows
+and leaves 1 GiB of sizing headroom. The server uses `auto` with prefix reuse or more than
+eight requests. With reuse off and at most eight requests the default follows
 `--max-context`. An explicit capacity leaves 64 MiB of each device free: CUDA loads a kernel on its first launch, and a
 request can reach kernels that startup did not launch, such as the last chunk of a long prompt. The
 CUDA Graph driver-state allowance reserved against that budget is computed from the enabled
 graph profiles and concurrency unless `--cuda-graph-allowance-mib` supplies an explicit total; a
 too-small value risks CUDA out-of-memory at graph capture and a too-large one shrinks the KV pool.
 Capacity resolves once at startup. The reservation also holds the Device state slots beyond one per
-lane: the hybrid cache's `--device-snapshot-slots` (about 75 MiB each for Qwen3.8-27B with
-`--gdn-state-fp16`) or the catalog's `--device-state-slots`. A default snapshot slot count gives
+lane (about 75 MiB each for Qwen3.8-27B with
+`--gdn-state-fp16`). Set this count with `--device-state-slots` for either cache or
+`--device-snapshot-slots` for the hybrid cache. A default snapshot slot count gives
 way to the capacity: when an explicit `--kv-capacity`, or under `auto` one `--max-context` window
 beside the headroom, does not fit beside them, startup keeps the most slots that let it fit, down to
 one, and logs the change. A start that still does not fit fails with the bytes it needs and names
@@ -192,6 +213,79 @@ host or disk experts, sequences whose caches do not all fit
 its prompt, effective output and one speculative round's drafts before it starts, idle sequences
 give their pages back least recently used first, and a request that still does not fit waits in
 arrival order ([Shared KV page pool](https://iamwavecut.github.io/ninfer-all/docs/memory.html#shared-kv-page-pool)).
+
+### Interleaving a long prompt
+
+A prompt step of host or disk experts can take seconds. So that the other requests do not wait it
+out, the step pauses between its layers and they run there. This is on by default wherever it can
+run: Mistral 5, DeepSeek-V4.1, Flint, Gemma 4 26B-A4B, Inkling 2 and Hy4-Flash, on one device with
+host or disk experts (`--expert-residency host` or `disk`) and two or more requests
+(`--max-concurrency`), where the driver maps virtual memory (VMM). `--no-interleave-prompts` turns
+it off.
+
+Elsewhere the server runs prompt steps without pauses, and `--interleave-prompts` refuses to start
+with the reason: other models, `--expert-residency device`, `--expert-cache-mib`,
+`--kv-page-budget`, pipeline stages and `--tensor-parallel`; sealed KV (`--kv-dtype sk4v4`, `sk4v2`
+or `sk2v2`) on Mistral 5, Flint and Inkling 2; the DSpine drafter on Flint and DeepSeek-V4.1; and
+Gemma 4's masked-block drafters. Prompts carrying images or video never pause.
+
+The decoding requests keep the rounds they have without the pauses. A prompt step waits for its
+decode rounds as any step does, and the rounds that run inside it count towards those before the
+next. A step of 512 tokens or more pauses while another request is generating. A step of more than
+2,048 tokens (more than one prompt chunk on DeepSeek-V4.1) also pauses while its request runs alone,
+so a request that comes meanwhile does not wait for its end. Short prompts run together in one pass
+of up to one chunk, which does not pause. While another request is generating, only prompts with at
+most 2,048 tokens left join it. The log says at startup whether prompts pause. At a pause the
+scheduler
+
+- admits a waiting request, where the memory beside the paused step holds its prompt's KV;
+- advances the shortest plain-text prompt with at most 8,192 tokens left, by up to 2,048 tokens,
+  after the decode rounds that such a step waits for anywhere, one a pause;
+- runs a decode round once the layers so far have earned one, and the step has run for at least
+  three times as long as the last round took. The time of other prompts at its pauses does not count.
+
+So decode rounds lengthen a step by a third at most, and another prompt's step adds its own time and
+that of its rounds. The paused step keeps its rows and its workspace in memory that it borrows from
+the expert cache, and a step that cannot borrow it runs through without pausing. With one request the
+pauses cost at most 1 % of the first token's time. Where the memory for the pauses would narrow a
+prompt step or refuse the start, the server starts without them; `--interleave-prompts` keeps them
+and takes the narrower step.
+
+On an RTX 3090 at its stock 350 W (PCIe 4.0 x16, Linux, CUDA 12.9, experts in RAM, `--max-concurrency 2
+--max-context 32768`, default drafts, greedy), seconds without and with the pauses, the mean of two
+servers each in the order ABBA. The long prompts have 10,800 to 14,600 tokens, the same text for
+every model. Three short chats arrive at 5 %, 45 % and 85 % of the long prompt's time.
+
+| Model | Longest pause in a running chat | First short chat: first token | Long prompt beside three short chats: first token | Long prompt alone: first token |
+|---|---:|---:|---:|---:|
+| Mistral 5 Nano OrbitQuant STQ 3-bit | 0.53 → 0.10 | 2.26 → 0.16 | 2.34 → 2.63 | 2.25 → 2.26 |
+| Flint UD-Q4_K_XL | 0.20 → 0.04 | 1.41 → 0.12 | 1.46 → 1.71 | 1.42 → 1.43 |
+| Gemma 4 26B-A4B QAT Q4_0 | 0.25 → 0.07 | 0.40 → 0.40 | 2.10 → 2.11 | 1.84 → 1.85 |
+| Inkling 2 Mini UD-IQ4_XS | 0.56 → 0.09 | 0.98 → 0.97 | 4.48 → 4.48 | 3.21 → 3.21 |
+| Hy4.1-flash OrbitQuant STQ 2.4-bit | 1.22 → 0.41 | 7.26 → 0.70 | 7.44 → 9.56 | 7.06 → 7.07 |
+
+The long prompt pays for the short ones: its first token came up to 28 % later. On Gemma 4 and
+Inkling 2 a short chat already joins between the 2,048-token chunks, so only a running chat's pauses
+change. Every text was the same with and without the pauses.
+
+Eight requests at once (`--max-concurrency 8 --max-context 65536`, the same card): a chat writes 400
+tokens while the prompts of a row arrive within two seconds. Seconds without and with the pauses:
+
+| Model | Prompts beside the chat | Chat: whole answer | Chat: longest pause | Short prompts: mean first token | Long prompt: first token |
+|---|---|---:|---:|---:|---:|
+| Mistral 5 Nano | a long one of 30,000 tokens and six of about 3,900 | 12.41 → 4.60 | 2.06 → 0.14 | 5.88 → 5.36 | 15.02 → 14.80 |
+| | a long one and twelve of about 600 | 14.79 → 8.12 | 3.09 → 1.87 | 8.95 → 3.69 | 11.82 → 14.00 |
+| | eight of about 3,900 | 11.00 → 4.50 | 2.04 → 0.13 | 6.85 → 7.33 | |
+| | twelve of about 600 | 8.26 → 8.09 | 1.55 → 1.47 | 3.86 → 3.69 | |
+| Flint | a long one of 30,000 tokens and six of about 3,900 | 8.03 → 4.93 | 1.95 → 0.07 | 1.75 → 2.06 | 10.42 → 10.20 |
+| | a long one and twelve of about 600 | 3.70 → 2.56 | 0.34 → 0.27 | 1.49 → 1.02 | 6.88 → 7.21 |
+| | eight of about 3,900 | 6.85 → 4.94 | 0.45 → 0.05 | 3.19 → 3.71 | |
+| | twelve of about 600 | 3.92 → 3.96 | 0.44 → 0.44 | 0.99 → 1.02 | |
+
+The chat finishes up to 2.7 times as fast. Its rounds take time from the prompts, whose first tokens
+come up to 18 % later in some rows and up to 59 % sooner in others. With the pauses the seven prompts
+of a model's first row answer as they do alone. Without them one of seven differs on Nano and three
+on Flint: where a prompt is cut to fit a pass, its sums round differently.
 
 ### No waiting requests
 

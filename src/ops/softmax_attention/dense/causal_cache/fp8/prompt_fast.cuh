@@ -15,9 +15,10 @@
 //     staging tile bit for bit) and feeds the BF16 Tensor Cores from two 16-bit shared-memory
 //     loads per fragment register; V is read by ldmatrix.trans as byte pairs and widens exactly
 //     to FP16, its key's scale applied once, the form the standard kernel's FP16 staging tile held.
-//   * A key's scale is one value shared by its 256 dimensions. It is read straight into lane
-//     registers at decode time (two-byte global loads that stay L2-resident) instead of staging a
-//     scale plane, so a stage holds only the raw E4M3 codes of K and V: 32 KiB.
+//   * A key's scale is one value shared by its 256 dimensions. A stage carries the scales of its
+//     keys behind the raw E4M3 codes of K and V (256 bytes after 32 KiB), copied with them, so no
+//     warp waits for the cache between the barrier and the tile's math. Turing's one stage fills
+//     the block limit with the codes: there the scales are read at decode time.
 //   * PV accumulates in FP32 through every tile (no INT8 fast kernel's FP16 partials, so no
 //     power-of-two rescale guard); the standard kernel's running-max softmax applies, the output
 //     accumulator rescaled by the tile's alpha before the tile's PV contributes.
@@ -46,12 +47,17 @@ inline constexpr int kCausalPromptFp8FastTileBytes = kCausalPromptFp8FastBc * kK
 
 static_assert(kCausalPromptFp8FastBc == kPagedKVPageSize);
 
-// One pipeline stage: the raw E4M3 K codes, then the raw V codes. The per-key scales decode to
-// lane registers (file comment), so a stage holds no scale plane: 32 KiB.
+// One pipeline stage: the raw E4M3 K codes, the raw V codes, then the FP16 scales of the keys and
+// of the values. Turing's stage ends with the codes (file comment).
+template <bool TuringShapes = false>
 struct CausalPromptFp8FastStage {
-    static constexpr int TileBytes = kCausalPromptFp8FastTileBytes;
-    static constexpr int VOffset   = TileBytes;
-    static constexpr int Bytes     = 2 * TileBytes;
+    static constexpr bool Scales      = !TuringShapes;
+    static constexpr int TileBytes    = kCausalPromptFp8FastTileBytes;
+    static constexpr int VOffset      = TileBytes;
+    static constexpr int ScaleBytes   = kCausalPromptFp8FastBc * static_cast<int>(sizeof(__half));
+    static constexpr int KScaleOffset = 2 * TileBytes;
+    static constexpr int VScaleOffset = KScaleOffset + ScaleBytes;
+    static constexpr int Bytes        = 2 * TileBytes + (Scales ? 2 * ScaleBytes : 0);
 };
 
 // K/V tiles are double-buffered so the next tile's cp.async overlaps this tile's math, where two
@@ -59,7 +65,7 @@ struct CausalPromptFp8FastStage {
 // block limit, and its copies are synchronous, so a second stage would overlap nothing there.
 template <bool TuringShapes>
 inline constexpr int kCausalPromptFp8FastStages =
-    4 * 16 * kKVCacheFp8HeadDim * 2 + 2 * CausalPromptFp8FastStage::Bytes <=
+    4 * 16 * kKVCacheFp8HeadDim * 2 + 2 * CausalPromptFp8FastStage<TuringShapes>::Bytes <=
             shape_max_shared_bytes_per_block(TuringShapes)
         ? 2
         : 1;
@@ -68,17 +74,18 @@ inline constexpr int kCausalPromptFp8FastStages =
 // the BF16 Q tile to 64 KiB and fits no stage beside it in either shape set.
 template <bool TuringShapes = false>
 struct CausalPromptFp8FastShape {
+    using Stage                    = CausalPromptFp8FastStage<TuringShapes>;
     static constexpr int Threads   = 4 * 32;
     static constexpr int Br        = 4 * 16;
     static constexpr int QBytes    = Br * kCausalPromptHeadDim * 2;
     static constexpr int Stages    = kCausalPromptFp8FastStages<TuringShapes>;
-    static constexpr int SmemBytes = QBytes + Stages * CausalPromptFp8FastStage::Bytes;
+    static constexpr int SmemBytes = QBytes + Stages * Stage::Bytes;
     // Whether this shape can launch in its shape set.
     static constexpr bool Launchable = SmemBytes <= shape_max_shared_bytes_per_block(TuringShapes);
 };
 
 static_assert(CausalPromptFp8FastShape<>::Stages == 2 &&
-              CausalPromptFp8FastShape<>::SmemBytes == 98304);
+              CausalPromptFp8FastShape<>::SmemBytes == 98816);
 static_assert(CausalPromptFp8FastShape<true>::Stages == 1 &&
               CausalPromptFp8FastShape<true>::SmemBytes == 65536);
 static_assert(CausalPromptFp8FastShape<>::Launchable &&
@@ -138,7 +145,7 @@ void causal_attention_prompt_fp8_fast_kernel(const __nv_bfloat16* __restrict__ q
 #if !defined(NINFER_SM70_DEVICE)
     constexpr int D          = kCausalPromptHeadDim;
     using Shape              = CausalPromptFp8FastShape<TuringShapes>;
-    using Stage              = CausalPromptFp8FastStage;
+    using Stage              = typename Shape::Stage;
     constexpr int Threads    = Shape::Threads;
     constexpr int Br         = Shape::Br;
     constexpr int Bc         = kCausalPromptFp8FastBc;
@@ -230,8 +237,9 @@ void causal_attention_prompt_fp8_fast_kernel(const __nv_bfloat16* __restrict__ q
         return smem_raw + Shape::QBytes + stage * Stage::Bytes;
     };
 
-    // One tile is one physical page of this KV head: 16 KiB of K codes and 16 KiB of V codes.
-    // Keys past the CTA's last visible key are zero-filled so masked columns stay finite.
+    // One tile is one physical page of this KV head: 16 KiB of K codes, 16 KiB of V codes and a
+    // scale a key for each. Keys past the CTA's last visible key are zero-filled, their scales in
+    // pieces of eight keys, so masked columns stay finite.
     const auto issue_tile = [&](int kb) {
         unsigned char* base = stage_base(kb % Shape::Stages);
         std::uint8_t* k_s   = reinterpret_cast<std::uint8_t*>(base);
@@ -252,7 +260,27 @@ void causal_attention_prompt_fp8_fast_kernel(const __nv_bfloat16* __restrict__ q
             cp_async_zfill<16, Cache::cg>(v_s + dst, cache_v + code_base + key * D + c * 16,
                                           bytes);
         }
+        if constexpr (Stage::Scales) {
+            constexpr int Pieces = Stage::ScaleBytes / 16;
+            if (tid < 2 * Pieces) {
+                const bool value           = tid >= Pieces;
+                const int key              = (value ? tid - Pieces : tid) * 8;
+                const std::int64_t scale_i = kv_cache_fp8_scale_index(page, kv_head, key, kv_heads);
+                cp_async_zfill<16, Cache::cg>(
+                    base + (value ? Stage::VScaleOffset : Stage::KScaleOffset) + key * 2,
+                    (value ? cache_v_scale : cache_k_scale) + scale_i, key < valid ? 16 : 0);
+            }
+        }
         cp_commit();
+    };
+
+    // A tile's 64 key or value scales: in its stage, or in the cache where a stage has no room.
+    const auto key_scales = [&](int kb, int offset, const __half* plane) {
+        if constexpr (Stage::Scales) {
+            return reinterpret_cast<const __half*>(stage_base(kb % Shape::Stages) + offset);
+        } else {
+            return plane + kv_cache_fp8_scale_index(block_table[kb], kv_head, 0, kv_heads);
+        }
     };
 
     const int a_mat    = lane >> 3;
@@ -299,18 +327,16 @@ void causal_attention_prompt_fp8_fast_kernel(const __nv_bfloat16* __restrict__ q
         tile_live = true;
         const std::uint8_t* k_s =
             reinterpret_cast<const std::uint8_t*>(stage_base(kb % Shape::Stages));
-        const int page        = block_table[kb];
-        const std::int64_t scale_base = kv_cache_fp8_scale_index(page, kv_head, 0, kv_heads);
-        const int valid              = min(Bc, max_query_abs + 1 - k0);
+        const __half* scales = key_scales(kb, Stage::KScaleOffset, cache_k_scale);
+        const int valid      = min(Bc, max_query_abs + 1 - k0);
 
-        // The per-key scales of the keys each lane supplies (key = nt*8 + gid), straight from the
-        // cache: an invalid key reads zero, so its zero-filled codes decode to zero.
+        // The per-key scales of the keys each lane supplies (key = nt*8 + gid): an invalid key
+        // takes zero, so its zero-filled codes decode to zero.
         float ks[QKNt];
 #pragma unroll
         for (int nt = 0; nt < QKNt; ++nt) {
             const int key_l = nt * 8 + gid;
-            ks[nt]          = key_l < valid ? __half2float(cache_k_scale[scale_base + key_l])
-                                            : 0.0f;
+            ks[nt]          = key_l < valid ? __half2float(scales[key_l]) : 0.0f;
         }
 
         float score[QKNt][4];
@@ -396,23 +422,19 @@ void causal_attention_prompt_fp8_fast_kernel(const __nv_bfloat16* __restrict__ q
         if (!tile_live) { return; }
         const std::uint8_t* v_s =
             reinterpret_cast<const std::uint8_t*>(stage_base(kb % Shape::Stages)) + Stage::VOffset;
-        const int page        = block_table[kb];
-        const std::int64_t scale_base = kv_cache_fp8_scale_index(page, kv_head, 0, kv_heads);
-        const int valid              = min(Bc, max_query_abs + 1 - kb * Bc);
+        const __half* scales = key_scales(kb, Stage::VScaleOffset, cache_v_scale);
+        const int valid      = min(Bc, max_query_abs + 1 - kb * Bc);
 
         // The per-key scales of the keys each lane supplies: (16j + 2t, 16j + 2t + 1) and
-        // (16j + 8 + 2t, 16j + 9 + 2t) per k-step j; an invalid key reads zero.
+        // (16j + 8 + 2t, 16j + 9 + 2t) per k-step j; an invalid key takes zero.
         __half vs0[PVKs], vs1[PVKs], vs2[PVKs], vs3[PVKs];
 #pragma unroll
         for (int j = 0; j < PVKs; ++j) {
             const int key_l = j * 16 + 2 * lid;
-            vs0[j] = key_l < valid ? cache_v_scale[scale_base + key_l] : __float2half_rn(0.0f);
-            vs1[j] = (key_l + 1) < valid ? cache_v_scale[scale_base + key_l + 1]
-                                         : __float2half_rn(0.0f);
-            vs2[j] = (key_l + 8) < valid ? cache_v_scale[scale_base + key_l + 8]
-                                         : __float2half_rn(0.0f);
-            vs3[j] = (key_l + 9) < valid ? cache_v_scale[scale_base + key_l + 9]
-                                         : __float2half_rn(0.0f);
+            vs0[j] = key_l < valid ? scales[key_l] : __float2half_rn(0.0f);
+            vs1[j] = (key_l + 1) < valid ? scales[key_l + 1] : __float2half_rn(0.0f);
+            vs2[j] = (key_l + 8) < valid ? scales[key_l + 8] : __float2half_rn(0.0f);
+            vs3[j] = (key_l + 9) < valid ? scales[key_l + 9] : __float2half_rn(0.0f);
         }
 
         // The FP32 accumulator takes the tile's alpha before the tile's PV contributes (the

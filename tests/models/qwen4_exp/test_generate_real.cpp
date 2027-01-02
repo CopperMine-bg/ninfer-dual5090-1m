@@ -51,6 +51,7 @@
 #include "models/qwen4_exp/ngram_component.h"
 #include "models/qwen4_exp/ngram_profile.h"
 #include "../real_test_env.h"
+#include "largest_error.h"
 #include "runtime/engine/model_instance.h"
 
 #include <cuda_bf16.h>
@@ -343,7 +344,7 @@ std::string difference(const std::vector<__nv_bfloat16>& a, const std::vector<__
         const float y = __bfloat162float(b[i]);
         if (std::memcmp(&a[i], &b[i], 2) != 0) {
             ++count;
-            largest = std::max(largest, std::fabs(x - y));
+            ninfer::test::keep_largest(largest, std::fabs(x - y));
         }
     }
     return " (" + std::to_string(count) + " logits differ, by up to " + std::to_string(largest) +
@@ -1214,8 +1215,8 @@ int run(const char* artifact_path) {
     const auto devices = device_list();
     DeviceContext device{std::span<const int>(devices)};
     // The card's measured routes, as the Engine installs them: some widths change kernels by them.
-    runtime::install_device_route_profile_for(EngineOptions{}, device);
     const artifact::Reader reader(artifact_path);
+    runtime::install_device_route_profile_for(EngineOptions{}, device, reader.directory());
     LoadOptions load;
     load.artifact       = artifact_path;
     load.ranks          = devices.size();

@@ -137,6 +137,24 @@ def select_rows(
     )
 
 
+def pad_source(source: LogicalSource, shape: tuple[int, int]) -> LogicalSource:
+    """A matrix with rows of zeros below it and columns of zeros behind it, up to `shape`."""
+    (n, k), (rows, columns) = source.shape, shape
+    if rows < n or columns < k:
+        raise ValueError(f"{source.label}: cannot pad {source.shape} to {shape}")
+    if (rows, columns) == (n, k):
+        return source
+
+    def read(begin: int, end: int) -> torch.Tensor:
+        first, last = begin // columns, -(-end // columns)
+        stored = source.rows(min(first, n), min(last, n))
+        padded = stored.new_zeros((last - first, columns))
+        padded[: stored.shape[0], :k] = stored
+        return padded.reshape(-1)[begin - first * columns : end - first * columns]
+
+    return LogicalSource((rows, columns), f"pad({source.label}, {rows}x{columns})", read)
+
+
 def gather_source(source: LogicalSource, indices: torch.Tensor) -> LogicalSource:
     if len(source.shape) != 2:
         raise ValueError("gather source must be a matrix")

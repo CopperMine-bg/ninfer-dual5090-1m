@@ -42,12 +42,12 @@ ninfer "$model" --max-context 8192 --reasoning-effort low --max-new 200 \
 ninfer-serve "$model" --port 8080
 ```
 
-On a 24 GB RTX 4090 the weights take 17.8 GiB of the device with the vision tower and the
-drafter (1.7 GiB of them the drafter's; its two selector codebooks, 197 MiB, stay in mapped host
-memory). With one sequence, an F16 cache of 65,536 tokens leaves 2.96 GiB free, one of 131,072
-tokens (`configs/muse-glimmer.ini`) 1.90 GiB, and `--kv-dtype sk4v4` at 131,072 tokens 3.61 GiB
-(`--memory-plan`). On an RTX 5090, one sequence of 8,192 tokens with prompt chunks of 2,048 takes
-508 MiB of workspace without drafts.
+On a 24 GB RTX 4090 the weights take 17.8 GiB of the device with the vision tower and the drafter
+(1.7 GiB of them the drafter's). Its two selector codebooks (197 MiB) go to the device too where
+that much is left after the cache, and otherwise stay in mapped host memory. With one sequence, an
+F16 cache of 65,536 tokens leaves 2.96 GiB free, one of 131,072 tokens (`configs/muse-glimmer.ini`)
+1.90 GiB, and `--kv-dtype sk4v4` at 131,072 tokens 3.61 GiB (`--memory-plan`). On an RTX 5090, one
+sequence of 8,192 tokens with prompt chunks of 2,048 takes 508 MiB of workspace without drafts.
 
 ## What runs
 
@@ -97,9 +97,15 @@ tokens (`configs/muse-glimmer.ini`) 1.90 GiB, and `--kv-dtype sk4v4` at 131,072 
   block's start those of the attention output and of the MLP's gate and up, then those of the MLP's down and of
   the next block's queries, keys, values and gate. Of an STQ or NVFP4 matrix that the cache does not hold it reads
   the first rows. A card whose L2 cache is under 16 MiB, such as the RTX 3090, reads nothing ahead.
+- **Weights and the L2 cache.** On Ada cards (the RTX 40 series) the NVFP4 products of two or more columns mark the
+  weights they read as the first to leave the L2 cache, which keeps room for keys, values and activations. On an
+  RTX 4090 a token takes 2.4% to 3.0% less time with seven DFlash2 drafts, and 1.9% less for four requests without
+  drafts; one request without drafts stays within 0.1%. Other cards read as before: an RTX 3090 stays within 0.5%,
+  and on an RTX 5090 a token of four requests without drafts takes 4.2% longer (2027-01-01).
 - **KV cache.** The sliding blocks keep a ring of their window, a round's drafts and 64 positions
   more per sequence in F16. The full-attention blocks keep every position in F16 or in a `--kv-dtype` format
-  ([below](#kv-cache)).
+  ([below](#kv-cache)). Full and sliding layers use the same fixed F16 prompt buffers in stream order.
+  The larger of the two spans determines their size.
 - **Requests.** One to 64 concurrent sequences (`--max-concurrency`), prompt chunks of 2,048
   tokens (1,024 or 512 on a card without room for them; `--prefill-chunk` up to 4,096), prefix reuse
   across turns and requests, shared prompt passes of several sequences, branched reads for
@@ -382,7 +388,8 @@ Each node attends to the original context and its own ancestors, including itsel
 The target selects the next token at each visited node. Only the selected path
 enters the KV cache and DFlash2 state. The final target token starts the next step.
 
-Use one GPU, one slot and unsealed F16 KV. The tree disables timed probes. Omit
+Use one GPU, one slot and any KV format but the sealed ones, without `--kv-center`. The selected
+path keeps its stored codes and scales. The tree disables timed probes. Omit
 probability floors and adaptive drafting. Sampling, token penalties,
 grammar, banned words and logprobs use ordinary chain verification.
 
@@ -955,7 +962,8 @@ the choice between them never changes the output. Prompts through cuBLAS are the
 
 Ampere and Ada cards widen each pair of weights with its scale in BF16, where the product is exact.
 The card's [device profile](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html)
-chooses among the schedules of 17–64 tokens (`nvfp4_general_mid`) and of prompts
+chooses among the schedules of 9–16 tokens (`nvfp4_general_round`), of 17–64
+(`nvfp4_general_mid`) and of prompts
 (`nvfp4_general_prefill`), and sends a prompt's products to cuBLAS (`nvfp4_cublas`).
 
 #### NVFP4 prompts through cuBLAS
@@ -985,6 +993,14 @@ has thresholds:
 A pass holds up to 2,048 tokens by default, so a matrix that needs 2,049 takes the route only with a
 wider `--prefill-chunk`. Many smaller cards have thresholds too. A card whose profile has none keeps
 NInfer's kernels; `ninfer-calibrate` measures the route on any card from Ampere on.
+
+The gate and up matrix runs by slabs, as many gate rows at a time as up rows. A card whose L2 holds
+a slab of 1,792 of each, its BF16 rows and both products, in three quarters of its size takes slabs
+of that many rows: with 2,048 tokens a pass that needs 68 MiB of L2, as on an RTX 4090 (72 MiB) or an
+RTX 5090 (96 MiB). Other cards take the widest slab that the FP32 plane of 512 tokens holds, 4,992
+rows with 2,048 tokens; on an RTX 3090 (6 MiB) a prompt took 16% longer by slabs of 1,792 rows. Over
+a prompt of 7,946 tokens the smaller slabs raised the RTX 4090 from 2,580 to 2,640 tok/s and the
+RTX 5090 with `--nvfp4-w4a16` from 3,970 to 4,020; the table below has the widest slabs on every card.
 
 The workspace grows by up to 128 MiB, and a start that lacks the memory for them keeps NInfer's
 kernels. Startup runs one product, because cuBLAS sets up a data type at its first one, for about

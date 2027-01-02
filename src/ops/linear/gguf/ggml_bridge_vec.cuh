@@ -11,6 +11,7 @@
 // llama.cpp's vector kernels round integer scales (the 2- and 3-bit i-quants).
 
 #include "ggml_bridge_vec_launch.cuh"
+#include "ggml_bridge_tq1_g.cuh"
 #include "projection_shapes.h"
 #include "../../../core/pdl_arch.cuh"
 #include "../../common/fixed_point.cuh"
@@ -454,6 +455,28 @@ struct Decoder<GGML_TYPE_Q5_1> {
 
     __device__ __forceinline__ static float dot(const Slice& s, const int* a, float d, float sum) {
         return cpu_product_min(s.f[0], d, dot4(s.w + 4, a + 4, dot4(s.w, a, 0)), s.f[1], sum);
+    }
+};
+
+// Loyal Puli TQ1_G: 256 values in 58 bytes; eight 32-value slices, slice u covering chunks 2u and
+// 2u+1 with factors f0 and f1 (gain * log scale). Blocks are only 2-byte aligned.
+template <>
+struct Decoder<GGML_TYPE_TQ1_G> {
+    static constexpr int kBlockElems = 256, kBlockBytes = 58, kTableWords = 0;
+
+    __device__ static const std::uint32_t* table() { return nullptr; }
+
+    __device__ __forceinline__ static void decode(const std::uint8_t* b, int u,
+                                                  const std::uint32_t*, Slice& s) {
+        std::uint32_t w[8];
+        tq1g::slice(b, u, w, s.f[0], s.f[1]);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) { s.w[i] = int(w[i]); }
+    }
+
+    __device__ __forceinline__ static float dot(const Slice& s, const int* a, float d, float) {
+        return __fmul_rn(d, __fadd_rn(__fmul_rn(s.f[0], float(dot4(s.w, a, 0))),
+                                      __fmul_rn(s.f[1], float(dot4(s.w + 4, a + 4, 0)))));
     }
 };
 
@@ -1585,18 +1608,19 @@ __launch_bounds__(kVecWarps * 32) __global__ void jobs_kernel(VecJobs p) {
 template <ggml_type type, int T, bool Fused, int KS, bool Cooperative = false, int Rows = 2,
           class D = Decoder<type>, bool Wide = false, int Warps = kVecWarps, bool Gather = false>
 void launch(const VecArgs& args, cudaStream_t stream) {
-    static const int resident = [] {
-        int blocks = 0;
-        check(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-                  &blocks, kernel<type, T, Fused, KS, Cooperative, Rows, D, Wide, Warps, Gather>,
-                  Warps * 32, 0),
-              "vector occupancy");
-        return std::max(blocks, 1);
-    }();
+    static VectorOccupancy occupancy;
+    const auto& device = device_facts();
+    const int resident = occupancy.blocks_per_sm(
+        device, reinterpret_cast<const void*>(&kernel<type, T, Fused, KS, Cooperative, Rows, D, Wide, Warps, Gather>), Warps * 32);
     const int per_block = Warps * (Fused ? 1 : Rows);
     const int groups    = (args.rows + per_block - 1) / per_block;
-    const int blocks    = std::min(groups, resident * device_facts().sm_count);
-    VecArgs a           = args;
+    int blocks = std::min(groups, resident * device.sm_count);
+    if constexpr (type != GGML_TYPE_Q4_K && type != GGML_TYPE_Q5_K && type != GGML_TYPE_Q6_K) {
+        // vec_rows strides by gridDim.x. A shorter grid reuses each block's
+        // decoder tables across more rows with the same per-row arithmetic.
+        if (args.schedule == 1) { blocks = (blocks + 1) / 2; }
+    }
+    VecArgs a = args;
     a.prefetch          = prefetch_dependent(stream);
     ninfer::pdl::launch_arch(
         blocks, Warps * 32, 0, stream,
@@ -1768,15 +1792,12 @@ inline constexpr int kVecJobsBlocksPerSm = 10;
 // each keeps its share of them, at least one block.
 template <ggml_type type, int T, int KS, bool Cooperative, int Rows, bool Wide = false>
 void jobs_launch_range(const VecJobs& args, int begin, int end, cudaStream_t stream) {
-    static const int resident = [] {
-        int blocks = 0;
-        check(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-                  &blocks, jobs_kernel<type, T, KS, Cooperative, Rows, Wide>, kVecWarps * 32, 0),
-              "vector occupancy");
-        return std::max(blocks, 1);
-    }();
+    static VectorOccupancy occupancy;
+    const auto& device = device_facts();
+    const int resident = occupancy.blocks_per_sm(
+        device, reinterpret_cast<const void*>(&jobs_kernel<type, T, KS, Cooperative, Rows, Wide>), kVecWarps * 32);
     constexpr int per_block = kVecWarps * Rows;
-    const int cap           = resident * device_facts().sm_count;
+    const int cap           = resident * device.sm_count;
     VecJobs part{};
     part.count = end - begin;
     int want[kMaxVecJobs] = {}, total = 0;
@@ -2942,25 +2963,90 @@ __device__ __forceinline__ int decode_pairs(const std::int32_t* ids, int slots, 
 // routed launches and then run on a fraction of the multiprocessors.
 inline constexpr int kDecodeRowPasses = 4;
 
-// The up kernel's blocks: four warps over 8 consecutive rows, two rows each, so a lane's unrolled
-// loads fit its registers with four blocks on a multiprocessor: a call's blocks stream through the
-// multiprocessors instead of running in whole waves of one block each. Four blocks make a
-// quantization group of the middle (32 rows).
-inline constexpr int kUpWarps       = 4;
-inline constexpr int kUpPasses      = 2;
-inline constexpr int kUpRows        = kUpWarps * kUpPasses;
-inline constexpr int kUpGroupBlocks = QK8_1 / kUpRows;
+// The up kernel's blocks. A warp takes two rows, and a lane's loads are unconditional.
+// Rows8: four warps over 8 consecutive rows with every slice unrolled, in 128 registers a thread,
+// four blocks a multiprocessor. Four blocks make a quantization group of the middle (32 rows), which
+// the last of them to finish reads back through L2 and quantizes.
+// Rows32: sixteen warps over a group's 32 rows, in the 64 registers that let two blocks share a
+// multiprocessor: a lane takes its slices one after another, one row after the other. The decoder's
+// table is copied for four times as many rows, and the block quantizes its group from shared memory.
+enum class UpForm { Rows8, Rows32 };
 
-// Block (x, y) takes rows [8 x, 8 x + 8) of slot y's gate and up, warp w rows 4 pass + w;
-// every pass's rows and every slice are unrolled with unconditional loads, so a lane's weight
-// loads are all issued before its products. Lane l accumulates slices l, l + 32, ... in that
-// order, so every row's sums are moe_kernel's. The block stores the middles; with quantized
-// middles the last of a group's four blocks to finish then quantizes the group's 32 values of
-// every pair (one warp per pair, quantize_vector_kernel's arithmetic).
+// The form for `columns` tokens at a time: Rows32 except where Rows8 took less time, for eight
+// experts of 2048 x 512 and ten of 2560 x 640 a token in calls of one to eight tokens on a
+// GTX 1080 Ti, a Tesla V100, and an RTX 2080 Ti, 3090, 4090 and 5070. `arch` is __CUDA_ARCH__ / 10
+// of the code that runs. Cooperative loads were measured with Rows8 alone.
+__host__ __device__ constexpr UpForm up_form(ggml_type type, int columns, bool cooperative,
+                                               int arch) {
+    const auto among = [type](auto... types) { return ((type == types) || ...); };
+    bool narrow      = false;
+    if (arch < 70 || cooperative) {
+        narrow = true;
+    } else if (arch < 75) {
+        narrow = (columns >= 2 && among(GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS, GGML_TYPE_NVFP4,
+                                        GGML_TYPE_Q3_K, GGML_TYPE_Q5_K, GGML_TYPE_Q8_0)) ||
+                 (columns >= 4 && among(GGML_TYPE_MXFP4, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K));
+    } else if (arch < 80) {
+        narrow = among(GGML_TYPE_Q8_0) ||
+                 (columns >= 2 && among(GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_TQ2_T,
+                                        GGML_TYPE_TQK6, GGML_TYPE_TQK7, GGML_TYPE_TQP5,
+                                        GGML_TYPE_TQP6, GGML_TYPE_TQP7)) ||
+                 (columns >= 4 && among(GGML_TYPE_IQ4_XS, GGML_TYPE_MXFP4, GGML_TYPE_NVFP4,
+                                        GGML_TYPE_Q2_0, GGML_TYPE_Q4_K));
+    } else if (arch < 120) {
+        // One row for both: an RTX 40 card runs the sm_86 code of a build that lists sm_86 too.
+        narrow = (columns >= 2 && among(GGML_TYPE_IQ4_XS, GGML_TYPE_Q6_K)) ||
+                 (columns >= 4 && among(GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_NL, GGML_TYPE_MXFP4,
+                                        GGML_TYPE_NVFP4, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K,
+                                        GGML_TYPE_Q5_0, GGML_TYPE_Q5_K, GGML_TYPE_Q8_0));
+    } else {
+        narrow = (columns <= 2 && among(GGML_TYPE_NVFP4)) ||
+                 (columns == 1 && among(GGML_TYPE_MXFP4));
+    }
+    return narrow ? UpForm::Rows8 : UpForm::Rows32;
+}
+
+inline constexpr int kUpPasses = 2; // a warp's rows
+__host__ __device__ constexpr int up_warps(UpForm form) {
+    return form == UpForm::Rows8 ? 4 : 16;
+}
+
+#if defined(__CUDA_ARCH__)
+inline constexpr int kCompiledArch = __CUDA_ARCH__ / 10;
+#else
+inline constexpr int kCompiledArch = 0; // the host, which asks compiled_arch()
+#endif
+
+// kCompiledArch of `kernel`'s code for the current device, which may be an older architecture's than
+// the device (the sm_86 image on an RTX 40 card, or PTX that the driver compiled). The kernels that
+// this header makes share it: none is in a unit that converts FP8 values.
+inline int compiled_arch(const void* kernel) {
+    static std::array<std::once_flag, 16> once;
+    static std::array<int, 16> arch{};
+    int device = 0;
+    check(cudaGetDevice(&device), "device");
+    std::call_once(once.at(std::size_t(device)), [&] {
+        cudaFuncAttributes attributes{};
+        check(cudaFuncGetAttributes(&attributes, kernel), "kernel attributes");
+        arch[std::size_t(device)] = attributes.ptxVersion;
+    });
+    return arch[std::size_t(device)];
+}
+
+// Block (x, y) takes rows [R x, R x + R) of slot y's gate and up (R the form's rows), warp w rows
+// pass * warps + w. Lane l accumulates slices l, l + 32, ... in that order, so every row's sums are
+// moe_kernel's. The block stores the middles and, with quantized middles, a group's 32 values of
+// every pair are quantized (one warp per pair, quantize_vector_kernel's arithmetic).
 template <ggml_type type, int T, bool Cooperative, int K>
-__launch_bounds__(kUpWarps * 32, 4) __global__ void moe_decode_up_kernel(MoeDecodeUpArgs p) {
+__launch_bounds__(up_warps(up_form(type, T, Cooperative, kCompiledArch)) * 32,
+                  up_form(type, T, Cooperative, kCompiledArch) == UpForm::Rows8 ? 4 : 2) __global__
+    void moe_decode_up_kernel(MoeDecodeUpArgs p) {
     ninfer::pdl::arch_enter();
-    using D                   = Decoder<type>;
+    using D                    = Decoder<type>;
+    constexpr UpForm kForm     = up_form(type, T, Cooperative, kCompiledArch);
+    constexpr int kUpWarps     = up_warps(kForm);
+    constexpr int kUpRows      = kUpWarps * kUpPasses;
+    constexpr bool kWholeGroup = kUpRows == QK8_1;
     constexpr int kTable      = D::kTableWords > 0 ? D::kTableWords : 4;
     constexpr int k           = K; // the launch checks p.k
     constexpr int slices      = k / 32;
@@ -2976,6 +3062,7 @@ __launch_bounds__(kUpWarps * 32, 4) __global__ void moe_decode_up_kernel(MoeDeco
     __shared__ __align__(16) std::uint32_t table[kTable];
     __shared__ int pairs[kDecodeTokens], columns[kDecodeTokens], count, expert_shared, place;
     __shared__ bool last;
+    __shared__ float middles[kDecodeTokens][kWholeGroup ? QK8_1 : 1];
     if (p.zero != nullptr && blockIdx.y == 0) {
         for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < p.zero_count;
              i += gridDim.x * blockDim.x) {
@@ -3067,44 +3154,82 @@ __launch_bounds__(kUpWarps * 32, 4) __global__ void moe_decode_up_kernel(MoeDeco
         }
         // Every load is unconditional (rows and slices clamped into range) and only the sums
         // are predicated, so nothing orders one pass's loads after another's products.
+        if constexpr (kForm == UpForm::Rows8) {
 #pragma unroll
-        for (int it = 0; it < kSliceIters; ++it) {
-            const bool live = lane + 32 * it < slices;
-            const int s     = min(lane + 32 * it, slices - 1);
-            int a[C][8], qs_sum[C];
-            float d[C], sum[C];
+            for (int it = 0; it < kSliceIters; ++it) {
+                const bool live = lane + 32 * it < slices;
+                const int s     = min(lane + 32 * it, slices - 1);
+                int a[C][8], qs_sum[C];
+                float d[C], sum[C];
 #pragma unroll
-            for (int j = 0; j < C; ++j) {
-                const int c     = c0 + min(j, m_cols - 1);
-                const int col   = prepared ? columns[c] : c;
-                const float2 dv = __half22float2(d_base[col * slices + s]);
-                d[j]            = dv.x;
-                sum[j]          = dv.y;
-                qs_sum[j]       = kT ? s_base[col * slices + s] : 0;
-                const auto* q   = reinterpret_cast<const int4*>(q_base + col * k + 32 * s);
-                const int4 v0 = q[0], v1 = q[1];
-                a[j][0] = v0.x; a[j][1] = v0.y; a[j][2] = v0.z; a[j][3] = v0.w;
-                a[j][4] = v1.x; a[j][5] = v1.y; a[j][6] = v1.z; a[j][7] = v1.w;
-                order_inputs<D>(a[j]);
+                for (int j = 0; j < C; ++j) {
+                    const int c     = c0 + min(j, m_cols - 1);
+                    const int col   = prepared ? columns[c] : c;
+                    const float2 dv = __half22float2(d_base[col * slices + s]);
+                    d[j]            = dv.x;
+                    sum[j]          = dv.y;
+                    qs_sum[j]       = kT ? s_base[col * slices + s] : 0;
+                    const auto* q   = reinterpret_cast<const int4*>(q_base + col * k + 32 * s);
+                    const int4 v0 = q[0], v1 = q[1];
+                    a[j][0] = v0.x; a[j][1] = v0.y; a[j][2] = v0.z; a[j][3] = v0.w;
+                    a[j][4] = v1.x; a[j][5] = v1.y; a[j][6] = v1.z; a[j][7] = v1.w;
+                    order_inputs<D>(a[j]);
+                }
+#pragma unroll
+                for (int pass = 0; pass < kUpPasses; ++pass) {
+                    const int row = min(row_begin + kUpWarps * pass + warp, p.rows - 1);
+                    // Slice s of the row (a dead lane reads the last one).
+                    const std::int64_t gate_at =
+                        row_offset<D>(first, row, p.row_bytes, k) + block_offset<D>(s);
+                    const std::int64_t up_at =
+                        row_offset<D>(second, row, p.row_bytes, k) + block_offset<D>(s);
+                    Slice gate_slice, up_slice;
+                    decode_slice<D, Cooperative>(first + gate_at, slice_place<D>(s), table, gate_slice);
+                    decode_slice<D, Cooperative>(second + up_at, slice_place<D>(s), table, up_slice);
+#pragma unroll
+                    for (int j = 0; j < C; ++j) {
+                        const float g = dot_slice<D>(gate_slice, a[j], d[j], sum[j], qs_sum[j]);
+                        const float u = dot_slice<D>(up_slice, a[j], d[j], sum[j], qs_sum[j]);
+                        if (live) {
+                            acc[pass][0][j] += g;
+                            acc[pass][1][j] += u;
+                        }
+                    }
+                }
             }
+        } else {
 #pragma unroll
             for (int pass = 0; pass < kUpPasses; ++pass) {
                 const int row = min(row_begin + kUpWarps * pass + warp, p.rows - 1);
-                // Slice s of the row (a dead lane reads the last one).
-                const std::int64_t gate_at =
-                    row_offset<D>(first, row, p.row_bytes, k) + block_offset<D>(s);
-                const std::int64_t up_at =
-                    row_offset<D>(second, row, p.row_bytes, k) + block_offset<D>(s);
-                Slice gate_slice, up_slice;
-                decode_slice<D, Cooperative>(first + gate_at, slice_place<D>(s), table, gate_slice);
-                decode_slice<D, Cooperative>(second + up_at, slice_place<D>(s), table, up_slice);
+#pragma unroll 1
+                for (int it = 0; it < kSliceIters; ++it) {
+                    const bool live = lane + 32 * it < slices;
+                    const int s     = min(lane + 32 * it, slices - 1);
+                    const std::int64_t gate_at =
+                        row_offset<D>(first, row, p.row_bytes, k) + block_offset<D>(s);
+                    const std::int64_t up_at =
+                        row_offset<D>(second, row, p.row_bytes, k) + block_offset<D>(s);
+                    Slice gate_slice, up_slice;
+                    decode_slice<D, Cooperative>(first + gate_at, slice_place<D>(s), table,
+                                                 gate_slice);
+                    decode_slice<D, Cooperative>(second + up_at, slice_place<D>(s), table,
+                                                 up_slice);
 #pragma unroll
-                for (int j = 0; j < C; ++j) {
-                    const float g = dot_slice<D>(gate_slice, a[j], d[j], sum[j], qs_sum[j]);
-                    const float u = dot_slice<D>(up_slice, a[j], d[j], sum[j], qs_sum[j]);
-                    if (live) {
-                        acc[pass][0][j] += g;
-                        acc[pass][1][j] += u;
+                    for (int j = 0; j < C; ++j) {
+                        const int c     = c0 + min(j, m_cols - 1);
+                        const int col   = prepared ? columns[c] : c;
+                        const float2 dv = __half22float2(d_base[col * slices + s]);
+                        const int total = kT ? s_base[col * slices + s] : 0;
+                        const auto* q   = reinterpret_cast<const int4*>(q_base + col * k + 32 * s);
+                        const int4 v0 = q[0], v1 = q[1];
+                        int a[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+                        order_inputs<D>(a);
+                        const float g = dot_slice<D>(gate_slice, a, dv.x, dv.y, total);
+                        const float u = dot_slice<D>(up_slice, a, dv.x, dv.y, total);
+                        if (live) {
+                            acc[pass][0][j] += g;
+                            acc[pass][1][j] += u;
+                        }
                     }
                 }
             }
@@ -3127,9 +3252,11 @@ __launch_bounds__(kUpWarps * 32, 4) __global__ void moe_decode_up_kernel(MoeDeco
         const int row = row_begin + kUpWarps * pass + warp;
         if (lane % kEach != 0 || j >= m_cols || row >= p.rows) { return; }
         // The multipliers as swiglu_kernel applies them (moe_experts_gguf).
-        p.middle[std::int64_t(pairs[c0 + j]) * p.rows + row] =
+        const __nv_bfloat16 middle =
             scaled ? __float2bfloat16(vec_silu(gate_sum * gate_scale) * (up_sum * up_scale))
                    : __float2bfloat16(vec_gate(gate_sum, kDecodeActivation<K>) * up_sum);
+        p.middle[std::int64_t(pairs[c0 + j]) * p.rows + row] = middle;
+        if constexpr (kWholeGroup) { middles[c0 + j][row - row_begin] = __bfloat162float(middle); }
     };
     for (int c0 = 0; c0 < n; c0 += T) {
         const int m = min(T, n - c0);
@@ -3142,24 +3269,34 @@ __launch_bounds__(kUpWarps * 32, 4) __global__ void moe_decode_up_kernel(MoeDeco
         up_columns.template operator()<T>(c0);
     }
     if (p.middle_qs == nullptr) { return; }
-    // The group's last block to finish quantizes it. Every thread's middles are made visible
-    // before its block counts itself done; the count returns to zero for the next call.
-    const int g = blockIdx.x / kUpGroupBlocks; // the group: 32 rows
-    unsigned int* done = p.group_done + std::int64_t(blockIdx.y) * (p.rows / QK8_1) + g;
-    __threadfence();
-    __syncthreads();
-    if (threadIdx.x == 0) { last = atomicAdd(done, 1u) == kUpGroupBlocks - 1; }
-    __syncthreads();
-    if (!last) { return; }
-    __threadfence();
-    if (threadIdx.x == 0) { *done = 0; }
+    constexpr int kGroupBlocks = QK8_1 / kUpRows;
+    const int g                = blockIdx.x / kGroupBlocks; // the group: 32 rows
+    if constexpr (kWholeGroup) {
+        __syncthreads();
+    } else {
+        // The group's last block to finish quantizes it. Every thread's middles are made visible
+        // before its block counts itself done; the count returns to zero for the next call.
+        unsigned int* done = p.group_done + std::int64_t(blockIdx.y) * (p.rows / QK8_1) + g;
+        __threadfence();
+        __syncthreads();
+        if (threadIdx.x == 0) { last = atomicAdd(done, 1u) == kGroupBlocks - 1; }
+        __syncthreads();
+        if (!last) { return; }
+        __threadfence();
+        if (threadIdx.x == 0) { *done = 0; }
+    }
     // Warp w quantizes pair w's 32 values, lane l value l: the warp butterfly of
-    // quantize_vector_kernel (offsets 16 .. 1) for the maximum and the sum. Through L2: other
+    // quantize_vector_kernel (offsets 16 .. 1) for the maximum and the sum. Through L2 where other
     // blocks wrote the group.
     for (int j = warp; j < n; j += kUpWarps) {
-        const float v = __bfloat162float(__ushort_as_bfloat16(__ldcg(
-            reinterpret_cast<const unsigned short*>(p.middle) + std::int64_t(pairs[j]) * p.rows +
-            QK8_1 * g + lane)));
+        float v;
+        if constexpr (kWholeGroup) {
+            v = middles[j][lane];
+        } else {
+            v = __bfloat162float(__ushort_as_bfloat16(__ldcg(
+                reinterpret_cast<const unsigned short*>(p.middle) +
+                std::int64_t(pairs[j]) * p.rows + QK8_1 * g + lane)));
+        }
         float amax    = fabsf(v);
         float total   = v;
 #pragma unroll
@@ -3647,14 +3784,18 @@ void moe_decode_up_chunk(const MoeDecodeUpArgs& args, cudaStream_t stream) {
     if (args.middle_qs != nullptr && (args.rows % QK8_1 != 0 || args.group_done == nullptr)) {
         throw std::invalid_argument("gguf moe decode: quantized middles need whole groups and counts");
     }
-    const int groups    = (args.rows + kUpRows - 1) / kUpRows;
+    const auto kernel   = moe_decode_up_kernel<type, T, Cooperative, K>;
+    const int arch      = compiled_arch(reinterpret_cast<const void*>(kernel));
+    const int warps     = up_warps(up_form(type, T, Cooperative, arch));
+    const int rows      = warps * kUpPasses;
+    const int blocks    = (args.rows + rows - 1) / rows;
     const int columns   = args.slots / args.per_token;
     const std::size_t shared_bytes =
         args.qs != nullptr ? 0
                            : std::size_t(columns) * K +
                                  std::size_t(columns) * (K / QK8_1) * (sizeof(half2) + sizeof(int));
-    ninfer::pdl::launch_arch(dim3(groups, args.slots, 1), kUpWarps * 32, shared_bytes, stream,
-                             moe_decode_up_kernel<type, T, Cooperative, K>, args);
+    ninfer::pdl::launch_arch(dim3(blocks, args.slots, 1), warps * 32, shared_bytes, stream, kernel,
+                             args);
     check(cudaGetLastError(), "moe decode up launch");
 }
 
@@ -3991,7 +4132,8 @@ void vec_launch(const VecJobs& args, int columns, bool fused, cudaStream_t strea
         }
     };
     if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K) {
-        if (vec::cooperative_loads<type>(std::min(columns, 8))) {
+        const int choice = args.job[0].schedule;
+        if (choice >= 0 ? choice == 1 : vec::cooperative_loads<type>(std::min(columns, 8))) {
             return launch.template operator()<true>();
         }
     }
@@ -4009,8 +4151,9 @@ __device__ __forceinline__ float slice_value(const Slice& s, int e, int j) {
                   type == GGML_TYPE_Q5_1) {
         return s.f[0] * c - s.f[1];
     } else if constexpr (type == GGML_TYPE_Q6_K || type == GGML_TYPE_IQ2_XS ||
-                         type == GGML_TYPE_IQ2_S || type == GGML_TYPE_NVFP4) {
-        return (e < 4 ? s.f[0] : s.f[1]) * c;
+                         type == GGML_TYPE_IQ2_S || type == GGML_TYPE_NVFP4 ||
+                         type == GGML_TYPE_TQ1_G) {
+        return __fmul_rn(e < 4 ? s.f[0] : s.f[1], c);
     } else if constexpr (type == GGML_TYPE_Q2_K) {
         return e < 4 ? s.f[0] * c - s.f[2] : s.f[1] * c - s.f[3];
     } else if constexpr (type == GGML_TYPE_Q3_K) {
@@ -4095,16 +4238,13 @@ void slice_dequantize(const void* weight, std::int64_t row_bytes, int k, const s
         out_row_stride % 8 != 0 || reinterpret_cast<std::uintptr_t>(out) % 16 != 0) {
         throw std::invalid_argument("gguf slice dequantize: unsupported type or geometry");
     }
-    static const int resident = [] {
-        int blocks = 0;
-        check(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-                  &blocks, vec::slice_dequantize_kernel<type, dst_t>, 256, 0),
-              "slice dequantize occupancy");
-        return std::max(blocks, 1);
-    }();
+    static VectorOccupancy occupancy;
+    const auto& device = device_facts();
+    const int resident = occupancy.blocks_per_sm(
+        device, reinterpret_cast<const void*>(&vec::slice_dequantize_kernel<type, dst_t>), 256);
     const std::int64_t threads = std::int64_t(rows) * (k / 32);
     const int blocks = int(std::min<std::int64_t>((threads + 255) / 256,
-                                                  std::int64_t(resident) * device_facts().sm_count));
+                                                  std::int64_t(resident) * device.sm_count));
     ninfer::pdl::launch_arch(blocks, 256, 0, stream, vec::slice_dequantize_kernel<type, dst_t>,
                              static_cast<const std::uint8_t*>(weight), row_bytes, row_ids, rows, k,
                              out, out_row_stride);

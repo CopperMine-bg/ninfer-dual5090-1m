@@ -240,6 +240,8 @@ int serve_actions(const ninfer::serve::ServeOptions& options,
             engine.emplace(ninfer::ActionEngineOptions{
                 .artifact_path       = options.artifact_path,
                 .device              = options.device,
+                .device_profile      = options.device_profile,
+                .device_profile_path = options.device_profile_path,
                 .gpu_clock_floor_mhz = options.gpu_clock_floor_mhz,
                 .startup_observer    = startup_log.observer(),
                 .diagnostic_observer = ninfer::product::engine_diagnostic_observer(logger)});
@@ -564,10 +566,11 @@ int main(int argc, char** argv) {
         // from the startup failures, so a supervisor reloads the model instead of keeping a dead
         // endpoint up. The engine watch already logged the failure.
         if (server.engine_failed()) { return 2; }
-        operational_log.server_stopped();
-        return 0;
     } catch (const std::exception& exception) {
         operational_log.server_failure(serving, exception.what());
         return 1;
     }
+    // Destroy the registry and let its Engines finish saving their caches before this message.
+    operational_log.server_stopped();
+    return 0;
 }

@@ -164,7 +164,9 @@ Use the [OpenUncensored GGUF](https://huggingface.co/WaveCut/Inkling-2-Mini-Open
   multiprocessor: the groups share each tile's loads and decoding, and each computes only the keys
   of its own far field, so a row's bits do not depend on the other group; on Volta a call with
   fewer such blocks than multiprocessors (a 256-row scoring call) runs one group a block, two
-  blocks a multiprocessor. A plane's next tile waits in registers as its stored bits and is decoded
+  blocks a multiprocessor. With three query heads per KV head and two groups per block, a
+  dedicated MXFP8 reader decodes both planes without a format switch. A plane's next tile
+  waits in registers as its stored bits and is decoded
   as it enters shared memory, so its loads overlap the current tile's products. Every visit's
   prompt chunk then reads the nearer keys on tensor cores too (a full visit's rows starting from
   that state, a sliding-window visit's over its window), 32 rows to a block: each query enters the
@@ -197,8 +199,9 @@ Use the [OpenUncensored GGUF](https://huggingface.co/WaveCut/Inkling-2-Mini-Open
   strings, causal scoring (`ninfer-perplexity`), and the model's tool calls: a block whose header
   names the function and whose JSON body (`<|content_invoke_tool_json|>{"name":...,"args":{...}}`)
   becomes an OpenAI tool call. A body the model closes with `<|end_message|>` while it lacks only
-  the closing braces or brackets after its last whole value, or the opening quote of a declared
-  parameter's name, is read with them supplied (the request log counts it as a recovered call); a
+  the closing braces or brackets after its last whole value, lacks the opening quote of a declared
+  parameter's name, or contains raw control characters inside a string value, is repaired and read
+  (the request log counts it as a recovered call); a
   body that ends inside a value, or that the output limit cuts off, returns as text. With
   `--structured-output`, a response format and strict tool arguments hold under their grammars: a
   strict call's JSON names a declared function with its arguments under the tool's schema, and
@@ -221,7 +224,12 @@ Use the [OpenUncensored GGUF](https://huggingface.co/WaveCut/Inkling-2-Mini-Open
   `--spec dspark`) proposes a block of up to 7 drafts from the target's tapped hidden states: three
   non-causal blocks over the anchor and mask rows, then a recurrent Markov head of rank 256 that
   corrects the target head's logits draft by draft through an output table that llama.cpp's
-  converter folded with the release's BF16 head. The head scores only each row's 16,384 candidates,
+  converter folded with the release's BF16 head. One kernel copies the masks and initializes
+  the Markov state and token. After each attention output or MLP down projection, the next
+  RMS normalization kernel adds the projection to the residual in FP32 before it computes
+  the norm. The last normalization writes the FP32 block for the Markov head and packs only
+  the requested draft rows for the vocabulary projection.
+  The head scores only each row's 16,384 candidates,
   its largest head logits by their BF16 truncation (the lowest ids among those equal to the
   16,384th), as vLLM's top-k Markov sampling does when a drafter's config asks for it; a draft is
   the best candidate (with `--gumbel-sampling`, a sampled request's draw among the candidates under
@@ -411,6 +419,12 @@ including 972 MiB of workspace and 352 MiB of sequence storage. With
 whole-layer banks of 1,337 MiB and a cache of as many experts as fit, and the host pins 13.1 GiB
 for the routed experts; `disk` reads them from the artifact through the OS page cache.
 
+On one device with host or disk experts and `--max-concurrency` 2 or more, a prompt step pauses
+between its visits, so that the other requests run there ([execution
+behavior](https://iamwavecut.github.io/ninfer-all/docs/scheduling.html#interleaving-a-long-prompt)).
+`--no-interleave-prompts` turns the pauses off. Image prompts, and runs with sealed KV,
+`--expert-cache-mib` or `--kv-page-budget`, read their steps without pauses.
+
 ### Drafts with several slots
 
 One decoding request takes the full width of its drafts. Two or three share a verification of at most
@@ -564,8 +578,8 @@ and 4.9 KiB, and a sequence state holds 4 MiB of INT8 rows beside them.
 `ninfer-serve --kv-page-budget N` reserves up to N MiB of device memory for the full-attention
 keys, values and scales of all Inkling 2 sequences together. The default, zero, keeps separate
 caches; with host or disk experts they grow with the sequences, and sequences whose whole contexts
-do not all fit share the room there is ([Shared growing caches](https://iamwavecut.github.io/ninfer-all/docs/memory.html#shared-growing-caches)). The other families' pools are in [Shared KV page pool](https://iamwavecut.github.io/ninfer-all/docs/memory.html#shared-kv-page-pool). Use the pool with a quantized format: MXFP8 (the default), `int8`, `rk8v4`, `rk4v4`, `fp8`,
-`nvfp4`, `k8v4`, `rk4v4-e8` or `rk2v4-e8`. F16 requires separate caches. The pool uses the same quantization and attention arithmetic as the separate caches.
+do not all fit share the room there is ([Shared growing caches](https://iamwavecut.github.io/ninfer-all/docs/memory.html#shared-growing-caches)). The other families' pools are in [Shared KV page pool](https://iamwavecut.github.io/ninfer-all/docs/memory.html#shared-kv-page-pool). Use the pool with a quantized format, MXFP8 (the default), `int8`, `rk8v4`, `rk4v4`, `fp8`,
+`nvfp4`, `k8v4`, `rk4v4-e8` or `rk2v4-e8`, or a sealed one, `sk4v4`, `sk4v2` or `sk2v2`. F16 requires separate caches. The pool uses the same quantization and attention arithmetic as the separate caches.
 
 ```sh
 ninfer-serve Inkling-2-Mini-UD-IQ4_XS.ninfer --max-context 131072 --max-concurrency 8 \
@@ -579,6 +593,11 @@ gives eight slots a total of 2,106 groups (134,784 positions). Each request stil
 of 131,072 tokens. Window rings, checkpoints, convolution state, execution tables, drafter
 caches and workspace take additional memory. With host or disk experts the fixed pool also
 takes that memory out of the elastic expert cache at startup.
+
+When a second lane restores a stored image, it references whole groups that another lane
+still holds. It loads the partial group, window rings and histories separately. A rewind into
+a shared group copies that group before the first write. The last reader releases the group.
+A file stores no device references, so the first restore after a restart loads all groups.
 
 Before starting a request the engine reserves pages for its prompt, output limit and any
 verification rows up to the context bound. Idle prefixes can move to the host prefix store.
@@ -756,8 +775,9 @@ experts in RAM, a prompt of up to 64 tokens
 (`--expert-dma-share`, `--expert-cpu-threads`; at 9 to 64 tokens when the call's experts take the
 vector kernels, [GGUF products](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#products)) computed from the stored blocks into the same
 2^-32 fixed-point sums
-as the GPU's, so outputs do not depend on the split. A model whose calls run on
-BF16 rows (UD-Q8_K_XL, [above](#what-runs)) has no CPU share: the GPU copies every miss. On an
+as the GPU's, so outputs do not depend on the split. STQ experts have a CPU share in calls of up to
+eight tokens, with the GPU's bits. A model whose calls run on
+BF16 rows (UD-Q8_K_XL, [above](#what-runs)) has none: the GPU copies every miss. On an
 RTX 3090 (370 W) with `--expert-cache-mib 3072` a prompt of 16 tokens answered after 124 ms instead of
 255 and one of 64 after 239 instead of 470; with 8,192 MiB after 69 and 138 instead of 128 and 230
 (medians of four texts, one request, December 27, 2026; "instead" is release 2026-12-26.21). At

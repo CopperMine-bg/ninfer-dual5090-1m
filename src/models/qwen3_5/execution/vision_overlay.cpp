@@ -57,6 +57,17 @@ public:
         (*this)(norm.bias);
     }
 
+    void operator()(VisionBlockParameters& layer) const {
+        for (NormParameters* norm : {&layer.norm1, &layer.norm2}) { (*this)(*norm); }
+        for (LinearParameters* matrix : {&layer.qkv, &layer.output, &layer.fc1, &layer.fc2}) {
+            (*this)(*matrix);
+        }
+        for (Tensor* bias :
+             {&layer.qkv_bias, &layer.output_bias, &layer.fc1_bias, &layer.fc2_bias}) {
+            (*this)(*bias);
+        }
+    }
+
 private:
     const std::byte* begin_ = nullptr;
     std::size_t bytes_      = 0;
@@ -235,8 +246,24 @@ PinnedResultPool::Handle PinnedResultPool::acquire() {
 
 VisionWorkspacePlan plan_vision_window_workspace(const Parameters& parameters,
                                                  std::uint32_t max_merged_tokens) {
-    return plan_vision_window_workspace(parameters.model.config().vision.value(),
-                                        parameters.vision.value(), max_merged_tokens);
+    const auto& config = parameters.model.config();
+    VisionWorkspacePlan out;
+    if (config.vision) {
+        out = plan_vision_window_workspace(*config.vision, parameters.vision.value(),
+                                           max_merged_tokens);
+    }
+    if (config.audio) {
+        const VisionWorkspacePlan sound = plan_audio_workspace(
+            *config.audio, parameters.audio.value(), config.audio->window_frames(), 1);
+        out.output_hidden          = sound.output_hidden;
+        out.max_merged_tokens      = std::max(out.max_merged_tokens, sound.max_merged_tokens);
+        out.encode_peak_bytes      = std::max(out.encode_peak_bytes, sound.encode_peak_bytes);
+        out.handoff_offset_bytes   = std::max(out.handoff_offset_bytes, sound.handoff_offset_bytes);
+        out.handoff_capacity_bytes =
+            std::max(out.handoff_capacity_bytes, sound.handoff_capacity_bytes);
+        out.capacity_bytes = std::max(out.capacity_bytes, sound.capacity_bytes);
+    }
+    return out;
 }
 
 VisionWorkspacePlan plan_vision_window_workspace(const VisionConfig& config,
@@ -249,7 +276,7 @@ VisionWorkspacePlan plan_vision_window_workspace(const VisionConfig& config,
     const std::size_t encode_bytes =
         VisionContext::workspace_bytes(config, vision,
                                        static_cast<std::size_t>(max_merged_tokens) *
-                                           config.spatial_merge_size * config.spatial_merge_size,
+                                           config.patches_per_token(),
                                        max_merged_tokens, compact);
     return VisionContext::plan_workspace(config, vision, max_merged_tokens, encode_bytes);
 }
@@ -257,6 +284,16 @@ VisionWorkspacePlan plan_vision_window_workspace(const VisionConfig& config,
 std::size_t vision_window_bytes(const VisionOverlayLayout& layout,
                                 const VisionWorkspacePlan& window_plan) {
     return staging_align(layout.staging_bytes) + window_plan.capacity_bytes;
+}
+
+std::size_t vision_window_bytes(const Parameters& parameters,
+                                const VisionWorkspacePlan& window_plan) {
+    std::size_t out = 0;
+    for (const auto* layout :
+         {&parameters.model.vision_overlay(), &parameters.model.audio_overlay()}) {
+        if (*layout) { out = std::max(out, vision_window_bytes(**layout, window_plan)); }
+    }
+    return out;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -312,7 +349,7 @@ void VisionWeightStream::destroy_events() noexcept {
 }
 
 VisionParameters VisionWeightStream::window_parameters(const VisionParameters& host) const {
-    if (host.layers.size() != layout_.layers.size()) {
+    if (host.layers.size() + (host.window_merger ? 1 : 0) != layout_.layers.size()) {
         throw std::logic_error("Vision overlay layout does not match the prepared tower");
     }
     VisionParameters out = host;
@@ -320,26 +357,46 @@ VisionParameters VisionWeightStream::window_parameters(const VisionParameters& h
     prelude(out.patch_embedding);
     prelude(out.patch_embedding_bias);
     prelude(out.position_embedding);
-    for (std::size_t index = 0; index < out.layers.size(); ++index) {
-        const GroupRebase rebase(block_, layout_.layers[index], slot_[index % 2]);
-        VisionBlockParameters& layer = out.layers[index];
-        rebase(layer.norm1);
-        rebase(layer.norm2);
-        rebase(layer.qkv);
-        rebase(layer.qkv_bias);
-        rebase(layer.output);
-        rebase(layer.fc1);
-        rebase(layer.fc2);
-        rebase(layer.output_bias);
-        rebase(layer.fc1_bias);
-        rebase(layer.fc2_bias);
+    std::size_t index   = 0;
+    const auto next_slot = [&](VisionBlockParameters& layer) {
+        GroupRebase(block_, layout_.layers[index], slot_[index % 2])(layer);
+        ++index;
+    };
+    for (std::size_t layer = 0; layer < out.layers.size(); ++layer) {
+        next_slot(out.layers[layer]);
+        if (out.window_merger && layer == out.window_merger->after_layer) {
+            next_slot(out.window_merger->block);
+        }
     }
     const GroupRebase merger(block_, layout_.merger, merger_);
+    if (out.post_norm) { merger(*out.post_norm); }
     merger(out.merger_norm);
     merger(out.merger_fc1);
     merger(out.merger_fc2);
     merger(out.merger_fc1_bias);
     merger(out.merger_fc2_bias);
+    return out;
+}
+
+whisper::Parameters VisionWeightStream::window_parameters(const whisper::Parameters& host) const {
+    if (host.layers.size() != layout_.layers.size()) {
+        throw std::logic_error("the audio overlay layout does not match the prepared tower");
+    }
+    whisper::Parameters out = host;
+    const GroupRebase prelude(block_, layout_.prelude, prelude_);
+    for (Tensor* tensor :
+         {&out.conv1, &out.conv1_bias, &out.conv2, &out.conv2_bias, &out.positions}) {
+        prelude(*tensor);
+    }
+    for (std::size_t layer = 0; layer < out.layers.size(); ++layer) {
+        GroupRebase(block_, layout_.layers[layer], slot_[layer % 2])(out.layers[layer]);
+    }
+    const GroupRebase head(block_, layout_.merger, merger_);
+    head(out.final_norm);
+    head(out.projector1);
+    head(out.projector2);
+    head(out.projector1_bias);
+    head(out.projector2_bias);
     return out;
 }
 
@@ -359,9 +416,9 @@ void VisionWeightStream::merger_ready(cudaStream_t compute) {
     CUDA_CHECK(cudaStreamWaitEvent(compute, merger_event_, 0));
 }
 
-void VisionWeightStream::arrive(std::uint32_t layer, cudaStream_t compute) {
-    CUDA_CHECK(cudaStreamWaitEvent(compute, uploaded_[layer % 2], 0));
-    if (next_upload_ == layer + 1 && next_upload_ < layout_.layers.size()) {
+void VisionWeightStream::arrive(std::uint32_t index, cudaStream_t compute) {
+    CUDA_CHECK(cudaStreamWaitEvent(compute, uploaded_[index % 2], 0));
+    if (next_upload_ == index + 1 && next_upload_ < layout_.layers.size()) {
         CUDA_CHECK(cudaEventRecord(compute_fence_, compute));
         CUDA_CHECK(cudaStreamWaitEvent(device_.transfer_stream, compute_fence_, 0));
         upload_next_layer();
@@ -386,9 +443,9 @@ VisionOverlaySession::VisionOverlaySession(DeviceContext& device, VisionResidenc
                                            const VisionWorkspacePlan& window_plan,
                                            PinnedResultPool::Handle result)
     : device_(device), broker_(broker), parameters_(parameters),
-      layout_(parameters.model.vision_overlay().value()), window_plan_(window_plan),
+      window_plan_(window_plan),
       result_(std::move(result)), completion_(device) {
-    if (vision_window_bytes(layout_, window_plan_) > broker_.window_capacity_bytes()) {
+    if (vision_window_bytes(parameters_, window_plan_) > broker_.window_capacity_bytes()) {
         throw std::logic_error("Vision overlay window plan exceeds the pool window capacity");
     }
     if (result_.bytes().size() < window_plan_.handoff_capacity_bytes) {
@@ -409,15 +466,26 @@ VisionOverlaySession::~VisionOverlaySession() {
     window_.close();
 }
 
+const VisionOverlayLayout&
+VisionOverlaySession::layout(const qwen3_5::VisionItemControl& control) const {
+    return control.modality == PromptModality::Audio ? parameters_.model.audio_overlay().value()
+                                                     : parameters_.model.vision_overlay().value();
+}
+
 VisionWorkspacePlan
 VisionOverlaySession::item_plan(const qwen3_5::VisionItemControl& control) const {
     // Size the window for this item, not the planned maximum: fewer chunks to remap and fewer
     // bytes to restore. The planned window bounds it.
-    if (control.merged_count == 0 || control.merged_count > window_plan_.max_merged_tokens) {
+    if (control.encoded_count == 0 || control.encoded_count > window_plan_.max_merged_tokens) {
         throw std::invalid_argument("Vision item exceeds the overlay window budget");
     }
-    VisionWorkspacePlan plan =
-        plan_vision_window_workspace(parameters_, static_cast<std::uint32_t>(control.merged_count));
+    const auto& config = parameters_.model.config();
+    const VisionWorkspacePlan plan =
+        control.modality == PromptModality::Audio
+            ? plan_audio_workspace(config.audio.value(), parameters_.audio.value(),
+                                   static_cast<std::uint32_t>(control.patch_count), 1)
+            : plan_vision_window_workspace(config.vision.value(), parameters_.vision.value(),
+                                           static_cast<std::uint32_t>(control.encoded_count));
     if (plan.capacity_bytes > window_plan_.capacity_bytes) {
         throw std::invalid_argument("Vision item exceeds the overlay window budget");
     }
@@ -427,19 +495,27 @@ VisionOverlaySession::item_plan(const qwen3_5::VisionItemControl& control) const
 void VisionOverlaySession::begin(VisionWindow&& window, std::span<const std::uint16_t> patches,
                                  const qwen3_5::VisionItemControl& control,
                                  const VisionWorkspacePlan& item_plan) {
-    const std::size_t staging = staging_align(layout_.staging_bytes);
+    const VisionOverlayLayout& tower = layout(control);
+    const auto& config               = parameters_.model.config();
+    const std::size_t staging        = staging_align(tower.staging_bytes);
     window_                   = std::move(window);
     auto* const base          = static_cast<std::byte*>(window_.memory().data);
     const DeviceSpan backing{base + staging, window_.memory().bytes - staging};
     encode_stream_ = window_.tier() == VisionWindow::Tier::KvGranules ? device_.vision_stream
                                                                      : device_.stream;
-    weights_.emplace(device_, layout_, parameters_.model.pinned_weights(), base);
-    window_parameters_.emplace(weights_->window_parameters(parameters_.vision.value()));
+    weights_.emplace(device_, tower, parameters_.model.pinned_weights(), base);
     weights_->reset(encode_stream_);
-    const VisionContext context(device_, parameters_.model.config().vision.value(),
-                                *window_parameters_, encode_stream_);
-    Tensor output = VisionContext::bind_output(backing, item_plan, control.merged_count);
-    context.encode(VisionItemView{patches, &control}, output, backing, item_plan, &*weights_);
+    Tensor output = VisionContext::bind_output(backing, item_plan, control.encoded_count);
+    if (control.modality == PromptModality::Audio) {
+        window_audio_.emplace(weights_->window_parameters(parameters_.audio.value()));
+        encode_audio(config.audio.value(), *window_audio_, patches, output, backing, item_plan,
+                     encode_stream_, &*weights_);
+    } else {
+        window_parameters_.emplace(weights_->window_parameters(parameters_.vision.value()));
+        const VisionContext context(device_, config.vision.value(), *window_parameters_,
+                                    encode_stream_);
+        context.encode(VisionItemView{patches, &control}, output, backing, item_plan, &*weights_);
+    }
     result_bytes_ = output.bytes();
     if (result_bytes_ > result_.bytes().size()) {
         throw std::logic_error("Vision item embeddings exceed the pinned result slot");
@@ -459,7 +535,7 @@ bool VisionOverlaySession::submit_item(std::span<const std::uint16_t> patches,
     // Only a KV-funded window may stay open across unit boundaries: a weight-tail window unmaps
     // Text weights, which would stop every other lane.
     std::optional<VisionWindow> borrowed =
-        broker_.try_acquire_kv(staging_align(layout_.staging_bytes) + plan.capacity_bytes);
+        broker_.try_acquire_kv(vision_window_bytes(layout(control), plan));
     if (!borrowed) { return false; }
     window_start_ = Clock::now();
     try {
@@ -495,6 +571,7 @@ void VisionOverlaySession::close_window() {
     stats_.staged_bytes += weights_->uploaded_bytes();
     weights_.reset();
     window_parameters_.reset();
+    window_audio_.reset();
     const bool exclusive       = window_.tier() == VisionWindow::Tier::WeightTail;
     const double open_seconds  = window_.open_seconds();
     const std::size_t borrowed = window_.borrowed_bytes();
@@ -518,7 +595,7 @@ VisionOverlaySession::encode_item(std::span<const std::uint16_t> patches,
     if (pending_) { throw std::logic_error("a Vision item is already in flight"); }
     const VisionWorkspacePlan plan = item_plan(control);
     window_start_                  = Clock::now();
-    VisionWindow window = broker_.acquire(staging_align(layout_.staging_bytes) + plan.capacity_bytes);
+    VisionWindow window = broker_.acquire(vision_window_bytes(layout(control), plan));
     try {
         begin(std::move(window), patches, control, plan);
     } catch (...) {

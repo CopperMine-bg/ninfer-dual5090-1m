@@ -66,12 +66,13 @@ AttentionConfig attention(const Json& value) {
 }
 
 RopeConfig rope(const Json& value, std::uint32_t head_dim) {
-    require_members(value, {"rope_theta", "partial_rotary_factor", "mrope_section"}, {},
-                    "text RoPE");
+    require_members(value, {"rope_theta", "partial_rotary_factor", "mrope_section"},
+                    {"yarn_factor"}, "text RoPE");
     RopeConfig out;
     out.rope_theta            = positive_float(value, "rope_theta");
     out.partial_rotary_factor = positive_float(value, "partial_rotary_factor");
     if (out.partial_rotary_factor > 1) { throw ArtifactError("partial_rotary_factor exceeds one"); }
+    if (value.contains("yarn_factor")) { out.yarn_factor = positive_float(value, "yarn_factor"); }
     out.rotary_dim = static_cast<std::uint32_t>(double(head_dim) * out.partial_rotary_factor);
     if (!out.rotary_dim || out.rotary_dim % 2) {
         throw ArtifactError("rotary dimension must be positive and even");
@@ -287,30 +288,60 @@ void apply_loop(TextConfig& text, const Json& value, const LoopDepthOptions& opt
     text.loop = std::move(loop);
 }
 
-VisionConfig vision(const Json& value) {
+// The fields of MiniCPM-o's SigLIP tower beside the shared ones; what its image processor needs is
+// in preprocessor_config.json, so the slicing fields are not read here.
+void minicpm_vision(const Json& value, VisionConfig& out) {
     require_members(value,
                     {"model_type", "depth", "hidden_size", "intermediate_size", "num_heads",
-                     "patch_size", "temporal_patch_size", "spatial_merge_size",
-                     "num_position_embeddings"},
-                    {"direct_format"}, "vision config");
-    if (value.at("model_type") != "qwen3_5_vision" &&
-        value.at("model_type") != "qwen3_5_moe_vision") {
-        throw ArtifactError("unknown Vision model_type");
+                     "patch_size", "spatial_merge_size", "num_position_embeddings",
+                     "insert_layer_id", "window_kernel_size", "window_intermediate_size",
+                     "padded_patch_width"},
+                    {"direct_format", "scale_resolution", "max_slice_nums", "use_image_id"},
+                    "vision config");
+    out.positions           = VisionPositions::Nearest;
+    out.temporal_patch_size = 1;
+    out.padded_patch_width  = dimension(value, "padded_patch_width");
+    out.window_merger       = VisionWindowMerger{
+              .after_layer       = integer(value.at("insert_layer_id"), "insert_layer_id", false),
+              .intermediate_size = dimension(value, "window_intermediate_size")};
+    if (out.window_merger->after_layer >= dimension(value, "depth") ||
+        dimension(value, "window_kernel_size") != 2) {
+        throw ArtifactError("invalid Vision window merger");
     }
+}
+
+// The format of a tower's norms, biases and tables.
+QType direct_format(const Json& value, const std::string& tower) {
+    if (!value.contains("direct_format") || value.at("direct_format") == "bf16") {
+        return QType::BF16;
+    }
+    if (value.at("direct_format") == "fp32") { return QType::FP32; }
+    throw ArtifactError(tower + " direct_format must be bf16 or fp32");
+}
+
+VisionConfig vision(const Json& value) {
     VisionConfig out;
-    if (value.contains("direct_format")) {
-        if (value.at("direct_format") == "fp32") {
-            out.direct_format = QType::FP32;
-        } else if (value.at("direct_format") != "bf16") {
-            throw ArtifactError("Vision direct_format must be bf16 or fp32");
+    if (value.is_object() && value.contains("model_type") &&
+        value.at("model_type") == "minicpmv4_7_vision") {
+        minicpm_vision(value, out);
+    } else {
+        require_members(value,
+                        {"model_type", "depth", "hidden_size", "intermediate_size", "num_heads",
+                         "patch_size", "temporal_patch_size", "spatial_merge_size",
+                         "num_position_embeddings"},
+                        {"direct_format"}, "vision config");
+        if (value.at("model_type") != "qwen3_5_vision" &&
+            value.at("model_type") != "qwen3_5_moe_vision") {
+            throw ArtifactError("unknown Vision model_type");
         }
+        out.temporal_patch_size = dimension(value, "temporal_patch_size");
     }
+    out.direct_format           = direct_format(value, "Vision");
     out.depth                   = dimension(value, "depth");
     out.hidden_size             = dimension(value, "hidden_size");
     out.intermediate_size       = dimension(value, "intermediate_size");
     out.num_heads               = dimension(value, "num_heads");
     out.patch_size              = dimension(value, "patch_size");
-    out.temporal_patch_size     = dimension(value, "temporal_patch_size");
     out.spatial_merge_size      = dimension(value, "spatial_merge_size");
     out.num_position_embeddings = dimension(value, "num_position_embeddings");
     out.position_grid_side =
@@ -320,8 +351,48 @@ VisionConfig vision(const Json& value) {
             out.num_position_embeddings) {
         throw ArtifactError("invalid Vision head or square position geometry");
     }
+    if (out.padded_patch_width != 0 &&
+        out.padded_patch_width < std::uint64_t{3} * out.patch_size * out.patch_size) {
+        throw ArtifactError("Vision padded_patch_width is narrower than a patch");
+    }
     (void)out.patch_width();
     (void)out.merger_width();
+    return out;
+}
+
+whisper::Config audio(const Json& value, const TextConfig& target) {
+    require_members(value,
+                    {"model_type", "num_mel_bins", "d_model", "encoder_layers",
+                     "encoder_attention_heads", "encoder_ffn_dim", "max_source_positions",
+                     "output_hidden_size", "audio_pool_step", "chunk_frames", "layer_norm_eps"},
+                    {"audio_chunk_length", "stream_input", "direct_format"}, "audio config");
+    if (value.at("model_type") != "whisper_audio") {
+        throw ArtifactError("unknown audio model_type");
+    }
+    whisper::Config out;
+    out.mel_bins          = dimension(value, "num_mel_bins");
+    out.hidden_size       = dimension(value, "d_model");
+    out.num_layers        = dimension(value, "encoder_layers");
+    out.num_heads         = dimension(value, "encoder_attention_heads");
+    out.intermediate_size = dimension(value, "encoder_ffn_dim");
+    out.num_positions     = dimension(value, "max_source_positions");
+    out.output_hidden     = dimension(value, "output_hidden_size");
+    out.pool              = dimension(value, "audio_pool_step");
+    out.norm_epsilon      = positive_float(value, "layer_norm_eps");
+    // Zero: every frame of a window sees every other.
+    const auto block = integer(value.at("chunk_frames"), "audio chunk_frames", false);
+    out.block_frames = block == 0 ? out.num_positions : block;
+    out.direct_format = direct_format(value, "audio");
+    if (out.output_hidden != target.hidden_size) {
+        throw ArtifactError("the audio tower projects to another width than the text model's");
+    }
+    if (out.hidden_size != 64 * std::uint64_t{out.num_heads} ||
+        (out.num_heads != 12 && out.num_heads != 16)) {
+        throw ArtifactError("the audio tower needs 12 or 16 heads of 64 values");
+    }
+    if (out.num_positions % out.pool != 0 || out.block_frames % out.pool != 0) {
+        throw ArtifactError("the audio tower's windows and blocks must be whole prompt positions");
+    }
     return out;
 }
 
@@ -501,6 +572,7 @@ TextConfig tensor_parallel_share(const TextConfig& text, const TensorShare& shar
 }
 
 std::uint64_t VisionConfig::patch_width() const {
+    if (padded_patch_width != 0) { return padded_patch_width; }
     return artifact::checked_mul(artifact::checked_mul(3, temporal_patch_size, "patch channels"),
                                  std::uint64_t(patch_size) * patch_size, "patch width");
 }
@@ -517,7 +589,7 @@ Config parse_config(const artifact::Directory& directory, const LoadOptions& opt
             throw ArtifactError("unknown loading purpose");
         }
         if (options.purpose == EnginePurpose::CausalScoring &&
-            (options.vision || options.speculative != SpeculativeBackend::None)) {
+            (options.media() || options.speculative != SpeculativeBackend::None)) {
             throw ArtifactError("CausalScoring loads the Text backbone only");
         }
         if (options.speculative != SpeculativeBackend::None &&
@@ -547,6 +619,12 @@ Config parse_config(const artifact::Directory& directory, const LoadOptions& opt
                                 "adapter, and this artifact has none");
         }
         if (options.vision) { out.vision = vision(companion(directory, "vision").config); }
+        if (options.audio) {
+            if (!directory.components.contains("audio")) {
+                throw ArtifactError("--audio: this artifact has no audio tower");
+            }
+            out.audio = audio(companion(directory, "audio").config, out.text);
+        }
         if (out.mtp) {
             const auto& config = companion(directory, "mtp").config;
             require_members(config, {"architectures"}, {"hidden_input"}, "MTP config");

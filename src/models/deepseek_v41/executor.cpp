@@ -16,7 +16,7 @@
 #include "core/cpu_spin_pool.h"
 #include "core/host_copy.h"
 #include "core/prompt_span.h"
-#include "models/deepseek_v41/cpu_experts.h"
+#include "models/cpu_experts.h"
 #include "models/deepseek_v41/first_token_experts.h"
 #include "models/deepseek_v41/kernels.h"
 #include "models/deepseek_v41/vision.h"
@@ -268,6 +268,7 @@ struct LayerPlan : models::ExpertBankFormats {
 };
 
 struct GraphEntry {
+    bool eager = false;
     DecodeGraphDefinition definition;
     DecodeGraphExecutable executable;
     bool warmed = false; // ran once eagerly, so every kernel is loaded before the capture
@@ -502,6 +503,14 @@ struct Executor::Impl {
     std::array<EngramSet, 2> engram_sets;
     int engram_set = 0;
     DeviceBuffer d_engram;
+    // A pausing prompt call's own d_tokens, d_positions, d_engram and drafter taps
+    // (ExecutorOptions::interleave_prompts), which trade places with those while the call runs
+    // (swap_paused_rows()): the work between its blocks writes the others, and CUDA graphs read
+    // them where they were at the capture.
+    struct {
+        DeviceBuffer tokens, positions, engram, taps;
+    } paused;
+    LayerPace pace;
     std::size_t engram_row_bytes = 0; // of the table's rows
     std::vector<std::uint64_t> engram_scratch;
     // The read-ahead: a batch in the reader (pending) or read (ready) for the prompt call of
@@ -650,6 +659,11 @@ struct Executor::Impl {
         growing = !model.expert_banks().empty() && rank0_has_experts &&
                   !options.expert_cache_bytes && !options.kv_page_budget_bytes &&
                   vmm::granularity(device_id) != 0;
+        if (options.interleave_prompts && !growing) {
+            throw std::invalid_argument(
+                "deepseek_v41 executor: paused prompt calls need host or disk experts beside an "
+                "elastic expert cache, on a device with virtual memory management");
+        }
         hidden      = int(config.hidden_size);
         streams     = int(config.hc_mult);
         heads       = int(config.num_attention_heads);
@@ -863,7 +877,10 @@ struct Executor::Impl {
             layers.push_back(std::move(p));
         }
         plan_prefill_tail();
-        if (model.dspark()) { plan_drafter(ring_bytes, branch_bytes); }
+        if (model.dspark()) {
+            plan_drafter(ring_bytes, branch_bytes);
+            if (options.interleave_prompts) { paused.taps = DeviceBuffer(drafter->taps.bytes); }
+        }
         staging = DeviceBuffer(std::size_t(prefill_ring) * kernels::kWindowRowBytes);
         staging.fill(0);
         kv_bytes += staging.bytes;
@@ -900,11 +917,20 @@ struct Executor::Impl {
         }
         kv_backed = kv_fixed;
         decode_splits = std::clamp(2 * sms / (heads / 16), 1, 40);
-        span_tokens = plan_span();
+        span_tokens = plan_span(options.interleave_prompts);
+        if (options.interleave_prompts && !options.pauses_may_narrow &&
+            plan_span(false) > span_tokens) {
+            throw InsufficientMemory("DeepSeek-V4.1: the memory for the pauses of a prompt step "
+                                     "would narrow it");
+        }
         const std::size_t rows = staging_rows();
         d_tokens    = DeviceBuffer(rows * 4);
         d_positions = DeviceBuffer(rows * 4);
         d_sequences = DeviceBuffer(rows * 4);
+        if (options.interleave_prompts) {
+            paused.tokens    = DeviceBuffer(rows * 4);
+            paused.positions = DeviceBuffer(rows * 4);
+        }
         directions.init(options.directions.get(), options.sequences);
         // A split selection's counters (index_block), zero between its kernels.
         d_select_done = DeviceBuffer(std::size_t(std::max(sms, 1)) * 4);
@@ -923,11 +949,17 @@ struct Executor::Impl {
                 engram_sets[i].copied = std::make_unique<CudaCompletionEvent>(device);
             }
             d_engram = DeviceBuffer(engram_rows * engram_row_bytes);
+            if (options.interleave_prompts) {
+                paused.engram = DeviceBuffer(engram_rows * engram_row_bytes);
+            }
             engram_scratch.resize(engram_rows);
         }
         if (max_patches() > 0) { plan_vision(rows); }
         if (options.first_token_expert_guard) { plan_route_guard(); }
-        span_borrow_bytes = growing && span_tokens != 0 ? span_buffers(span_tokens) : 0;
+        // A pausing call borrows its rows' memory whatever its width.
+        const std::uint32_t lent =
+            options.interleave_prompts ? std::max(span_tokens, options.prefill_chunk) : span_tokens;
+        span_borrow_bytes = growing && lent != 0 ? span_buffers(lent) : 0;
         workspace_bytes   = plan_workspace(growing ? 0 : span_tokens);
         if (tower) { workspace_bytes = std::max(workspace_bytes, tower->workspace_bytes()); }
         {
@@ -992,6 +1024,7 @@ struct Executor::Impl {
                            {&shape, 1}, 1, static_cast<std::int32_t>(o.draft_tokens * o.draft_rows)) +
                        kAlign;
         o.cuda_graphs = options.cuda_graphs;
+        o.allow_eager_on_oom = options.allow_eager_on_oom;
         return o;
     }
 
@@ -1966,6 +1999,7 @@ struct Executor::Impl {
         transport.keep_free_bytes = launch_reserve() + (growing ? kKvHeadroom : 0);
         transport.elastic         = growing;
         transport.disk            = options.expert_disk;
+        transport.map             = options.expert_map;
         transport.device_waits    = options.cuda_graphs;
         const float dma_share     = options.expert_dma_share.value_or(0.0F);
         if (!(dma_share >= 0 && dma_share <= 1) || options.expert_cpu_threads > 256) {
@@ -1976,13 +2010,24 @@ struct Executor::Impl {
         // pools dividing the threads of shared_pool_threads(); a rank
         // past them copies all its misses. Disk experts need the same read for CPU compute as for
         // copying. Only split them at an explicit share.
+        const CpuExpertShape shape{hidden, width, int(config.top_k_experts)};
         std::vector<CpuExpertLayer> cpu_layers;
+        StqCpuBases cpu_bases;
         bool computes = false;
-        for (const auto& b : model.expert_banks()) {
-            cpu_layers.push_back({b.gate_up_type, b.down_type, std::int64_t(b.gate_up_row_bytes),
-                                  std::int64_t(b.down_row_bytes), b.split, b.up_type,
-                                  std::int64_t(b.up_row_bytes)});
-            computes = computes || CpuExperts::computes(cpu_layers.back(), hidden, width);
+        for (std::size_t l = 0; l < model.expert_banks().size(); ++l) {
+            const auto& bank = model.expert_banks()[l];
+            auto& layer      = cpu_layers.emplace_back(bank);
+            const auto plan  = std::ranges::find(layers, int(l), &LayerPlan::delivery_layer);
+            if (plan != layers.end() && plan->stq_experts()) {
+                // The bases of a device that serves experts: the first may serve none.
+                const auto serving = std::ranges::find_if(plan->stq_banks, [&](const auto& own) {
+                    return own.decodes(hidden, width, 1, plan->top_k);
+                });
+                if (serving != plan->stq_banks.end()) {
+                    layer.stq = cpu_bases.experts(bank, *serving, hidden, width);
+                }
+            }
+            computes = computes || CpuExperts::computes(layer, shape);
         }
         const bool cpu_share =
             computes && (options.expert_dma_share
@@ -1995,19 +2040,22 @@ struct Executor::Impl {
         const std::vector<std::uint32_t> cpu_threads =
             pools > 1 ? shared_pool_threads(pools, options.expert_cpu_threads)
                       : std::vector<std::uint32_t>{options.expert_cpu_threads};
+        // `begin` to `end`: the experts that the delivery serves.
         const auto give_cpu = [&](ExpertDeliveryOptions& to, std::unique_ptr<CpuExperts>& cpu,
-                                  std::uint32_t pool) {
+                                  std::uint32_t pool, std::uint32_t begin, std::uint32_t end) {
             if (pools > 1 && cpu_threads[pool] == 0) { return; }
-            cpu = std::make_unique<CpuExperts>(cpu_layers, hidden, width,
-                                               int(config.top_k_experts), config.swiglu_limit);
-            to.cpu.products      = cpu.get();
-            to.cpu.input_bytes   = cpu->input_bytes();
-            to.cpu.product_bytes = cpu->product_bytes();
-            to.cpu.share         = 1.0 - double(dma_share);
-            to.cpu.balance       = !options.expert_dma_share;
-            to.cpu.threads       = cpu_threads[pool];
-            to.cpu.first_core    = std::accumulate(cpu_threads.begin(),
-                                                   cpu_threads.begin() + std::ptrdiff_t(pool), 0U);
+            std::vector<CpuExpertLayer> own;
+            for (const auto& layer : cpu_layers) { own.push_back(layer.part(begin, end)); }
+            cpu = std::make_unique<CpuExperts>(
+                std::move(own), shape,
+                CpuExpertActivation{
+                    .formula = {.kind  = ops::StqActivation::Kind::ClampedSwigluBf16,
+                                .limit = config.swiglu_limit},
+                    .token_scales     = true,
+                    .stq_token_scales = true});
+            cpu->serve(to.cpu, options.expert_dma_share, cpu_threads[pool]);
+            to.cpu.first_core = std::accumulate(cpu_threads.begin(),
+                                                cpu_threads.begin() + std::ptrdiff_t(pool), 0U);
         };
         if (root) {
             std::vector<ExpertDeliveryLayer> sources = delivery_sources(first, last);
@@ -2036,7 +2084,7 @@ struct Executor::Impl {
                         "allocation; lower --max-concurrency or --max-context");
                 }
             }
-            if (cpu_share) { give_cpu(transport, cpu_experts, 0); }
+            if (cpu_share) { give_cpu(transport, cpu_experts, 0, first, last); }
             transport.residents = expert_residents(model.storage_stats().device_bytes(0));
             delivery = std::make_unique<ExpertDelivery>(device.rank(0), model.expert_files(),
                                                         std::move(sources), transport);
@@ -2063,13 +2111,15 @@ struct Executor::Impl {
             // cache gives memory back only to a prompt chunk's workspace (lend_peers()).
             peer.elastic         = expert_peers[r].elastic;
             peer.disk            = options.expert_disk;
+            peer.map             = options.expert_map;
             peer.device_waits    = options.cuda_graphs;
             // The delivery serves the calls on the rank's expert-parallel stream.
             RankContext rank         = device.rank(r);
             rank.stream              = expert_peers[r].stream;
             peer.residents           = expert_residents(model.storage_stats().device_bytes(r));
             if (cpu_share) {
-                give_cpu(peer, expert_peers[r].cpu, (root ? 1U : 0U) + std::uint32_t(r - 1));
+                give_cpu(peer, expert_peers[r].cpu, (root ? 1U : 0U) + std::uint32_t(r - 1), begin,
+                         end);
             }
             expert_peers[r].delivery = std::make_unique<ExpertDelivery>(
                 rank, model.expert_files(), delivery_sources(begin, end), peer);
@@ -2485,22 +2535,25 @@ struct Executor::Impl {
         return std::max<std::size_t>(std::max(options.prefill_chunk, span_tokens), options.sequences);
     }
 
-    // The shortest span: two chunks. Contexts that share their room leave it that much.
+    // The shortest call that borrows its rows' memory: a span of two chunks, or without spans a
+    // pausing chunk. Contexts that share their room leave it that much.
     [[nodiscard]] std::uint32_t least_span() const {
-        return std::min(span_tokens, 2 * options.prefill_chunk);
+        return span_tokens == 0 ? options.prefill_chunk
+                                : std::min(span_tokens, 2 * options.prefill_chunk);
     }
 
     // The tokens of a prompt span (0: spans off): with host or disk experts, the most chunks
     // (kSpanChunks, 4 or 2, within max_context) whose span buffers (in rank 0's workspace, or
     // borrowed from its elastic cache for each span) and staging fit the device beside two
     // whole-layer banks and save more copies than they cost (core/prompt_span.h).
-    [[nodiscard]] std::uint32_t plan_span() const {
+    [[nodiscard]] std::uint32_t plan_span(bool pauses) const {
         const auto& banks = model.expert_banks();
         if (banks.empty()) { return 0; }
         const bool empty_root     = !expert_ranges.empty() && expert_ranges[0].second == 0;
         const std::uint64_t chunk = plan_workspace(0), bank = empty_root ? 0 : bank_bytes();
         std::size_t free = 0, total = 0;
         CUDA_CHECK(cudaMemGetInfo(&free, &total));
+        if (!pauses) { free += paused.taps.bytes; }
         const std::uint64_t fixed =
             chunk + launch_reserve() + (growing ? kKvHeadroom : 0) + 2 * bank +
             (empty_root ? growable()
@@ -2512,8 +2565,9 @@ struct Executor::Impl {
         // The staging of a span's tokens stays allocated: it must fit beside whole contexts too.
         const std::uint64_t whole = chunk + launch_reserve() + growable() + bank +
                                     delivery_metadata() + options.expert_cache_bytes.value_or(0);
-        const std::uint64_t row  = 12 + (options.engram_table ? std::uint64_t(hasher.rows_per_token()) *
-                                                                    engram_row_bytes : 0);
+        const std::uint64_t input =
+            8 + (options.engram_table ? std::uint64_t(hasher.rows_per_token()) * engram_row_bytes : 0);
+        const std::uint64_t row = 4 + input * (pauses ? 2 : 1);
         for (std::uint32_t chunks = kSpanChunks; chunks >= 2; chunks /= 2) {
             const auto tokens = std::uint32_t(std::min<std::uint64_t>(
                 options.max_context, std::uint64_t(chunks) * options.prefill_chunk));
@@ -2746,6 +2800,19 @@ struct Executor::Impl {
         }
     }
 
+    // The bytes back() would map for `sequence`'s positions below `end`.
+    [[nodiscard]] std::size_t back_bytes(std::uint32_t sequence, std::uint32_t end) const {
+        if (!growing || pages) { return 0; }
+        if (sequence >= options.sequences) {
+            throw std::out_of_range("deepseek_v41 back_bytes: invalid sequence");
+        }
+        if (end > options.max_context) { return SIZE_MAX; }
+        const auto upto = std::uint32_t(std::min<std::size_t>(round_up(end, 256), options.max_context));
+        std::size_t need = 0;
+        for (const KvArea* area : sequence_areas) { need += missing(*area, sequence, upto); }
+        return need;
+    }
+
     // Before a call that writes or reads `sequence`'s positions below `end`: its compressed rows
     // are backed up to the 256-position tile that holds `end`, the expert cache giving memory back
     // when the device keeps less than launch_reserve() beside them. Outside capture.
@@ -2760,8 +2827,7 @@ struct Executor::Impl {
         }
         if (!growing) { return; }
         const auto upto = std::uint32_t(std::min<std::size_t>(round_up(end, 256), options.max_context));
-        std::size_t need = 0;
-        for (const KvArea* area : sequence_areas) { need += missing(*area, sequence, upto); }
+        const std::size_t need = back_bytes(sequence, upto);
         const auto apply = [&] {
             bool ok = true;
             for (KvArea* area : sequence_areas) { ok = ok && extend(*area, sequence, upto); }
@@ -4073,16 +4139,16 @@ struct Executor::Impl {
         }
         // A decode or verification call may leave misses to this rank's CPU share, which reads
         // the quantized activation, the route weights and the guard's factors.
-        const bool to_cpu = cpu != nullptr && vector && t <= CpuExperts::kMaxTokens;
+        const bool to_cpu =
+            cpu != nullptr && (vector || decodes) && t <= CpuExperts::kMaxTokens;
+        ops::StqExpertInput stq_x;
+        if (decodes) { stq_x = p.stq_banks.at(rank).input(xb, t, hidden, space, on); }
         std::optional<ExpertDelivery::Call> call;
         if (!from.fully_resident()) {
-            const std::array<ExpertDelivery::Input, 3> inputs{
-                ExpertDelivery::Input{xq, to_cpu ? cpu->activation_bytes(t) : 0},
-                ExpertDelivery::Input{weights, to_cpu ? cpu->weight_bytes(t) : 0},
-                ExpertDelivery::Input{scale, to_cpu ? CpuExperts::scale_bytes(t) : 0}};
-            call = from.begin(std::size_t(p.delivery_layer), mine, std::uint32_t(pairs), on,
-                              to_cpu ? std::span<const ExpertDelivery::Input>(inputs)
-                                     : std::span<const ExpertDelivery::Input>());
+            const auto layer = std::size_t(p.delivery_layer);
+            std::vector<ExpertDelivery::Input> inputs;
+            if (to_cpu) { inputs = cpu->inputs(layer, t, {xq, stq_x, weights, scale}); }
+            call = from.begin(layer, mine, std::uint32_t(pairs), on, inputs);
         }
         const auto* tables = from.tables(std::size_t(p.delivery_layer));
         const auto [gate_up_aligned, down_aligned] = delivered_aligned16(p, from);
@@ -4092,11 +4158,14 @@ struct Executor::Impl {
             const auto arrive = [&] {
                 if (call) { from.await(on); }
             };
-            p.stq_banks.at(rank).decode(stq_decode_call(p, tables, n, t, scale), xb,
+            p.stq_banks.at(rank).decode(stq_decode_call(p, tables, n, t, scale), stq_x,
                                         {.ids         = call ? call->cached_ids : mine,
                                          .missing_ids = call ? call->missing_ids : nullptr,
                                          .arrive      = arrive},
                                         {.fixed = fixed, .weights = weights}, space, on);
+            if (call && call->cpu != nullptr) {
+                kernels::add_fixed(fixed, call->products, call->cpu, std::int64_t(t) * hidden, on);
+            }
             return;
         }
         const int max_active = std::max(1, std::min(pairs, n));
@@ -4312,19 +4381,18 @@ struct Executor::Impl {
                     : gguf::moe_sort_routes(ids, pairs, e, routing_space, stream);
         // A decode or verification call may leave misses to the CPU, which reads the quantized
         // activation, the route weights and the guard's factors.
-        const bool cpu = cpu_experts && vector && t <= CpuExperts::kMaxTokens;
+        const bool cpu = cpu_experts && (vector || decodes) && t <= CpuExperts::kMaxTokens;
+        ops::StqExpertInput stq_x;
+        if (decodes) { stq_x = p.stq_banks.at(0).input(xb, t, hidden, *workspace, stream); }
         // The shared expert reads the routed experts' activation where its own products would
         // quantize x the same way: up to 8 tokens.
         const void* narrow_xq = t <= gguf::kMaxVectorColumns ? xq : nullptr;
         std::optional<ExpertDelivery::Call> call;
         if (p.delivery_layer >= 0) {
-            const std::array<ExpertDelivery::Input, 3> inputs{
-                ExpertDelivery::Input{xq, cpu ? cpu_experts->activation_bytes(t) : 0},
-                ExpertDelivery::Input{weights, cpu ? cpu_experts->weight_bytes(t) : 0},
-                ExpertDelivery::Input{scale, cpu ? CpuExperts::scale_bytes(t) : 0}};
-            call = delivery->begin(std::size_t(p.delivery_layer), ids, std::uint32_t(pairs), stream,
-                                   cpu ? std::span<const ExpertDelivery::Input>(inputs)
-                                       : std::span<const ExpertDelivery::Input>());
+            const auto layer = std::size_t(p.delivery_layer);
+            std::vector<ExpertDelivery::Input> inputs;
+            if (cpu) { inputs = cpu_experts->inputs(layer, t, {xq, stq_x, weights, scale}); }
+            call = delivery->begin(layer, ids, std::uint32_t(pairs), stream, inputs);
         }
         const auto* tables = p.delivery_layer >= 0 ? delivery->tables(std::size_t(p.delivery_layer))
                                                    : static_cast<const void* const*>(p.tables.p);
@@ -4338,19 +4406,22 @@ struct Executor::Impl {
         combine.tokens = t;
         combine.hidden = hidden;
         if (decodes) {
-            auto* rows        = alloc<float>(std::size_t(pairs) * hidden);
+            // The exact fixed-point sum of the vector kernels' calls, to which the CPU's pairs add.
+            auto* sums        = alloc<unsigned long long>(std::size_t(t) * hidden);
             const auto arrive = [&] {
                 shared(xq);
                 if (call) { delivery->await(stream); }
             };
-            p.stq_banks.at(0).decode(stq_decode_call(p, tables, e, t, scale), xb,
+            p.stq_banks.at(0).decode(stq_decode_call(p, tables, e, t, scale), stq_x,
                                      {.ids         = call ? call->cached_ids : ids,
                                       .missing_ids = call ? call->missing_ids : nullptr,
                                       .arrive      = arrive},
-                                     {.rows = rows}, *workspace, stream);
-            combine.rows    = rows;
-            combine.weights = weights;
-            combine.top_k   = k;
+                                     {.fixed = sums, .weights = weights}, *workspace, stream);
+            if (call && call->cpu != nullptr) {
+                kernels::add_fixed(sums, call->products, call->cpu, std::int64_t(t) * hidden,
+                                   stream);
+            }
+            combine.fixed = sums;
             kernels::moe_combine(combine, stream);
             return;
         }
@@ -4942,6 +5013,27 @@ struct Executor::Impl {
         }
     };
 
+    void swap_paused_rows() noexcept {
+        std::swap(d_tokens, paused.tokens);
+        std::swap(d_positions, paused.positions);
+        std::swap(d_engram, paused.engram);
+        if (drafter) { std::swap(drafter->taps, paused.taps); }
+    }
+
+    // Trades the rows of a pausing call (Impl::paused) while it lives; `on` false: nothing.
+    struct PausedRows {
+        Impl& impl;
+        bool on;
+        PausedRows(Impl& impl, bool on) : impl(impl), on(on) {
+            if (on) { impl.swap_paused_rows(); }
+        }
+        ~PausedRows() {
+            if (on) { impl.swap_paused_rows(); }
+        }
+        PausedRows(const PausedRows&)            = delete;
+        PausedRows& operator=(const PausedRows&) = delete;
+    };
+
     // Checks a step's images against its t rows and stages their flags.
     void stage_images(std::span<const ImageRows> images, int t) {
         if (images.empty()) { return; }
@@ -4998,10 +5090,14 @@ struct Executor::Impl {
     void forward(std::uint32_t sequence, std::span<const std::int32_t> tokens,
                  std::uint32_t logit_rows, std::uint32_t logit_column = 0,
                  std::span<const ImageRows> images = {}, std::uint32_t state_at = 0,
-                 NextPromptCall next = {}) {
+                 NextPromptCall next = {}, PromptPauses pauses = {}) {
         const int t = int(tokens.size());
-        if (std::uint32_t(t) > options.prefill_chunk && logit_column == 0) {
-            forward_span(sequence, tokens, logit_rows, images, state_at, next);
+        if (pauses && (!options.interleave_prompts || span_borrow_bytes == 0 || !images.empty() ||
+                       tokens.size() < Executor::kLendTokens)) {
+            pauses = {};
+        }
+        if ((std::uint32_t(t) > options.prefill_chunk || pauses) && logit_column == 0) {
+            forward_span(sequence, tokens, logit_rows, images, state_at, next, {}, pauses);
             return;
         }
         if (sequence >= options.sequences || t <= 0 || std::uint32_t(t) > options.prefill_chunk ||
@@ -5053,13 +5149,19 @@ struct Executor::Impl {
     // blocks in memory borrowed from an elastic expert cache (borrow_span), else in the workspace;
     // each chunk's arithmetic is forward()'s, and the logits are the span's last rows.
     // `score` reads the logits of the span's rows instead, and every row runs its decoder blocks.
+    //
+    // With `pauses` a call of any width runs so in borrowed memory, and after every block but the
+    // last the other sequences' work runs: everything the rest of the call reads is in that memory,
+    // in the sequence's own caches or in the call's own staged rows (PausedRows), and the workspace
+    // holds only a block's temporaries.
     void forward_span(std::uint32_t sequence, std::span<const std::int32_t> tokens,
                       std::uint32_t logit_rows, std::span<const ImageRows> images = {},
                       std::uint32_t state_at = 0, NextPromptCall next = {},
-                      const ScoreRows& score = {}) {
+                      const ScoreRows& score = {}, const PromptPauses& pauses = {}) {
         const int n = int(tokens.size());
         const int c = int(score.chunk(options.prefill_chunk, kMaxLogitRows));
-        if (sequence >= options.sequences || std::uint32_t(n) > span_tokens ||
+        if (sequence >= options.sequences || n <= 0 ||
+            std::uint32_t(n) > (pauses ? std::max(span_tokens, options.prefill_chunk) : span_tokens) ||
             logit_rows > std::min<std::uint32_t>(n, kMaxLogitRows)) {
             throw std::invalid_argument("deepseek_v41 forward: invalid prompt span");
         }
@@ -5071,7 +5173,14 @@ struct Executor::Impl {
         GrowableRegion borrowed;
         Loans loans{*this, &borrowed};
         if (span_borrow_bytes != 0) {
-            borrowed = borrow_span(*delivery, span_buffers(std::size_t(n)), launch_reserve());
+            const std::size_t bytes = span_buffers(std::size_t(n));
+            borrowed = pauses ? borrow_paused_span(*delivery, bytes, launch_reserve(), kKvHeadroom)
+                              : borrow_span(*delivery, bytes, launch_reserve());
+            if (!borrowed && pauses && std::uint32_t(n) <= options.prefill_chunk) {
+                // A chunk that the cache cannot lend its rows' memory runs in the workspace.
+                forward(sequence, tokens, logit_rows, 0, images, state_at, next);
+                return;
+            }
             if (!borrowed) {
                 // The cache cannot lend the span's buffers now: its halves (whole chunks) as spans
                 // whose buffers it may lend, down to chunk by chunk.
@@ -5089,11 +5198,12 @@ struct Executor::Impl {
                 const auto first_images = slice_images(images, 0, std::size_t(half));
                 const auto last_images  = slice_images(images, std::size_t(half), std::size_t(n));
                 const auto last_flags   = image_flags(last_images, std::size_t(n - half));
+                const double part       = double(half) / double(n);
                 forward(sequence, tokens.first(std::size_t(half)), 0, 0, first_images,
                         state_at != 0 ? state_at : first + std::uint32_t(n),
-                        {tokens.subspan(std::size_t(half)), last_flags});
+                        {tokens.subspan(std::size_t(half)), last_flags}, pauses.of(part));
                 forward(sequence, tokens.subspan(std::size_t(half)), logit_rows, 0, last_images,
-                        state_at, next);
+                        state_at, next, pauses.of(1.0 - part));
                 return;
             }
         }
@@ -5120,12 +5230,16 @@ struct Executor::Impl {
         };
         std::vector<std::int32_t> pos(n);
         for (int i = 0; i < n; ++i) { pos[i] = std::int32_t(first) + i; }
+        const PausedRows own_rows(*this, bool(pauses));
         StepImages kept{*this};
         stage(tokens, pos, {});
         stage_images(images, n);
         read_engram_rows(tokens, std::vector<std::uint32_t>(std::size_t(n), sequence), true, step_dead,
                          true);
-        read_ahead(sequence, first + std::uint32_t(n), next);
+        // A pausing call reads ahead after its last pause: the other sequences' calls wait for a
+        // batch in flight before they read their own rows.
+        const auto read_next = [&] { read_ahead(sequence, first + std::uint32_t(n), next); };
+        if (!pauses) { read_next(); }
         workspace->reset();
         auto scope = workspace->scope();
         auto* h    = static_cast<float*>(span_alloc(std::size_t(n) * streams * hidden * 4));
@@ -5155,7 +5269,22 @@ struct Executor::Impl {
         // The span's rows a DSpine drafter keeps.
         const int spine_row = spine_start(first, n, state_at);
         prompt_pass         = true;
+        // Between two blocks of a pausing call, the other sequences' work.
+        const auto pause = [&](double share) {
+            pace.passed(stream);
+            image_mask = nullptr;
+            row_tokens = nullptr;
+            {
+                const PausedRows others_rows(*this, true);
+                pauses.run(share);
+            }
+            prompt_pass = true;
+            workspace->reset();
+            mix_scratch = alloc<float>(kernels::hc_mix_scratch_floats(c, int(config.hc_mixes())));
+        };
         for (std::size_t v = 0; v < visits.size(); ++v) {
+            if (pauses && v > 0) { pause(1.0 / double(visits.size() - 1)); }
+            if (pauses && v + 1 == visits.size()) { read_next(); }
             const Visit& visit = visits[v];
             const auto l       = std::size_t(visit.layer);
             const LayerPlan& p = layers[l];
@@ -5521,14 +5650,23 @@ struct Executor::Impl {
             return;
         }
         GraphEntry& entry = graphs[key];
+        if (entry.eager) {
+            body();
+            return;
+        }
         if (!entry.warmed) {
             body();
             entry.warmed = true;
             return;
         }
         if (!entry.executable.ready()) {
-            entry.definition.capture(stream, [&] { body(); });
-            entry.executable.instantiate(entry.definition);
+            const auto capture = [&] { entry.definition.capture(stream, [&] { body(); }); };
+            if (!entry.executable.install(entry.definition, options.allow_eager_on_oom, capture)) {
+                entry.definition.reset();
+                entry.eager = true;
+                body();
+                return;
+            }
         }
         if (fast_exchange) { fast_exchange->check(); }
         if (delivery) { delivery->settle(); }
@@ -5958,12 +6096,12 @@ struct Executor::Impl {
     }
 
     void load_image(std::uint32_t sequence, const SequenceImage& image,
-                    std::span<std::byte* const> pages, std::size_t page_bytes) {
+                    std::span<std::byte* const> pages, std::size_t page_bytes, std::size_t first_page) {
         if (image.position > options.max_context) {
             throw std::invalid_argument("deepseek_v41 load_image: invalid image");
         }
         back(sequence, image.position);
-        copy_image(sequence, image.position, pages, page_bytes, false, false);
+        copy_image(sequence, image.position, pages, page_bytes, false, false, first_page);
         positions.at(sequence) = image.position;
         image_floors.loaded(sequence);
         histories.at(sequence) = image.history;
@@ -6141,9 +6279,9 @@ std::uint32_t Executor::take_image_floor(std::uint32_t sequence) {
 }
 
 void Executor::load_image(std::uint32_t sequence, const SequenceImage& image,
-                          std::span<std::byte* const> pages, std::size_t page_bytes) {
+                          std::span<std::byte* const> pages, std::size_t page_bytes, std::size_t first_page) {
     lora_keys_.at(sequence) = image.lora;
-    impl_->load_image(sequence, image, pages, page_bytes);
+    impl_->load_image(sequence, image, pages, page_bytes, first_page);
 }
 
 void Executor::reset(std::uint32_t sequence, bool keep_pages) {
@@ -6273,8 +6411,18 @@ std::uint32_t Executor::prompt_step() const noexcept { return impl_->prompt_step
 
 void Executor::forward(std::uint32_t sequence, std::span<const std::int32_t> tokens,
                        std::uint32_t logit_rows, std::span<const ImageRows> images,
-                       std::uint32_t state_at, NextPromptCall next) {
-    impl_->forward(sequence, tokens, logit_rows, 0, images, state_at, next);
+                       std::uint32_t state_at, NextPromptCall next, const Between* between) {
+    impl_->forward(sequence, tokens, logit_rows, 0, images, state_at, next, {between});
+}
+
+std::uint32_t Executor::kept_tokens() const noexcept { return impl_->options.prefill_chunk; }
+
+std::size_t Executor::back_bytes(std::uint32_t sequence, std::uint32_t end) const {
+    return impl_->back_bytes(sequence, end);
+}
+
+bool Executor::can_map(std::size_t bytes) const {
+    return loan_fits(bytes, impl_->launch_reserve());
 }
 
 void Executor::forward_pieces(std::span<const PromptPiece> pieces) { impl_->forward_pieces(pieces); }

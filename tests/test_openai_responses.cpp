@@ -337,7 +337,10 @@ int test_typed_items_and_cache_markers() {
                    {"content", Json::array({Json{
                                    {"type", "input_text"},
                                    {"text", "describe"},
-                                   {"prompt_cache_breakpoint", Json{{"mode", "explicit"}}}}})}}})}};
+                                   {"prompt_cache_breakpoint", Json{{"mode", "explicit"}}}},
+                                   Json{{"type", "input_audio"},
+                                        {"input_audio",
+                                         {{"data", "AAAA"}, {"format", "mp3"}}}}})}}})}};
 
     const OpenAIResponsesCreateRequest request =
         parse_openai_responses_create_request(body, limits());
@@ -357,6 +360,9 @@ int test_typed_items_and_cache_markers() {
                               ninfer::ImageDetail::Low &&
                           request.prompt.input_turns[1].content[2].kind == ContentKind::Video,
                       "typed multimodal tool output and explicit cache marker preserved");
+    failures += check(request.prompt.input_turns[3].content.size() == 2 &&
+                          request.prompt.input_turns[3].content[1].kind == ContentKind::Audio,
+                      "a message's sound");
     Json unknown_detail = body;
     unknown_detail["input"][2]["output"][1]["detail"] = "original";
     failures += check(api_error([&] {
@@ -820,7 +826,7 @@ int test_tools_and_effective_subset() {
     failures += check(
         ordered_prompt.options.tool_jsons.size() == 1 &&
             ordered_prompt.options.tool_jsons.front() ==
-                R"({"type":"function","function":{"name":"probe","parameters":{"type":"object","properties":{"zeta":{"type":"string"},"alpha":{"type":"integer"}}},"strict":false}})",
+                R"({"type":"function","function":{"name":"probe","parameters":{"type":"object","properties":{"zeta":{"type":"string"},"alpha":{"type":"integer"}}}}})",
         "OpenAI Responses changed tool-schema member order before PromptInput");
     return failures;
 }
@@ -1012,7 +1018,7 @@ int test_explicit_rejections() {
     Json value     = base;
     value["tools"] = Json::array({Json{{"type", "function"}, {"name", "f"}, {"strict", true}}});
     const auto strict = parse_openai_responses_create_request(value, limits());
-    failures += check(strict.prompt.generation.tools.at(0).strict,
+    failures += check(strict.prompt.generation.tools.at(0).strict == true,
                       "a strict function lost its strict flag");
     failures +=
         check(api_code([&] {

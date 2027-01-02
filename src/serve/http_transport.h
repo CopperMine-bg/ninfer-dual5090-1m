@@ -100,5 +100,7 @@ void prepare_sse_response(httplib::Response& response);
 void configure_http_server_socket(socket_t socket) noexcept;
 void set_owned_json_content(httplib::Response& response, std::string body,
                             std::shared_ptr<RequestLifetime> lifetime);
+void set_owned_content(httplib::Response& response, std::string body, const char* type,
+                       std::shared_ptr<RequestLifetime> lifetime);
 
 } // namespace ninfer::serve
