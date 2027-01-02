@@ -30,7 +30,9 @@ the Qwen3.5 frontend for tokenization, chat templates, output parsing and the se
   eight warps are the eight query heads of a KV head reading each key tile once, merged with the
   sinks in a second pass. The sliding blocks keep a ring of 768 positions per sequence in F16, the
   full-attention blocks every position, in F16 or in a quantized `--kv-dtype` format
-  ([below](#kv-cache)).
+  ([below](#kv-cache)). Full and sliding layers use the same fixed F16 prompt buffers in stream order.
+  The larger of the two spans determines their size. A full buffer that grows with the
+  context keeps separate storage because the window needs all its slots from the first chunk.
 - **Requests.** One to 64 concurrent sequences (`--max-concurrency`), prompt chunks of 2048
   tokens (1024 or 512 on a card without room for them), prefix reuse across turns and requests
   with host-memory images ([below](#prefix-reuse)), branched reads for
@@ -188,6 +190,12 @@ ninfer-serve models/flint-UD-Q4_K_XL-ninfer-v3.ninfer --model-id flint \
   --max-context 65536 --expert-residency host
 ```
 
+On one device with host or disk experts and `--max-concurrency` 2 or more, a prompt step pauses
+between its blocks, so that the other requests run there ([execution
+behavior](https://iamwavecut.github.io/ninfer-all/docs/scheduling.html#interleaving-a-long-prompt)).
+`--no-interleave-prompts` turns the pauses off. Runs with the DSpine drafter, sealed KV,
+`--expert-cache-mib` or `--kv-page-budget` read their steps without pauses.
+
 With its experts on the GPU the model needs 23.4 GiB of weights, 0.7 GiB of workspace and, per
 sequence, 28 KiB of F16 keys and values per token of context (its 14 full-attention blocks) beside
 53 MiB of sliding-window rings: about 25.5 GiB for one 32K-token sequence, more than a 24 GB card
@@ -303,9 +311,9 @@ keeps instead of prefilling those tokens again:
   pinned host memory: the rings (53 MiB) and the full-attention keys and values up to its length
   (28 KiB per token in F16, less in a [quantized format](#kv-cache)). A prompt on any sequence resumes from the longest image it starts with.
   `--host-kv-mib` (or `--host-cache-mib`) sets the store, 8 GiB by default, in 8 MiB pages that
-  are pinned as images need them and while no request runs, the first images' before the first
-  request; the least recently used images go first, and a conversation's prefixes shorter than
-  1,024 tokens are not kept.
+  are pinned ahead of the images that need them, the first images' before the first request;
+  the least recently used images go first, and a conversation's prefixes shorter than 1,024 tokens
+  are not kept.
 - **Shared prefixes.** A prompt chunk also ends where the frontend marks a prefix other requests
   share (the end of the leading system messages, of the tool declarations, a declared cache
   boundary), and the state there goes to an image too when saving it and copying it back take less
@@ -558,6 +566,7 @@ rounds and the growing KV):
   fixed-point sums, so outputs do not depend on the split. A call of 9 to 64 tokens (decode,
   verification or a short prompt) has a CPU share when its experts take the vector kernels ([GGUF
   products](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#products)); a call on the matrix kernel and every wider prompt chunk use the GPU.
+  STQ experts have a CPU share in calls of up to eight tokens, with the GPU's bits.
 - **Disk reads.** `--expert-mirror` spreads disk experts' reads over a second drive and
   `--expert-direct` lets the drive write them into device memory
   ([disk expert reads](https://iamwavecut.github.io/ninfer-all/docs/expert-disk-reads.html)).

@@ -23,10 +23,14 @@
 #include "../../ops/kv_cache_e8_root_host.h"
 #include "../../ops/kv_cache_lloyd4_oracle.h"
 #include "../../ops/kv_row128_hadamard_oracle.h"
+#include "ops/kv_cache/row128_rotate.h"
+#include "ninfer/kv_transforms.h"
 #include "core/arena.h"
+#include "../../ops/kv_mxfp8_post.h"
 #include "core/device_buffer.h"
 #include "core/qtype.h"
 #include "core/weight.h"
+#include "largest_error.h"
 #include "models/muse_glimmer/kernels.h"
 #include "models/muse_glimmer/kv_format.h"
 #include "ninfer/ops/linear.h"
@@ -344,7 +348,7 @@ void fractional_int8_case() {
                 power += dot * scale * dot * scale;
                 same &= bf(rounded[at]) == bf(__float2bfloat16(actual[at]));
             }
-            worst = std::max(worst, std::sqrt(error / power));
+            ninfer::test::keep_largest(worst, std::sqrt(error / power));
         }
         report(same && worst < 2e-6, "fractional Q4 INT8 N=" + std::to_string(n) +
                                          " K=" + std::to_string(k) + " T=" + std::to_string(t) +
@@ -392,7 +396,7 @@ void embed_case(bool exact, std::mt19937& rng) {
         const double inv = 1.0 / std::sqrt(sq / k + 1e-5);
         for (int j = 0; j < k; ++j) {
             const std::size_t at = std::size_t(i) * k + j;
-            worst_h              = std::max(worst_h, std::fabs(h[at] - e[j] * inv));
+            ninfer::test::keep_largest(worst_h, std::fabs(h[at] - e[j] * inv));
             const bool ok        = exact ? bf(raw[at]) == e[j] : near_bf16(bf(raw[at]), e[j]);
             wrong_raw += ok ? 0 : 1;
         }
@@ -428,7 +432,8 @@ void bf16_embed_case(std::mt19937& rng) {
         for (int j = 0; j < k; ++j) { sq += double(bf(ref[j])) * bf(ref[j]); }
         const double inv = 1.0 / std::sqrt(sq / k + 1e-5);
         for (int j = 0; j < k; ++j) {
-            worst = std::max(worst, std::fabs(h[std::size_t(i) * k + j] - bf(ref[j]) * inv));
+            ninfer::test::keep_largest(worst,
+                                       std::fabs(h[std::size_t(i) * k + j] - bf(ref[j]) * inv));
         }
     }
     report(exact && worst < 2e-5, "embed BF16 table h max err " + num(worst));
@@ -457,7 +462,7 @@ void norm_case(bool gain, std::mt19937& rng) {
         for (int j = 0; j < kHidden; ++j) {
             const std::size_t at = std::size_t(i) * kHidden + j;
             const double want    = x[at] * inv * (gain ? w[j] : 1.0);
-            worst                = std::max(worst, std::fabs(f[at] - want) / (std::fabs(want) + 1.0));
+            ninfer::test::keep_largest(worst, std::fabs(f[at] - want) / (std::fabs(want) + 1.0));
             wrong += near_bf16(bf(out[at]), want) ? 0 : 1;
         }
     }
@@ -543,9 +548,10 @@ void tail_case(bool ablate, std::mt19937& rng, bool lora = false) {
         const double next_inv = 1.0 / std::sqrt(hq / kHidden + 1e-5);
         for (int j = 0; j < kHidden; ++j) {
             const std::size_t at = std::size_t(i) * kHidden + j;
-            worst_h = std::max(worst_h, std::fabs(got_h[at] - hh[j]) / (std::fabs(hh[j]) + 1.0));
+            ninfer::test::keep_largest(worst_h,
+                                       std::fabs(got_h[at] - hh[j]) / (std::fabs(hh[j]) + 1.0));
             const double want = hh[j] * next_inv * next[j];
-            worst_f           = std::max(worst_f, std::fabs(f[at] - want) / (std::fabs(want) + 1.0));
+            ninfer::test::keep_largest(worst_f, std::fabs(f[at] - want) / (std::fabs(want) + 1.0));
             wrong += near_bf16(bf(out[at]), want) ? 0 : 1;
         }
     }
@@ -603,6 +609,13 @@ void qkv_case(bool rotate, int ring, const std::vector<int>& positions, std::mt1
     const auto q  = download<float>(d_q, std::size_t(t) * kQuery * kD);
     const auto kk = download<__half>(d_k, cache);
     const auto vv = download<__half>(d_v, cache);
+    if (!rotate && !ring) {
+        for (bool paged : {false, true}) {
+            report(
+                test::mxfp8_post(a, k::qkv_post_mxfp8, sequences, slots, at_slot, q, kk, vv, paged),
+                paged ? "paged MXFP8 QKV bytes" : "linear MXFP8 QKV bytes");
+        }
+    }
     // One head of `x` normalized (times `scale`) and rotated at `position`: element i.
     const auto expect = [&](const float* x, double scale, int position, int i) {
         double sum = 0.0;
@@ -626,7 +639,7 @@ void qkv_case(bool rotate, int ring, const std::vector<int>& positions, std::mt1
             for (int i = 0; i < kD; ++i) {
                 const double e   = expect(row + h * kD, kQScale, positions[token], i);
                 const double got = q[(std::size_t(token) * kQuery + h) * kD + i];
-                worst_q          = std::max(worst_q, std::fabs(got - e) / (std::fabs(e) + 4e-2));
+                ninfer::test::keep_largest(worst_q, std::fabs(got - e) / (std::fabs(e) + 4e-2));
             }
         }
         const int slot = ring != 0 ? at_slot[token] % ring : at_slot[token];
@@ -634,7 +647,8 @@ void qkv_case(bool rotate, int ring, const std::vector<int>& positions, std::mt1
             const std::size_t at = seq[token] * seq_stride + h * head_stride + std::size_t(slot) * kD;
             for (int i = 0; i < kD; ++i) {
                 const double e = expect(row + (kQuery + h) * kD, 1.0, positions[token], i);
-                worst_k = std::max(worst_k, std::fabs(__half2float(kk[at + i]) - e) / (std::fabs(e) + 1e-1));
+                ninfer::test::keep_largest(worst_k, std::fabs(__half2float(kk[at + i]) - e) /
+                                                        (std::fabs(e) + 1e-1));
                 const float v = row[(kQuery + kKv + h) * kD + i];
                 wrong_v += __half2float(vv[at + i]) != __half2float(__float2half(v)) ? 1 : 0;
             }
@@ -1067,7 +1081,12 @@ struct Plane {
     KvCoding coding;
     int sequences, slots;
     bool rotated;
-    DeviceBuffer codes, scales;
+    DeviceBuffer codes, scales, center;
+    int prefix = 0, width = 0;
+    void enable_center(int n) {
+        prefix = n;
+        center = DeviceBuffer(std::size_t(sequences) * kKv * kD * 2);
+    }
     Plane(KvCoding c, int s, int n, bool r = false)
         : coding(c), sequences(s), slots(n), rotated(r),
           codes(std::size_t(s) * kKv * n * mg::kv_code_bytes(c)),
@@ -1085,6 +1104,11 @@ struct Plane {
         v.scale_seq  = v.scale_head * kKv;
         v.coding     = coding;
         v.rotated    = rotated;
+        v.hadamard   = width;
+        v.center     = center.p;
+        v.heads      = kKv;
+        v.sequences  = sequences;
+        v.prefix     = prefix;
         return v;
     }
     [[nodiscard]] std::size_t row(int sequence, int head, int slot) const {
@@ -1105,6 +1129,7 @@ struct HostPlane {
                                       scales.data() + r * mg::kv_scale_bytes(p.coding));
             std::copy(x.begin(), x.end(), values.begin() + std::ptrdiff_t(r * kD));
         }
+        test::restore_prefix_mean(values, p.slots, p.prefix);
     }
     // The value as the planes' readers see it: the decode rounded to FP16.
     [[nodiscard]] double half(std::size_t row, int d) const {
@@ -1203,8 +1228,9 @@ void store_case(const char* name, KvCoding coding, bool rotated, double bound, s
                std::to_string(untouched) + " of " + std::to_string(unwritten));
 }
 
-void load_case(const char* name, KvCoding coding, std::mt19937& rng) {
+void load_case(const char* name, KvCoding coding, std::mt19937& rng, int prefix = 0) {
     Plane plane(coding, 2, 300);
+    if (prefix) { plane.enable_center(prefix); }
     std::vector<bool> written;
     (void)fill_plane(plane, 1.0f, 0, rng, written);
     const HostPlane host(plane);
@@ -1238,13 +1264,61 @@ void load_case(const char* name, KvCoding coding, std::mt19937& rng) {
     report(wrong == 0, std::string(name) + " kv_load slots [17, 260): wrong " + std::to_string(wrong));
 }
 
+// Commits the branch 0 -> 2 -> 4 -> 5 in planes of every row size, linear and in a ring that wraps
+// inside the branch, and checks each byte, those outside the kept rows included.
+void compact_tree_case() {
+    constexpr int kHeads = 2, kSlots = 12;
+    k::TreeCommit tree{};
+    tree.base        = 9;
+    tree.heads       = kHeads;
+    const int path[] = {0, 2, 4, 5};
+    tree.count       = int(std::size(path));
+    std::copy_n(path, tree.count, tree.path);
+    std::vector<DeviceBuffer> buffers;
+    std::vector<std::vector<std::uint8_t>> expected;
+    for (const int row : {2, 4, 8, 32, 64, 128, 256}) {
+        for (const int ring : {0, kSlots}) {
+            const int slots = ring != 0 ? ring : tree.base + 7, head = slots * row + 16;
+            std::vector<std::uint8_t> bytes(std::size_t(head) * kHeads);
+            for (std::size_t i = 0; i < bytes.size(); ++i) {
+                bytes[i] = std::uint8_t((17 * i + expected.size()) % 251);
+            }
+            buffers.push_back(upload(bytes));
+            tree.planes[tree.blocks++] = {ptr<std::uint8_t>(buffers.back()), head, row, ring};
+            const auto original        = bytes;
+            for (int h = 0; h < kHeads; ++h) {
+                for (int i = 1; i < tree.count; ++i) {
+                    const auto at = [&](int node) {
+                        return std::ptrdiff_t(h) * head +
+                               std::ptrdiff_t((tree.base + node) % slots) * row;
+                    };
+                    std::copy_n(original.begin() + at(path[i]), row, bytes.begin() + at(i));
+                }
+            }
+            expected.push_back(std::move(bytes));
+        }
+    }
+    k::compact_tree(tree, nullptr);
+    check(cudaDeviceSynchronize(), "compact_tree");
+    bool same = true;
+    for (std::size_t i = 0; i < expected.size(); ++i) {
+        same = same && download<std::uint8_t>(buffers[i], expected[i].size()) == expected[i];
+    }
+    report(same, "a tree commit moves the kept rows of every size and nothing else");
+}
+
 void plane_attention_case(const char* name, KvCoding key, KvCoding value, bool rotated,
                           const std::vector<int>& positions, const std::vector<int>& sequences,
-                          int splits, std::mt19937& rng) {
+                          int splits, std::mt19937& rng, KvTransforms transform = {},
+                          const std::vector<std::vector<int>>& paths = {}) {
     const int b = int(positions.size());
-    Plane kp(key, 2, *std::max_element(positions.begin(), positions.end()) + 1, rotated),
-        vp(value, 2, kp.slots);
+    const int slots = paths.empty() ? *std::max_element(positions.begin(), positions.end()) + 1
+                                    : positions.front() + b;
+    Plane kp(key, 2, slots, rotated), vp(value, 2, kp.slots);
     std::vector<bool> written;
+    kp.width = transform.hadamard;
+    if (transform.keys()) { kp.enable_center(32); }
+    if (transform.values()) { vp.enable_center(64); }
     (void)fill_plane(kp, 1.5f, 0, rng, written);
     (void)fill_plane(vp, 1.0f, 0, rng, written);
     const HostPlane hk(kp), hv(vp);
@@ -1256,6 +1330,12 @@ void plane_attention_case(const char* name, KvCoding key, KvCoding value, bool r
                  partial(k::decode_attention_workspace_floats(b, kQuery, splits) * 4),
                  out(std::size_t(b) * kQuery * kD * 2);
     k::DecodeAttentionArgs a;
+    std::vector<std::int32_t> masks(b);
+    for (std::size_t i = 0; i < paths.size(); ++i) {
+        for (int ancestor : paths[i]) { masks[i] |= 1 << ancestor; }
+    }
+    DeviceBuffer dm = upload(masks);
+    if (!paths.empty()) { a.paths = ptr<std::int32_t>(dm); }
     a.q           = ptr<float>(dq);
     a.k_plane     = kp.view();
     a.v_plane     = vp.view();
@@ -1272,6 +1352,11 @@ void plane_attention_case(const char* name, KvCoding key, KvCoding value, bool r
     a.out         = ptr<__nv_bfloat16>(out);
     const bool paired = key == KvCoding::Int8G64 && value == KvCoding::Int8G64;
     if (paired) { partial.fill(); } // inactive splits are untouched
+    if (kp.width) {
+        ops::kv128::rotate_queries(static_cast<float*>(dq.p), std::int64_t(b) * kQuery, nullptr,
+                                   kp.width);
+        test::signed_queries(q, kp.width);
+    }
     k::decode_attention(a, nullptr);
     check(cudaDeviceSynchronize(), "decode_attention planes");
     const auto got = download<__nv_bfloat16>(out, std::size_t(b) * kQuery * kD);
@@ -1291,7 +1376,8 @@ void plane_attention_case(const char* name, KvCoding key, KvCoding value, bool r
     const double rms = attention_error(
         b, positions, 0, 0, q, gates, scale, got,
         [&](int s, int kv, int slot, int i) { return hk.half(kp.row(s, kv, slot), i); },
-        [&](int s, int kv, int slot, int i) { return hv.half(vp.row(s, kv, slot), i); }, seqs);
+        [&](int s, int kv, int slot, int i) { return hv.half(vp.row(s, kv, slot), i); }, seqs,
+        paths);
     report(rms < 6e-3, std::string(name) + " decode_attention rows " + std::to_string(b) +
                            " splits " + std::to_string(splits) + " rms " + num(rms));
     bool refused = false;
@@ -1328,6 +1414,10 @@ int main() {
         tail_case(false, lora_rng, true);
 
         qkv_case(true, 2560, {0, 1, 2047, 2048, 5000}, rng);
+        {
+            std::mt19937 mx_rng(909);
+            qkv_case(false, 0, {63, 63, 64, 64, 147}, mx_rng, {}, 2);
+        }
         qkv_case(false, 0, {0, 1, 700, 4000, 4001}, rng);
         qkv_case(true, 2560, {10, 10, 11, 11}, rng, {}, 2);
         qkv_case(true, 2560, {3000, 3001, 3000, 3001}, rng, {3000, 3001, 3002, 3003});
@@ -1350,6 +1440,9 @@ int main() {
         const std::vector<std::vector<int>> paths{
             {0}, {0, 1}, {0, 2}, {0, 1, 3}, {0, 2, 4}, {0, 2, 4, 5}};
         attention_case({0, 0, 1, {0, 1, 1, 2, 2, 3}, 6, paths}, rng);
+        plane_attention_case("MXFP8 mixed sequences", KvCoding::Mxfp8, KvCoding::Mxfp8, false,
+                             {4, 5, 48, 49, 6}, {0, 0, 1, 1, 0}, 12, rng);
+        compact_tree_case();
         attention_case({2560, kWindow, 16, {2558, 2559, 2559, 2560, 2560, 2561}, 6, paths}, rng);
         attention_case({2560, kWindow, 16, {0}}, rng);
         attention_case({2560, kWindow, 16, {5, 2047}}, rng);
@@ -1380,6 +1473,23 @@ int main() {
         }
         // A pair across a split-size change, an equal-position pair from different
         // sequences and an unpaired row. The next case has a shared prefix and causal tails.
+        load_case("centered K", KvCoding::Fp8Row, rng, 32);
+        load_case("centered V", KvCoding::Fp8Row, rng, 64);
+        plane_attention_case("centered", KvCoding::Fp8Row, KvCoding::Fp8Row, false,
+                             {31, 32, 63, 64, 128, 130}, {0, 0, 1, 1, 0, 1}, 4, rng,
+                             {0, KvCenter::Both});
+        load_case("INT8 centered K", KvCoding::Int8G64, rng, 32);
+        load_case("INT8 centered V", KvCoding::Int8G64, rng, 64);
+        plane_attention_case("INT8 centered", KvCoding::Int8G64, KvCoding::Int8G64, false,
+                             {31, 32, 63, 64, 128, 130}, {0, 0, 1, 1, 0, 1}, 4, rng,
+                             {0, KvCenter::Both});
+        for (const int width : {64, 128}) {
+            for (const auto center : {KvCenter::Keys, KvCenter::Values, KvCenter::Both}) {
+                plane_attention_case("signed centered INT8", KvCoding::Int8G64, KvCoding::Int8G64,
+                                     false, {31, 32, 63, 64, 128, 129, 130}, {0, 0, 1, 1, 0, 0, 1},
+                                     4, rng, {width, center});
+            }
+        }
         constexpr auto i8 = KvCoding::Int8G64;
         plane_attention_case("int8", i8, i8, false, {2047, 2048, 2050, 2050, 2051},
                              {0, 0, 0, 1, 1}, 128, rng);
@@ -1402,6 +1512,13 @@ int main() {
               std::tuple{"rk4v4-e8", KvCoding::Int4E8, KvCoding::Int4G32, true},
               std::tuple{"rk2v4-e8", KvCoding::RootE8, KvCoding::Int4G32, true}}) {
             plane_attention_case(name, key, value, rotated, {0, 900}, {0, 1}, 1, rng);
+            // A tree's rows, whose depth and slot differ, over a short history and across a tile.
+            for (const int start : {0, 15, 2047}) {
+                plane_attention_case(
+                    (std::string(name) + " tree").c_str(), key, value, rotated,
+                    {start, start + 1, start + 1, start + 2, start + 2, start + 3},
+                    std::vector<int>(6), 16, rng, {}, paths);
+            }
             plane_attention_case(name, key, value, rotated, {40, 1999}, {1, 0}, 64, rng);
             plane_attention_case(name, key, value, rotated, {1200, 1201, 1202, 1203}, {0, 0, 0, 0},
                                  16, rng);

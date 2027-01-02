@@ -12,6 +12,7 @@
 
 #include "core/direct_storage_reader.h"
 #include "core/disk_kv_store.h"
+#include "core/worker_group.h"
 
 #include <atomic>
 #include <chrono>
@@ -23,7 +24,6 @@
 #include <mutex>
 #include <span>
 #include <string>
-#include <thread>
 #include <vector>
 
 namespace ninfer {
@@ -61,8 +61,9 @@ public:
         std::size_t main_page_stride    = 0;
         std::size_t backend_page_stride = 0; // zero disables the family
         std::size_t state_page_stride   = 0; // zero disables the family
-        // Total budget, split 65/25/10 across main/backend/state (85/15 without a backend).
+        // Total budget for complete main/backend bundles and state images, including padding.
         std::size_t capacity_bytes = 0;
+        std::size_t bundles_per_image = 1;
         bool verify_crc            = true;
         // The stores only read their files (DiskKVStore::Options::read_only).
         bool read_only = false;
@@ -108,10 +109,14 @@ public:
     [[nodiscard]] bool restore_page(const DiskKVIdentity& id, DiskKVKind kind,
                                     std::span<std::byte> destination) const;
 
+    static constexpr std::size_t kReaders = 8;
     // Reads consecutive pages into `destination` (ids.size() strides) with several readers: cold
     // reads scale with the number in flight. False as soon as any page is missing or corrupt.
     [[nodiscard]] bool restore_pages(std::span<const DiskKVIdentity> ids, DiskKVKind kind,
                                      std::span<std::byte> destination) const;
+
+    [[nodiscard]] bool restore_scattered(std::span<const DiskKVIdentity> ids, DiskKVKind kind,
+                                         std::span<std::byte* const> destinations) const;
 
     // Drops a page that is indexed but unreadable, so later probes stop selecting it.
     bool drop_page(const DiskKVIdentity& id, DiskKVKind kind);
@@ -161,7 +166,7 @@ private:
     // Reads a batch through DirectStorage; false leaves the caller to the mapped path.
     [[nodiscard]] bool restore_pages_direct(const Family& target,
                                             std::span<const DiskKVIdentity> ids,
-                                            std::span<std::byte> destination) const;
+                                            std::span<std::byte* const> destinations) const;
 
     Options options_;
     Family families_[3];
@@ -174,7 +179,7 @@ private:
     std::deque<Job> queue_;
     std::size_t in_flight_ = 0;
     bool quit_             = false;
-    std::vector<std::thread> workers_;
+    WorkerGroup<> workers_{queue_mutex_, quit_, queue_cv_};
 };
 
 } // namespace ninfer

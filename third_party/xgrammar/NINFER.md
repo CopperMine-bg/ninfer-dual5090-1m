@@ -35,8 +35,9 @@ bounds use the existing vendored object generator. CPU equivalence, prefix
 reachability and committed/speculative-state regressions guard these contracts.
 
 Counted-repetition supplement (from upstream XGrammar after v0.2.7, generalized in Neroued/ninfer
-0a8530d44): a repetition whose unit is a deterministic, prefix-free byte language, followed by a
-byte that cannot start a unit, stays one counted repeat edge in a rule of its own
+0a8530d44): a repetition whose unit is a deterministic, prefix-free byte language, followed by
+characters that cannot start a unit or by the end of the text, stays one counted repeat edge in a
+rule of its own
 (`RepetitionRangeExpanderImpl::TryCountedRepeat`), and the unit's FSM is normalized to a DFA. For
 every state of such a unit, `PopulateRepeatMasks` classifies the tokens by the repetitions they
 consume, including partial UTF-8 and escape states: tokens that stay inside go into cumulative
@@ -92,3 +93,37 @@ String format supplement (`JSONFormatToRegexPattern`): `ipv4` and `ipv6` follow 
 zeros, every place of an IPv4 tail), a `uri`'s scheme may have digits, `uri-reference` includes the
 URIs themselves, and the labels of host names may be single or capital letters. Regressions of both
 supplements are in tests/text/test_structured_output.cpp.
+
+Structural tags (`cpp/structural_tag.cc`): when all alternatives start with a literal in a sequence,
+the parser moves their common UTF-8 prefix before the choice. While a request generates free text,
+the matcher can try the shared opener once per byte. Each alternative keeps its own argument grammar.
+`tests/text/test_structured_output.cpp` checks name prefixes, UTF-8 boundaries and speculative masks.
+
+Eviction (`cpp/support/container.h`, upstream [#1003](https://github.com/mlc-ai/xgrammar/pull/1003)):
+`List::Erase` destroys the erased value instead of keeping it until its slot is used again. The cache
+of token masks evicts through it, so a server that met many distinct schemas kept every evicted mask:
+with a 64 MiB cache, 400 schemas of six patterned strings left 241 MiB in use and growing, now
+95 MiB. Regression: tests/text/test_structured_output.cpp.
+
+Shared history (`cpp/support/shared_rows.h`): the parser's rows of states, one a byte of the answer,
+lie in blocks of 256 that a matcher and its forks share, instead of vectors that every fork copies
+whole. The masks beside N drafts take N + 1 forks. Gemma 4's vocabulary, an Apple M-series CPU, one
+round's masks beside 15 drafts: 2.37 ms after an answer of 30 KB and 7.0 ms after 90 KB before, 0.55
+and 0.81 ms now, the same masks. Regression: tests/text/test_structured_output.cpp compares the
+masks beside drafts with the answer's own across the blocks' ends.
+
+The end of the text (`RepetitionRangeExpanderImpl::FindFinalRules`, `FindFinalRuleFSMs` in
+cpp/compiled_grammar.cc): a repetition that ends a rule is counted when nothing follows that rule,
+so the regular expression of a whole answer, `(.|\n){200,1200}` or `[a-z]{2,40}`, is one counted
+edge. Qwen3's vocabulary of 151,669 tokens, an Apple M-series CPU, the mean mask of an answer:
+`(.|\n){200,1200}` 674 ms before and 0.01 ms now, `(.|\n){20,80}` 30 and 0.01 ms,
+`[\s\S]{200,1200}` 14 and 0.01 ms.
+
+Choices of characters (`SingleElementExprEliminator::MergeCharacters`, after Brontir/NInferno#2667): a
+choice between single characters and classes, `(.|\n)`, is one class, so a repetition of it that
+cannot be counted, `(.|\n){20,80}END`, does not leave and enter a rule at every character.
+
+Excluded characters (`BuildNegativeCharacterClass`): `[^а-я]` cut its code points to one byte, so it
+accepted `а` and refused digits and the letters to `O`. It now takes the characters between the
+excluded ranges. Regressions of the three are in tests/text/test_structured_output.cpp, which compares
+every mask with token acceptance.

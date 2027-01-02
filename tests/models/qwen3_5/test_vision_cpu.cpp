@@ -1,15 +1,19 @@
 #include "core/qtype.h"
+#include "largest_error.h"
 #include "models/qwen3_5/execution/vision_cpu.h"
 #include "models/qwen3_5/load/vision_cpu.h"
+#include "models/qwen3_5/program/vision_control.h"
 #include "ops/quantized_weight.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <cmath>
 #include <cstring>
 #include <iostream>
 #include <numbers>
+#include <numeric>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -50,8 +54,8 @@ void test_decode_matches_reference(QType format, QuantLayout layout, std::int32_
         for (std::int32_t column = 0; column < k; ++column) {
             const double expected = qw::logical_weight_fp64(packed, row, column);
             const double actual   = decoded[static_cast<std::size_t>(row) * k + column];
-            worst =
-                std::max(worst, std::abs(actual - expected) / std::max(1e-30, std::abs(expected)));
+            ninfer::test::keep_largest(worst, std::abs(actual - expected) /
+                                                  std::max(1e-30, std::abs(expected)));
         }
     }
     check(worst <= 1e-6, name + ": decode differs from the reference by " + std::to_string(worst));
@@ -82,7 +86,8 @@ void test_contiguous_decode() {
 }
 
 // A small tower with a real head width: 72, or 64 as in the smaller Qwen3.5 towers, a 2x2 merge.
-CpuVisionWeights tiny_tower(std::uint32_t seed, int head_dim, int heads) {
+// `windowed`: MiniCPM-o's form, with a window merger after its first block and no rotary positions.
+CpuVisionWeights tiny_tower(std::uint32_t seed, int head_dim, int heads, bool windowed = false) {
     CpuVisionWeights w;
     w.hidden        = head_dim * heads;
     w.heads         = heads;
@@ -102,10 +107,7 @@ CpuVisionWeights tiny_tower(std::uint32_t seed, int head_dim, int heads) {
     const auto i           = static_cast<std::size_t>(w.intermediate);
     const auto m           = static_cast<std::size_t>(w.merger_width());
     const auto o           = static_cast<std::size_t>(w.output_hidden);
-    w.patch_embedding      = fill(h * w.patch_width, 0.2F);
-    w.patch_embedding_bias = fill(h, 0.1F);
-    w.position_embedding   = fill(w.position_rows * h, 0.3F);
-    for (int layer = 0; layer < 2; ++layer) {
+    const auto make_layer = [&](std::size_t width, std::size_t inner) {
         CpuVisionWeights::Layer l;
         l.norm1_weight = fill(h, 0.1F, 1.0F);
         l.norm1_bias   = fill(h, 0.05F);
@@ -113,16 +115,27 @@ CpuVisionWeights tiny_tower(std::uint32_t seed, int head_dim, int heads) {
         l.qkv_bias     = fill(3 * h, 0.05F);
         l.output       = fill(h * h, 0.08F);
         l.output_bias  = fill(h, 0.05F);
-        l.norm2_weight = fill(h, 0.1F, 1.0F);
-        l.norm2_bias   = fill(h, 0.05F);
-        l.fc1          = fill(i * h, 0.08F);
-        l.fc1_bias     = fill(i, 0.05F);
-        l.fc2          = fill(h * i, 0.1F);
+        l.norm2_weight = fill(width, 0.1F, 1.0F);
+        l.norm2_bias   = fill(width, 0.05F);
+        l.fc1          = fill(inner * width, 0.08F);
+        l.fc1_bias     = fill(inner, 0.05F);
+        l.fc2          = fill(h * inner, 0.1F);
         l.fc2_bias     = fill(h, 0.05F);
-        w.layers.push_back(std::move(l));
+        return l;
+    };
+    w.patch_embedding      = fill(h * w.patch_width, 0.2F);
+    w.patch_embedding_bias = fill(h, 0.1F);
+    w.position_embedding   = fill(w.position_rows * h, 0.3F);
+    for (int layer = 0; layer < 2; ++layer) { w.layers.push_back(make_layer(h, i)); }
+    if (windowed) {
+        w.rotary = false;
+        w.window_merger.emplace(CpuVisionWeights::WindowMerger{
+            .after_layer = 0, .intermediate = 80, .block = make_layer(4 * h, 80)});
+        w.post_norm_weight = fill(h, 0.1F, 1.0F);
+        w.post_norm_bias   = fill(h, 0.05F);
     }
-    w.merger_norm_weight = fill(h, 0.1F, 1.0F);
-    w.merger_norm_bias   = fill(h, 0.05F);
+    w.merger_norm_weight = fill(windowed ? m : h, 0.1F, 1.0F);
+    w.merger_norm_bias   = fill(windowed ? m : h, 0.05F);
     w.merger_fc1         = fill(m * m, 0.04F);
     w.merger_fc1_bias    = fill(m, 0.05F);
     w.merger_fc2         = fill(o * m, 0.04F);
@@ -180,46 +193,135 @@ double widen(std::uint16_t word) {
 }
 
 // A token-major FP64 transcription of the device encoder, kept deliberately naive.
-std::vector<double> reference_encode(const CpuVisionWeights& w,
-                                     const std::vector<std::uint16_t>& patches,
-                                     const VisionItemControl& control) {
-    const int P = static_cast<int>(control.patch_count), H = w.hidden, D = w.head_dim();
-    const int heads = w.heads, S = control.segment_length,
-              V        = static_cast<int>(control.merged_count);
-    using Rows         = std::vector<std::vector<double>>;
-    const auto project = [](const std::vector<float>& weight, const std::vector<float>& bias,
-                            const std::vector<double>& in, int n) {
-        const int k = static_cast<int>(in.size());
-        std::vector<double> out(static_cast<std::size_t>(n));
-        for (int r = 0; r < n; ++r) {
-            double sum = bias[static_cast<std::size_t>(r)];
-            for (int c = 0; c < k; ++c) {
-                sum += static_cast<double>(weight[static_cast<std::size_t>(r) * k + c]) * in[c];
+using Row  = std::vector<double>;
+using Rows = std::vector<Row>;
+
+Row project(const std::vector<float>& weight, const std::vector<float>& bias, const Row& in) {
+    const std::size_t k = in.size();
+    Row out(bias.size());
+    for (std::size_t r = 0; r < out.size(); ++r) {
+        double sum = bias[r];
+        for (std::size_t c = 0; c < k; ++c) { sum += double(weight[r * k + c]) * in[c]; }
+        out[r] = sum;
+    }
+    return out;
+}
+
+Row norm(const Row& in, const std::vector<float>& weight, const std::vector<float>& bias) {
+    double mean = 0.0, variance = 0.0;
+    for (double v : in) { mean += v; }
+    mean /= static_cast<double>(in.size());
+    for (double v : in) { variance += (v - mean) * (v - mean); }
+    variance /= static_cast<double>(in.size());
+    Row out(in.size());
+    for (std::size_t i = 0; i < in.size(); ++i) {
+        out[i] = (in[i] - mean) / std::sqrt(variance + 1e-6) * weight[i] + bias[i];
+    }
+    return out;
+}
+
+void add(Row& to, const Row& delta) {
+    for (std::size_t i = 0; i < to.size(); ++i) { to[i] += delta[i]; }
+}
+
+Row embed(const CpuVisionWeights& w, const std::uint16_t* patch) {
+    Row in(static_cast<std::size_t>(w.patch_width));
+    for (int f = 0; f < w.patch_width; ++f) { in[f] = widen(patch[f]); }
+    return project(w.patch_embedding, w.patch_embedding_bias, in);
+}
+
+// A block's attention, added to x: each token sees the tokens of its set. `ids` holds the patches'
+// rows, then their columns, for a rotary tower.
+void attend(const CpuVisionWeights& w, const CpuVisionWeights::Layer& layer,
+            const std::vector<std::vector<int>>& sets, const std::vector<std::int32_t>* ids,
+            Rows& x) {
+    const int P = static_cast<int>(x.size()), H = w.hidden, D = w.head_dim();
+    Rows q(P), k(P), v(P);
+    for (int p = 0; p < P; ++p) {
+        const Row qkv = project(layer.qkv, layer.qkv_bias,
+                                norm(x[p], layer.norm1_weight, layer.norm1_bias));
+        q[p].assign(qkv.begin(), qkv.begin() + H);
+        k[p].assign(qkv.begin() + H, qkv.begin() + 2 * H);
+        v[p].assign(qkv.begin() + 2 * H, qkv.end());
+        for (int head = 0; ids != nullptr && head < w.heads; ++head) {
+            for (int i = 0; i < D / 2; ++i) {
+                const int axis = i / (D / 4);
+                const double frequency =
+                    std::pow(10000.0, -2.0 * (i % (D / 4)) / static_cast<double>(D / 2));
+                const double angle = (*ids)[static_cast<std::size_t>(axis) * P + p] * frequency;
+                for (auto* row : {&q[p], &k[p]}) {
+                    const double a = (*row)[head * D + i], b = (*row)[head * D + i + D / 2];
+                    (*row)[head * D + i]         = a * std::cos(angle) - b * std::sin(angle);
+                    (*row)[head * D + i + D / 2] = b * std::cos(angle) + a * std::sin(angle);
+                }
             }
-            out[r] = sum;
         }
-        return out;
-    };
-    const auto norm = [](const std::vector<double>& in, const std::vector<float>& weight,
-                         const std::vector<float>& bias) {
-        double mean = 0.0, variance = 0.0;
-        for (double v : in) { mean += v; }
-        mean /= static_cast<double>(in.size());
-        for (double v : in) { variance += (v - mean) * (v - mean); }
-        variance /= static_cast<double>(in.size());
-        std::vector<double> out(in.size());
-        for (std::size_t i = 0; i < in.size(); ++i) {
-            out[i] = (in[i] - mean) / std::sqrt(variance + 1e-6) * weight[i] + bias[i];
+    }
+    for (const auto& set : sets) {
+        for (const int p : set) {
+            Row attended(static_cast<std::size_t>(H), 0.0);
+            for (int head = 0; head < w.heads; ++head) {
+                Row score(set.size());
+                double top = -1e300;
+                for (std::size_t j = 0; j < set.size(); ++j) {
+                    double dot = 0.0;
+                    for (int d = 0; d < D; ++d) {
+                        dot += q[p][head * D + d] * k[set[j]][head * D + d];
+                    }
+                    score[j] = dot / std::sqrt(static_cast<double>(D));
+                    top      = std::max(top, score[j]);
+                }
+                double sum = 0.0;
+                for (double& value : score) { sum += (value = std::exp(value - top)); }
+                for (int d = 0; d < D; ++d) {
+                    double value = 0.0;
+                    for (std::size_t j = 0; j < set.size(); ++j) {
+                        value += score[j] / sum * v[set[j]][head * D + d];
+                    }
+                    attended[head * D + d] = value;
+                }
+            }
+            add(x[p], project(layer.output, layer.output_bias, attended));
         }
-        return out;
-    };
+    }
+}
+
+// The MLP of a block after its norm.
+Row feed_forward(const CpuVisionWeights::Layer& layer, const Row& in) {
+    Row up = project(layer.fc1, layer.fc1_bias, norm(in, layer.norm2_weight, layer.norm2_bias));
+    for (double& value : up) {
+        value = 0.5 * value *
+                (1.0 + std::tanh(std::sqrt(2.0 / std::numbers::pi) *
+                                 (value + 0.044715 * value * value * value)));
+    }
+    return project(layer.fc2, layer.fc2_bias, up);
+}
+
+Row join(const Rows& x, const std::vector<int>& set) {
+    Row out;
+    for (const int p : set) { out.insert(out.end(), x[p].begin(), x[p].end()); }
+    return out;
+}
+
+Row merge(const CpuVisionWeights& w, const Row& joined) {
+    Row hidden = project(w.merger_fc1, w.merger_fc1_bias, joined);
+    for (double& value : hidden) { value = 0.5 * value * (1.0 + std::erf(value / std::sqrt(2.0))); }
+    return project(w.merger_fc2, w.merger_fc2_bias, hidden);
+}
+
+// Runs of `length` consecutive tokens.
+std::vector<std::vector<int>> runs(int tokens, int length) {
+    std::vector<std::vector<int>> out(static_cast<std::size_t>(tokens / length));
+    for (int p = 0; p < tokens; ++p) { out[static_cast<std::size_t>(p / length)].push_back(p); }
+    return out;
+}
+
+Row reference_encode(const CpuVisionWeights& w, const std::vector<std::uint16_t>& patches,
+                     const VisionItemControl& control) {
+    const int P = static_cast<int>(control.patch_count), H = w.hidden;
     Rows x(static_cast<std::size_t>(P));
     for (int p = 0; p < P; ++p) {
-        std::vector<double> in(static_cast<std::size_t>(w.patch_width));
-        for (int f = 0; f < w.patch_width; ++f) {
-            in[f] = widen(patches[static_cast<std::size_t>(p) * w.patch_width + f]);
-        }
-        x[p] = project(w.patch_embedding, w.patch_embedding_bias, in, H);
+        x[p] = embed(w, patches.data() + static_cast<std::size_t>(p) * w.patch_width);
         for (int c = 0; c < 4; ++c) {
             const int index = control.position_table_indices[static_cast<std::size_t>(p) * 4 + c];
             const double weight =
@@ -230,84 +332,137 @@ std::vector<double> reference_encode(const CpuVisionWeights& w,
         }
     }
     for (const auto& layer : w.layers) {
-        Rows q(P), k(P), v(P);
-        for (int p = 0; p < P; ++p) {
-            const auto qkv = project(layer.qkv, layer.qkv_bias,
-                                     norm(x[p], layer.norm1_weight, layer.norm1_bias), 3 * H);
-            q[p].assign(qkv.begin(), qkv.begin() + H);
-            k[p].assign(qkv.begin() + H, qkv.begin() + 2 * H);
-            v[p].assign(qkv.begin() + 2 * H, qkv.end());
-            for (int head = 0; head < heads; ++head) {
-                for (int i = 0; i < D / 2; ++i) {
-                    const int axis = i / (D / 4);
-                    const double frequency =
-                        std::pow(10000.0, -2.0 * (i % (D / 4)) / static_cast<double>(D / 2));
-                    const double angle =
-                        control.position_ids[static_cast<std::size_t>(axis) * P + p] * frequency;
-                    for (auto* row : {&q[p], &k[p]}) {
-                        const double a = (*row)[head * D + i], b = (*row)[head * D + i + D / 2];
-                        (*row)[head * D + i]      = a * std::cos(angle) - b * std::sin(angle);
-                        (*row)[head * D + i + D / 2] = b * std::cos(angle) + a * std::sin(angle);
-                    }
-                }
-            }
-        }
-        for (int p = 0; p < P; ++p) {
-            std::vector<double> attended(static_cast<std::size_t>(H), 0.0);
-            const int s0 = (p / S) * S;
-            for (int head = 0; head < heads; ++head) {
-                std::vector<double> score(static_cast<std::size_t>(S));
-                double top = -1e300;
-                for (int j = 0; j < S; ++j) {
-                    double dot = 0.0;
-                    for (int d = 0; d < D; ++d) {
-                        dot += q[p][head * D + d] * k[s0 + j][head * D + d];
-                    }
-                    score[j] = dot / std::sqrt(static_cast<double>(D));
-                    top      = std::max(top, score[j]);
-                }
-                double sum = 0.0;
-                for (double& value : score) { sum += (value = std::exp(value - top)); }
-                for (int d = 0; d < D; ++d) {
-                    double value = 0.0;
-                    for (int j = 0; j < S; ++j) {
-                        value += score[j] / sum * v[s0 + j][head * D + d];
-                    }
-                    attended[head * D + d] = value;
-                }
-            }
-            const auto projected = project(layer.output, layer.output_bias, attended, H);
-            for (int h = 0; h < H; ++h) { x[p][h] += projected[h]; }
-        }
-        for (int p = 0; p < P; ++p) {
-            auto up = project(layer.fc1, layer.fc1_bias,
-                              norm(x[p], layer.norm2_weight, layer.norm2_bias), w.intermediate);
-            for (double& value : up) {
-                value = 0.5 * value *
-                        (1.0 + std::tanh(std::sqrt(2.0 / std::numbers::pi) *
-                                         (value + 0.044715 * value * value * value)));
-            }
-            const auto down = project(layer.fc2, layer.fc2_bias, up, H);
-            for (int h = 0; h < H; ++h) { x[p][h] += down[h]; }
-        }
+        attend(w, layer, runs(P, control.segment_length), &control.position_ids, x);
+        for (Row& row : x) { add(row, feed_forward(layer, row)); }
     }
-    std::vector<double> out(static_cast<std::size_t>(V) * w.output_hidden);
-    for (int token = 0; token < V; ++token) {
-        std::vector<double> merged;
-        for (int c = 0; c < w.merge_unit; ++c) {
-            const auto normed =
-                norm(x[token * w.merge_unit + c], w.merger_norm_weight, w.merger_norm_bias);
-            merged.insert(merged.end(), normed.begin(), normed.end());
-        }
-        auto hidden = project(w.merger_fc1, w.merger_fc1_bias, merged, w.merger_width());
-        for (double& value : hidden) {
-            value = 0.5 * value * (1.0 + std::erf(value / std::sqrt(2.0)));
-        }
-        const auto result = project(w.merger_fc2, w.merger_fc2_bias, hidden, w.output_hidden);
-        std::copy(result.begin(), result.end(),
-                  out.begin() + static_cast<std::ptrdiff_t>(token) * w.output_hidden);
+    for (Row& row : x) { row = norm(row, w.merger_norm_weight, w.merger_norm_bias); }
+    Row out;
+    for (const auto& set : runs(P, w.merge_unit)) {
+        const Row result = merge(w, join(x, set));
+        out.insert(out.end(), result.begin(), result.end());
     }
     return out;
+}
+
+// MiniCPM-o's tower over pictures of rows x columns patches in raster order, as its reference code
+// runs it: the nearest row of a side x side position table, squares and prompt positions gathered
+// by coordinates.
+Row reference_windowed(const CpuVisionWeights& w, const std::vector<std::uint16_t>& raster,
+                       int pictures, int rows, int columns, int side) {
+    const int H = w.hidden;
+    // The sets of `step` x `step` tokens of each picture, row by row.
+    const auto cells = [&](int height, int width, int step) {
+        std::vector<std::vector<int>> out;
+        for (int picture = 0; picture < pictures; ++picture) {
+            for (int y = 0; y < height; y += step) {
+                for (int x = 0; x < width; x += step) {
+                    auto& set = out.emplace_back();
+                    for (int i = 0; i < step * step; ++i) {
+                        set.push_back((picture * height + y + i / step) * width + x + i % step);
+                    }
+                }
+            }
+        }
+        return out;
+    };
+    Rows x(static_cast<std::size_t>(pictures * rows * columns));
+    for (std::size_t p = 0; p < x.size(); ++p) {
+        x[p]           = embed(w, raster.data() + p * static_cast<std::size_t>(w.patch_width));
+        const int cell = static_cast<int>(p) % (rows * columns);
+        const int row  = int(std::floor(double(cell / columns) / rows * side + 1e-9));
+        const int column = int(std::floor(double(cell % columns) / columns * side + 1e-9));
+        for (int h = 0; h < H; ++h) {
+            x[p][h] += w.position_embedding[static_cast<std::size_t>(row * side + column) * H + h];
+        }
+    }
+    int height = rows, width = columns;
+    for (std::size_t index = 0; index < w.layers.size(); ++index) {
+        const auto& layer = w.layers[index];
+        attend(w, layer, runs(static_cast<int>(x.size()), height * width), nullptr, x);
+        for (Row& row : x) { add(row, feed_forward(layer, row)); }
+        if (static_cast<int>(index) != w.window_merger->after_layer) { continue; }
+        const auto squares = cells(height, width, 2);
+        attend(w, w.window_merger->block, squares, nullptr, x);
+        Rows merged;
+        for (const auto& set : squares) {
+            Row row = feed_forward(w.window_merger->block, join(x, set));
+            for (const int p : set) {
+                for (int h = 0; h < H; ++h) { row[h] += x[p][h] / 4.0; }
+            }
+            merged.push_back(std::move(row));
+        }
+        x = std::move(merged);
+        height /= 2;
+        width /= 2;
+    }
+    for (Row& row : x) { row = norm(row, w.post_norm_weight, w.post_norm_bias); }
+    Row out;
+    for (const auto& set : cells(height, width, 2)) {
+        const Row result = merge(w, norm(join(x, set), w.merger_norm_weight, w.merger_norm_bias));
+        out.insert(out.end(), result.begin(), result.end());
+    }
+    return out;
+}
+
+void check_close(const std::vector<std::uint16_t>& actual, const Row& expected,
+                 const std::string& name) {
+    check(actual.size() == expected.size(), name + " returned the wrong element count");
+    double scale = 0.0, worst = 0.0;
+    for (double value : expected) { scale = std::max(scale, std::abs(value)); }
+    for (std::size_t i = 0; i < std::min(actual.size(), expected.size()); ++i) {
+        ninfer::test::keep_largest(worst, std::abs(widen(actual[i]) - expected[i]));
+    }
+    check(worst <= 1e-2 * scale, name + " differs from the FP64 reference by " +
+                                     std::to_string(worst) + " of " + std::to_string(scale));
+}
+
+// Two slices of 4 x 8 patches and a tower that merges each 4 x 4 into one prompt position: the
+// control gives the positions of patches ordered position by position, square by square.
+void test_windowed_encoder(int head_dim, int heads) {
+    namespace qwen                = ninfer::models::qwen3_5;
+    constexpr int pictures        = 2, rows = 4, columns = 8, side = 4, tokens = 2 * 1 * 2;
+    constexpr std::size_t patches = pictures * rows * columns;
+    const CpuVisionWeights w      = tiny_tower(5U, head_dim, heads, true);
+    check(w.bytes() > tiny_tower(5U, head_dim, heads).bytes(), "the window merger has no bytes");
+    const auto raster = patterned_patches(w, patches);
+
+    std::vector<int> order(patches);
+    std::iota(order.begin(), order.end(), 0);
+    const auto key = [&](int p) {
+        const int y = p % (rows * columns) / columns, x = p % columns;
+        return std::array{p / (rows * columns), y / 4, x / 4, y % 4 / 2, x % 4 / 2, y % 2, x % 2};
+    };
+    std::sort(order.begin(), order.end(), [&](int a, int b) { return key(a) < key(b); });
+    std::vector<std::uint16_t> ordered;
+    for (const int p : order) {
+        const auto begin = raster.begin() + static_cast<std::ptrdiff_t>(p) * w.patch_width;
+        ordered.insert(ordered.end(), begin, begin + w.patch_width);
+    }
+
+    qwen::PreparedPromptData prompt;
+    const auto image = static_cast<std::uint8_t>(qwen::PromptModality::Image);
+    prompt.token_ids.resize(7);
+    prompt.token_types           = {0, image, image, 0, image, image, 0};
+    prompt.prepare.raw_patches   = patches;
+    prompt.prepare.vision_tokens = tokens;
+    prompt.vision_items          = {
+        qwen::VisionItem{.modality    = qwen::PromptModality::Image,
+                                  .grid        = {.temporal = pictures, .height = rows, .width = columns},
+                                  .patch_begin = 0,
+                                  .patch_count = patches,
+                                  .token_spans = {{.begin = 1, .count = 2}, {.begin = 4, .count = 2}}}};
+    const qwen::VisionConfig config{.spatial_merge_size = 2,
+                                    .position_grid_side = side,
+                                    .positions          = qwen::VisionPositions::Nearest,
+                                    .window_merger      = qwen::VisionWindowMerger{0, 80}};
+    const auto control =
+        qwen::build_vision_control(prompt, qwen::plan_vision_control(prompt, config), 0);
+    check(control.items.size() == 1 && control.items[0].segment_length == rows * columns &&
+              control.items[0].segment_count == pictures &&
+              control.items[0].scatter_indices == std::vector<std::int32_t>({1, 2, 4, 5}),
+          "the slices of a picture do not have segments and spans of their own");
+    check_close(qwen::execution::encode_vision_on_cpu(w, ordered, control.items[0], 3),
+                reference_windowed(w, raster, pictures, rows, columns, side), "a windowed encode");
 }
 
 void test_encoder_matches_reference(int head_dim, int heads) {
@@ -318,15 +473,7 @@ void test_encoder_matches_reference(int head_dim, int heads) {
     const auto single          = exec::encode_vision_on_cpu(w, patches, ct, 1);
     const auto parallel        = exec::encode_vision_on_cpu(w, patches, ct, 4);
     check(single == parallel, "the encode depends on its thread count");
-    const auto expected = reference_encode(w, patches, ct);
-    check(single.size() == expected.size(), "the encode returned the wrong element count");
-    double scale = 0.0, worst = 0.0;
-    for (double value : expected) { scale = std::max(scale, std::abs(value)); }
-    for (std::size_t i = 0; i < std::min(single.size(), expected.size()); ++i) {
-        worst = std::max(worst, std::abs(widen(single[i]) - expected[i]));
-    }
-    check(worst <= 1e-2 * scale, "the encode differs from the FP64 reference by " +
-                                     std::to_string(worst) + " of " + std::to_string(scale));
+    check_close(single, reference_encode(w, patches, ct), "the encode");
 
     std::atomic<bool> cancelled{true};
     check(exec::encode_vision_on_cpu(w, patches, ct, 2, &cancelled).empty(),
@@ -338,7 +485,7 @@ void test_encoder_matches_reference(int head_dim, int heads) {
     payload->patch_elements = patches.size();
     std::copy(patches.begin(), patches.end(), payload->patches.get());
     {
-        exec::CpuVisionSession session(shared);
+        exec::CpuVisionSession session(shared, nullptr);
         session.submit_item(payload, ct);
         check(session.pending(), "a submitted item is not pending");
         const auto bytes = session.complete_item();
@@ -349,7 +496,7 @@ void test_encoder_matches_reference(int head_dim, int heads) {
     }
     {
         // Destroying a session with an item in flight cancels and joins it.
-        exec::CpuVisionSession session(shared);
+        exec::CpuVisionSession session(shared, nullptr);
         session.submit_item(payload, ct);
     }
     VisionItemControl mismatched = ct;
@@ -376,6 +523,7 @@ int main() {
         test_encoder_matches_reference(72, 2);
         test_encoder_matches_reference(64, 2);
         test_encoder_matches_reference(64, 3);
+        test_windowed_encoder(72, 2);
         bool refused = false;
         try {
             (void)tiny_tower(3U, 48, 2);

@@ -50,6 +50,13 @@ banks beside an optional persistent device cache (`--expert-residency host|disk`
 shared experts remain resident; the GPU runs all model arithmetic, including the MTP MoE, except
 the share of a decode call's host or disk expert misses that CPU threads compute
 (`--expert-dma-share`), bit for bit as the GPU would.
+MiniCPM-o 5.5 (`docs/minicpm-o.md`) is a form of `Qwen3_5MoeForCausalLM`: Qwen3.6-35B-A3B's text
+geometry, converted from OpenBMB's safetensors (`minicpm_o_5_5`) with the release's SigLIP tower of
+two window mergers (the `vision` component), a picture's slices placed on one canvas of rotary
+positions, and Qwen2's word split. It hears sound (`--audio`, `docs/media.md#sound`) through the
+release's Whisper encoder (the `audio` component; `src/models/whisper`, resident, streamed from
+pinned memory or FP32 on CPU threads), alone or as the track between a video's frames; every
+protocol carries sound, and `/v1/audio/transcriptions` writes it down.
 Qwen3.8-Flash-Next (`Qwen4ExpForCausalLM`,
 `src/models/qwen4_exp`) is a second, explicit family with its own load, executor and Engine core
 (`runtime/engine/qwen4_exp_core`); it shares the Qwen3.5 frontend and Vision tower, runs up to

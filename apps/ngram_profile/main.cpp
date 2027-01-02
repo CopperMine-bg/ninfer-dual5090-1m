@@ -264,7 +264,7 @@ void for_each_document(const std::vector<std::filesystem::path>& texts,
                 thinking = json["enable_thinking"].get<bool>();
             }
             const auto prepared = hash.frontend->prepare(
-                product::prompt_from_messages_json(line, thinking, false));
+                product::prompt_from_messages_json(line, thinking, {}));
             visit(prepared.token_ids());
         }
     }

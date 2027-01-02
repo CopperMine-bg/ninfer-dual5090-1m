@@ -381,8 +381,9 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
       ngram_draft_window(plan.ngram_draft_window), ngram_min_match(plan.ngram_min_match),
       speculative_backend(plan.speculative_backend), kv_storage(plan.kv_storage),
       proposal_head(plan.proposal_head), rope_yarn(plan.rope_yarn),
-      mtp_attention_window(plan.mtp_attention_window), vision_enabled(plan.features.vision),
-      use_cuda_graph(plan.use_cuda_graph), causal_scoring(plan.causal_scoring),
+      mtp_attention_window(plan.mtp_attention_window), vision_enabled(plan.features.media()),
+      use_cuda_graph(plan.use_cuda_graph), allow_eager_on_oom(plan.allow_eager_on_oom),
+      causal_scoring(plan.causal_scoring),
       gumbel_sampling(plan.gumbel_sampling), kv_payload_bytes(plan.persistent.kv_payload_bytes),
       kv_host_pages(plan.kv_host_pages), graph_allowance_bytes(plan.graph_allowance_bytes),
       workspace_plan(plan.workspace),
@@ -453,7 +454,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
     }
     if (plan.features.overlay_vision()) {
         EvictableWeightPool* const pool = parameters.model.weight_pool();
-        if (pool == nullptr || !parameters.model.vision_overlay() || !workspace_plan.vision ||
+        if (pool == nullptr || !workspace_plan.vision ||
             workspace_plan.vision_bridge_bytes == 0 ||
             workspace_plan.vision_bridge_offset + workspace_plan.vision_bridge_bytes >
                 workspace_storage.capacity()) {
@@ -484,7 +485,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
     }
     // One unpublished descriptor is reserved for the single in-flight active-capture snapshot.
     // Published private/shared address spaces remain bounded by P + S; the transaction slot lets a
-    // full shared catalog replace one entry without releasing the old checkpoint before the new
+    // full shared pool replace one entry without releasing the old checkpoint before the new
     // snapshot has been prepared.
     if (address_capacity64 == std::numeric_limits<std::uint32_t>::max()) {
         throw std::overflow_error("Qwen3.5 KV transaction address capacity exceeds uint32");
@@ -600,28 +601,27 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
             state_images->host_layout(), context_cache.host_state_slots);
         host_state_phase.complete(host_state_bytes, host_state_bytes);
     }
-    // The pool's last slots are the lanes' stop-string hold images, outside the catalog.
+    // The pool's last slots are the lanes' stop-string hold images, outside the state store.
     stop_hold_slots_ = stop_hold_slots(context_cache, max_concurrency);
     if (state_images->slot_count() <= 0 ||
         stop_hold_slots_ >= static_cast<std::uint32_t>(state_images->slot_count())) {
         throw std::logic_error("Qwen3.5 StateImage pool does not cover its stop-string holds");
     }
     stop_hold_free_ = stop_hold_slots_ >= 64U ? ~0ULL : (1ULL << stop_hold_slots_) - 1ULL;
-    const std::uint32_t catalog_state_slots =
+    const std::uint32_t managed_state_slots =
         static_cast<std::uint32_t>(state_images->slot_count()) - stop_hold_slots_;
     const std::uint64_t logical_state_capacity =
-        static_cast<std::uint64_t>(catalog_state_slots) + context_cache.host_state_slots;
+        static_cast<std::uint64_t>(managed_state_slots) + context_cache.host_state_slots;
     if (logical_state_capacity > std::numeric_limits<std::uint32_t>::max()) {
         throw std::overflow_error("Qwen3.5 logical StateImage capacity exceeds uint32");
     }
     state_store = std::make_unique<StateImageStore>(
         *state_images, host_state_images.get(), static_cast<std::uint32_t>(logical_state_capacity),
-        catalog_state_slots);
+        managed_state_slots);
     pressure_private_owner_scratch_.resize(continuation_capacity);
     pressure_shared_owner_scratch_.resize(shared_prefix_capacity);
     pressure_private_drop_scratch_.resize(continuation_capacity);
-    const std::size_t pressure_checkpoint_capacity =
-        2U + context_cache.max_long_anchors_per_continuation.value_or(0U);
+    constexpr std::size_t pressure_checkpoint_capacity = 2U;
     for (auto& dropped : pressure_private_drop_scratch_) {
         dropped.reserve(pressure_checkpoint_capacity);
     }
@@ -664,6 +664,10 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
             throw std::logic_error("DFlash StateImage has no local fixed state");
         }
         dflash.emplace(backing, *plan.persistent.dflash, *local);
+        if (const auto& draft = parameters.draft; draft && draft->selector) {
+            dflash->predecessor_codebook = draft->selector->predecessor_codebook;
+            dflash->successor_codebook   = draft->selector->successor_codebook;
+        }
         if (const dspine::Model* drafter = parameters.dspine) {
             const auto& text   = parameters.text;
             const auto& config = parameters.model.config().text;
@@ -911,7 +915,6 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
         sequence.ledger.reserve(static_cast<std::size_t>(capacity) + 1ULL);
         sequence.prefix_identity.reserve(static_cast<std::size_t>(capacity) + 1ULL);
         sequence.prefix_digests.reserve(static_cast<std::size_t>(capacity) + 1ULL);
-        sequence.long_anchors.reserve(context_cache.max_long_anchors_per_continuation.value_or(0));
         // One retained shared resume source can coexist with every fixed per-request candidate
         // and, when a request asks for it, every prefix-grid candidate.
         sequence.shared_prefix_references.reserve(8U + kPrefixGridCandidates);
@@ -1010,6 +1013,15 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
             work, device.stream);
         device.synchronize();
         work.reset();
+    }
+    // Beside experts kept off the GPU the device cache takes the room. A model suspend gives back
+    // all device memory and keeps the addresses in the graphs, which these copies do not do.
+    if (dflash && dflash->predecessor_codebook.data != nullptr && !experts &&
+        !suspendable.enabled) {
+        const Tensor& table = dflash->predecessor_codebook;
+        (void)dflash->codebooks.place(
+            dflash->predecessor_codebook.data, dflash->successor_codebook.data,
+            std::size_t(table.ne[0]) * table.ne[1] * sizeof(std::uint16_t), graph_allowance_bytes);
     }
     if (use_cuda_graph) {
         StartupPhaseScope graph_phase(startup_observer, StartupPhase::CudaGraphPrepare);
@@ -1173,6 +1185,7 @@ void ProgramImpl::synchronize_transfer_streams() const {
 }
 
 ProgramImpl::~ProgramImpl() noexcept {
+    finish_disk_reads();
     for (std::size_t rank = 0; rank < transfer_streams.size(); ++rank) {
         (void)ninfer::wait_for_stream(transfer_streams[rank]);
         (void)ninfer::wait_for_stream(compute_streams[rank]);
@@ -1417,7 +1430,7 @@ MemorySummary ProgramImpl::memory_summary() const noexcept {
             .handoff_capacity_bytes = workspace_plan.vision->handoff_capacity_bytes,
             .handoff_active_bytes   = active_handoff_bytes,
             .handoff_peak_bytes     = vision_handoff_peak_bytes,
-            .residency = parameters.model.cpu_vision()
+            .residency = parameters.model.options().cpu_vision()
                              ? VisionResidency::Cpu
                              : (workspace_plan.vision_resident ? VisionResidency::Resident
                                                                : VisionResidency::Overlay),
@@ -1448,12 +1461,22 @@ MemorySummary ProgramImpl::memory_summary() const noexcept {
     out.kv_recall_index_bytes        = kv_recall ? kv_recall->index_bytes() : 0;
     out.host_state_image_bytes       = state_images->host_layout().image_bytes;
     out.host_kv_page_group_bytes     = text_host_kv_page_stride;
-    out.host_cache_budget_bytes      = context_cache.host_cache_budget_bytes.value_or(0);
+    out.host_cache_budget_bytes      = context_cache.host_budget().value_or(0);
     if (host_state_images) {
         out.host_state_capacity_slots = host_state_images->capacity();
         out.host_state_occupied_slots = host_state_images->occupied();
     }
-    if (host_kv_arena) {
+    if (hybrid_) {
+        const auto& config = hybrid_->index().config();
+        const auto stats = hybrid_stats();
+        // With a shared pool each capacity is the maximum when the
+        // other class is empty. The two maxima are not additive.
+        out.host_state_capacity_slots =
+            config.host_image_limit.value_or(config.host_slabs / config.image_slabs);
+        out.host_state_occupied_slots = stats.host_state_slots;
+        out.host_kv_capacity_bytes = config.kv_limit() * stats.host_slab_bytes;
+        out.host_kv_occupied_bytes = stats.host_kv_slabs * stats.host_slab_bytes;
+    } else if (host_kv_arena) {
         out.host_kv_capacity_bytes = host_kv_arena->capacity_bytes();
         out.host_kv_occupied_bytes = host_kv_arena->occupied_bytes();
     }

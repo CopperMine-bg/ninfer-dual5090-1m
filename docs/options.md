@@ -44,9 +44,9 @@ Past the model's native window, YaRN at factor `--max-context` / native instead 
 
 #### `--rope-yarn-factor`
 
-`--rope-yarn-factor F` · **Default** `1` (as `--rope-yarn` decides)
+`--rope-yarn-factor F` · **Default** `1` (as `--rope-yarn` decides, or the factor of a model released with YaRN)
 
-YaRN at a fixed factor in `[1,4]` for every position whatever `--max-context` is; it grows neither the default context nor the KV pool.
+YaRN at a fixed factor in `[1,4]` for every position whatever `--max-context` is; it grows neither the default context nor the KV pool. A model whose own configuration scales its rotation ([Agnes-3.1-Pro](https://iamwavecut.github.io/ninfer-all/docs/qwen4-conversion.html#agnes-31-pro), factor 4) carries that factor in its artifact and runs with it unless this option names another one above `1`.
 
 #### `--rope-scaling-factor`
 
@@ -210,7 +210,9 @@ With host or disk experts, device memory for the most used experts; native Qwen,
 
 Pin at most `N` MiB of host experts. The remaining experts stay in [locked host memory](#--expert-locked-mib)
 or in the artifact files. The [expert profile](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#host-experts-that-do-not-all-fit)
-determines the order when available. Otherwise the engine uses artifact order.
+determines the order when available. Otherwise the engine uses artifact order. Experts that the
+files hold [trade places](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#each-expert-in-the-cache-or-in-pinned-memory)
+with pinned ones as they leave the device cache.
 
 On Windows and WSL2 every GPU in use maps the pinned memory, and all these mappings share one
 budget. The automatic allowance is what remains of it divided by the number of physical GPUs, less
@@ -294,6 +296,12 @@ Host or disk experts: fill the expert cache from counts recorded for the same ar
 
 Host or disk experts: record expert counts for this artifact after requests.
 
+#### `--expert-map`
+
+`--expert-map FILE` · **Default** none
+
+Host or disk experts: count every expert's routes in `FILE` while serving, for a viewer in another process ([expert map](https://iamwavecut.github.io/ninfer-all/docs/expert-map.html)).
+
 #### `--expert-mirror`
 
 `--expert-mirror DIR` · **Default** none
@@ -375,6 +383,40 @@ Qwen3.8-Flash-Next: run without the n-gram table, a non-standard experimental mo
 `--kv-dtype bf16|fp16|int8|fp8|rk8v4|rk4v4|rk4v4-e8|rk2v4-e8|nvfp4|k8v4|bf16p|sk4v4|sk4v2|sk2v2|mxfp8` · **Default** `bf16`; `mxfp8` for Inkling 2; `fp8` for Mistral 5 Nano
 
 KV-cache storage. `fp16` is [native FP16 for Flash-Next and Edge0](https://iamwavecut.github.io/ninfer-all/docs/flash-memory.html#native-fp16-kv), with FP32 K/V production and one FP16 rounding; for Gemma 4, Flint, Inkling 2 and Muse Glimmer it names the F16 cache that `bf16` selects; Qwen3.5-core models and DeepSeek-V4.1 refuse it. `rk8v4` is opt-in RotorQuant, `rk4v4` opt-in Lloyd-Max 4-bit keys, `rk4v4-e8` opt-in E8-lattice INT4 keys and `rk2v4-e8` opt-in E8 root-code keys; those nine are accepted on every build target; `bf16p` is opt-in BF16 packed losslessly into 23% fewer bytes, for Qwen3.5 and Qwen3.8-Flash-Next from sm_75, without `--tensor-attention positions` (see [Context and memory](https://iamwavecut.github.io/ninfer-all/docs/memory.html#context-and-memory)); for Qwen3.8-Flash-Next it is the storage of the sparse-attention layers' KV; for Gemma 4 the sliding-window blocks' K and V, with the full-attention blocks' one value plane in an unrotated coding (see [Gemma 4](https://iamwavecut.github.io/ninfer-all/docs/gemma4.html#kv-cache-formats)); for Inkling 2 the eight full-attention visits' planes, `int8` (int8 G64 keys and values) or int8 G64 (`rk8v4`) or Lloyd-Max 4-bit (`rk4v4`) keys over packed int4 values, `fp8` (E4M3 keys and values, one FP16 scale a row), `nvfp4` (NVFP4 keys and values), `k8v4` (those E4M3 keys over NVFP4 values), `rk4v4-e8` (E8-lattice INT4 keys over packed int4 values) or `rk2v4-e8` (E8 root-code keys over the same values), all unrotated, with the sliding visits' rings F16, and `bf16p` refused; `mxfp8`, E4M3 values over a power-of-two scale per 32, stores those planes for Inkling 2, its default (see [Inkling 2](https://iamwavecut.github.io/ninfer-all/docs/inkling2.html#kv-cache)); for Flint the 14 full-attention blocks' planes, in the same formats as Muse Glimmer's below (see [Flint](https://iamwavecut.github.io/ninfer-all/docs/flint.html#kv-cache)); for Muse Glimmer the 13 full-attention layers' planes, `int8` (int8 G64 keys and values), `rk8v4` (int8 G64 keys over packed int4 values), `rk4v4` (Hadamard-rotated Lloyd-Max 4-bit keys over the same values), `fp8` (E4M3 keys and values, one FP16 scale a row), `nvfp4` (NVFP4 keys and values), `k8v4` (those E4M3 keys over NVFP4 values), `mxfp8` (E4M3 over a power of two per 32), `rk4v4-e8` (rotated E8-lattice INT4 keys over packed int4 values) or `rk2v4-e8` (rotated E8 root-code keys over the same values), with the sliding layers' rings F16, and `bf16p` refused, as its F16 values do not pack into BF16 without loss (see [Muse Glimmer](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#kv-cache)); DeepSeek-V4.1 keeps the release's FP8/FP4 caches (`bf16` only). Mistral 5 Nano keeps its target layers' keys, values and index keys in E4M3 rows (`fp8`, its default; `int8`, `mxfp8` and `bf16p` select them too) or BF16 rows (`bf16`, `fp16`), or codes the keys and values in `k8v4`, `nvfp4`, `rk8v4`, `rk4v4`, `rk4v4-e8` or `rk2v4-e8` with the index keys exact ([Mistral 5 Nano](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#model-execution)). `sk4v4`, `sk4v2` and `sk2v2` are opt-in [sealed pages](https://iamwavecut.github.io/ninfer-all/docs/memory.html#sealed-kv): four or two bits a key and a value, trellis-coded a 64-token page at a time, for every family but Gemma 4, DeepSeek-V4.1 and Hy4-Flash, on every build target (Mistral 5 Nano: its keys and values, the index keys exact).
+
+#### `--kv-hadamard`
+
+`--kv-dtype int8 --kv-hadamard off|64|128` · **Default** `off`
+
+This experiment applies a fixed sign pattern and a Walsh-Hadamard transform to each query
+and key in the 128-wide full-attention layers of Flint, Inkling 2 (including Neutrino-2)
+and Muse Glimmer. Width 64 transforms two halves independently. Width 128 transforms
+the whole row. The key and query scale factors preserve the dot product before quantization.
+The INT8 group size stays 64. Rotation leaves values and windowed layers unchanged.
+
+#### `--kv-center`
+
+`--kv-center off|k|v|kv` with `--kv-dtype int8` or `--kv-dtype fp8` · **Default** `off`
+
+On the same models, keep the first 32 keys or 64 values of each full-attention head
+in the selected format without centering. Compute a separate mean for each coordinate of the decoded
+prefix. Subtract it before encoding each later row and add it back after decoding.
+`k` selects keys, `v` selects values and `kv` selects both. A short sequence keeps its usual
+encoding. Branches use a center only when the shared history contains the entire prefix.
+
+The engine recomputes each mean from the stored rows so that chunk boundaries and
+checkpoint restores use the same reference. Each selected plane uses 256 bytes of scratch
+per sequence and local KV head. Layers reuse the scratch.
+
+With INT8, you can combine both options. For example, `--kv-dtype int8 --kv-hadamard 128
+--kv-center kv` rotates the keys before it computes their mean. It centers the values in their
+original coordinates. The attention kernel adds the means after it decodes the INT8 groups.
+The rotation alone does not change how the engine stores values.
+
+Both options require the indicated explicit storage format. They apply to the unrotated
+128-wide planes only. The engine rejects an incompatible model or format. Disk caches are
+separate for each setting. Either experiment can change generated tokens, perplexity and
+speed. Compare each setting with `off` on your own workload.
 
 #### `--kv-resident`
 
@@ -489,7 +531,7 @@ one-token decode. Use one slot, one GPU, unsealed F16 KV and W4A16 decode, witho
 
 For [Muse Glimmer](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#proposal-trees)
 with explicit `--spec dflash2`, verify alternate continuations. Use one slot, one GPU,
-unsealed F16 KV and a fixed draft limit. This disables timed probes and excludes
+any KV format but the sealed ones and a fixed draft limit. This disables timed probes and excludes
 probability floors. Context lookup takes priority. Greedy requests without penalties,
 grammar, banned words or logprobs use the tree when there is no copy. Other requests
 use the chain.
@@ -545,7 +587,7 @@ MTP only: the draft head attends to the first 64 keys and the newest `N` before 
 
 `--lookup-ngram N` · **Default** `0` (off); without `--spec` `8` for Flint, and for Hy4-Flash with device or host experts, up to `--max-concurrency 8`, where its artifact has no draft model, and beside the automatic MTP of Qwen4-35B-A3B (with device experts up to `--max-concurrency 32`, with host or disk experts on one device at `1`) and of Gemma 4 26B-A4B with device experts up to `--max-concurrency 8`, beside Mistral 5 Nano's automatic MTP, beside Muse Glimmer's automatic DFlash2 (alone for an artifact without its drafter), and, for the [rows of tables](https://iamwavecut.github.io/ninfer-all/docs/ngram.html#rows-of-a-table) alone, beside Hy4-Flash's automatic DFly2 and, at `--max-concurrency 1` on one device, Qwen3.8-Flash-Next's automatic drafter; `24` beside Inkling 2's automatic DSpark and Neutrino-2's automatic `eagle3`
 
-Context-lookup drafting alongside `--spec` (Flint, DeepSeek-V4.1, Hy4-Flash, Inkling 2, Mistral 5 Nano and Muse Glimmer also without it): the last `N` tokens are matched against the sequence so far and what followed is proposed (up to `--lookup-draft-tokens`), from the occurrence the sequence was already copying while it still matches, for 64 tokens past an edit from the nearest occurrence of its last four tokens within 64 positions of that copy (`N` above 4), else from the newest. Where the sequence is a table, a numbered list or an array of records, the [next rows](https://iamwavecut.github.io/ninfer-all/docs/ngram.html#rows-of-a-table) are proposed with their numbers counted on. Exact, since verification rejects a wrong guess.
+Context-lookup drafting alongside `--spec` (Flint, DeepSeek-V4.1, Hy4-Flash, Inkling 2, Mistral 5 Nano and Muse Glimmer also without it): the last `N` tokens are matched against the sequence so far and what followed is proposed (up to `--lookup-draft-tokens`), from the occurrence the sequence was already copying while it still matches, for 64 tokens past an edit from the nearest occurrence of its last four tokens within 64 positions of that copy (`N` above 4), else from the newest. A text that the output writes with other JSON escapes than its source has is [copied too](https://iamwavecut.github.io/ninfer-all/docs/ngram.html#copies-into-and-out-of-json-strings). Where the sequence is a table, a numbered list or an array of records, the [next rows](https://iamwavecut.github.io/ninfer-all/docs/ngram.html#rows-of-a-table) are proposed with their numbers counted on. Exact, since verification rejects a wrong guess.
 
 #### `--lookup-draft-tokens`
 
@@ -663,7 +705,7 @@ Fuse attention and MLP input normalization with FP8 A8 quantization on eligible 
 
 Fuse the GDN output norm with FP8 A8 quantization on eligible projections.
 
-### Vision
+### Vision and audio
 
 #### `--vision`
 
@@ -671,11 +713,17 @@ Fuse the GDN output norm with FP8 A8 quantization on eligible projections.
 
 Enable image/video input and load Vision GPU allocations.
 
+#### `--audio`
+
+**Default** off
+
+Accept sound: load the model's audio tower, which `--vision-residency` places as it does the Vision tower. Audio parts of the messages and the [sound of their videos](https://iamwavecut.github.io/ninfer-all/docs/media.html#sound) need it. Refused by a model without an audio tower.
+
 #### `--vision-residency`
 
 `--vision-residency auto|resident|overlay|cpu` · **Default** `auto`
 
-`auto` is `overlay` with the routed experts off the GPU, the tower's memory then holding more of them (a Qwen3.5-core model's tower stays), or where the tower leaves the requests' context too little device memory, and `resident` otherwise ([Vision residency](https://iamwavecut.github.io/ninfer-all/docs/server-drafting.html#vision-residency)). `overlay` keeps the Vision tower host-pinned and borrows device memory per image from the evictable text weight tail (no resident Vision cost; needs CUDA VMM); for Gemma 4 the tower's blocks stay pinned and stream through a two-block device window. `--vision-offload on|off` is accepted as an alias for `overlay|resident`. `cpu` encodes on CPU threads from host FP32 weights, with no device Vision memory and `--vision-max-merged` capped at 256 unless given. Qwen3.8-Flash-Next and Qwen4 keep it resident or, with `overlay`, in pinned memory, each item's blocks streaming through a window that starts the first device's workspace, sized at startup for `--vision-max-merged`, and refuse `cpu` ([Qwen3.8-Flash-Next](https://iamwavecut.github.io/ninfer-all/docs/flash-memory.html#sequences-kv-and-the-context-cache)); DeepSeek-V4.1 keeps it resident or, with `overlay`, streams its blocks from pinned memory through a two-block device window, and refuses `cpu` ([DeepSeek-V4.1](https://iamwavecut.github.io/ninfer-all/docs/deepseek-v41.html#images)); Inkling 2, Mistral 5 Nano and Muse Glimmer do the same ([Inkling 2](https://iamwavecut.github.io/ninfer-all/docs/inkling2.html), [Mistral 5 Nano](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html), [Muse Glimmer](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#images-and-video)).
+`auto` is `overlay` with the routed experts off the GPU, the tower's memory then holding more of them (a Qwen3.5-core model's tower stays), or where the tower leaves the requests' context too little device memory, and `resident` otherwise ([Vision residency](https://iamwavecut.github.io/ninfer-all/docs/server-drafting.html#vision-residency)). `overlay` keeps the Vision tower host-pinned and borrows device memory per image from the evictable text weight tail (no resident Vision cost; needs CUDA VMM); for Gemma 4 the tower's blocks stay pinned and stream through a two-block device window. `--vision-offload on|off` is accepted as an alias for `overlay|resident`. `cpu` encodes on CPU threads from host FP32 weights, with no device Vision memory and `--vision-max-merged` capped at 256 unless given. Qwen3.8-Flash-Next and Qwen4 keep it resident or, with `overlay`, in pinned memory, each item's blocks streaming through a window that starts the first device's workspace, sized at startup for `--vision-max-merged`, and refuse `cpu` ([Qwen3.8-Flash-Next](https://iamwavecut.github.io/ninfer-all/docs/flash-memory.html#sequences-kv-and-the-context-cache)); DeepSeek-V4.1 keeps it resident or, with `overlay`, streams its blocks from pinned memory through a two-block device window, and refuses `cpu` ([DeepSeek-V4.1](https://iamwavecut.github.io/ninfer-all/docs/deepseek-v41.html#images)); Inkling 2, Mistral 5 Nano, Muse Glimmer and Hy4-Flash do the same ([Inkling 2](https://iamwavecut.github.io/ninfer-all/docs/inkling2.html), [Mistral 5 Nano](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html), [Muse Glimmer](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#images-and-video), [Hy4-Flash](https://iamwavecut.github.io/ninfer-all/docs/hy4-flash.html#images)).
 
 #### `--vision-cpu`
 
@@ -687,7 +735,7 @@ Enable image/video input and load Vision GPU allocations.
 
 `--vision-max-merged N` · **Default** 16384
 
-Merged-token budget of one media item; larger media downscales at preprocessing. Gemma 4: the most soft tokens an image or video frame may take, rounded down to its budgets 70, 140, 280, 560, 1120 (an image takes 280, 70 with `detail: low` and this bound with `detail: high`; a video frame 70). DeepSeek-V4.1: the most prompt positions an image's span takes, at most the release's 1024 (a quarter with `detail: low`). Mistral 5 Nano: the most cells an image takes, at most 3025 and the context.
+Merged-token budget of one media item; larger media downscales at preprocessing. Gemma 4: the most soft tokens an image or video frame may take, rounded down to its budgets 70, 140, 280, 560, 1120 (an image takes 280, 70 with `detail: low` and this bound with `detail: high`; a video frame 70). DeepSeek-V4.1: the most prompt positions an image's span takes, at most the release's 1024 (a quarter with `detail: low`). Mistral 5 Nano: the most cells an image takes, at most 3025 and the context. Hy4-Flash: the most prompt positions an image takes, at most 5120.
 
 #### `--vision-min-merged`
 
@@ -705,15 +753,20 @@ Opt-in native adaptive video geometry for Qwen4/Flash-Next; bounded by the Visio
 
 #### `--no-cuda-graph`
 
-**Default** graphs on
+**Default** automatic
 
-Disable CUDA Graph decode; Gemma 4, Flint, DeepSeek-V4.1, Inkling 2, Mistral 5 Nano, Muse Glimmer and Hy4-Flash with every expert on the GPU then keep 256 MiB free for kernel loading instead of their 320 MiB graph reserve.
+The engine tries CUDA Graphs. If graph installation runs out of device memory before a launch,
+the affected shape runs eagerly. If a fixed graph family fails during startup, the engine can
+release the unpublished instance and load it once more with graphs off. It reports this retry.
+A failed launch never triggers eager replay.
+
+Disable CUDA Graph decode. Gemma 4, Flint, DeepSeek-V4.1, Inkling 2, Mistral 5 Nano, Muse Glimmer and Hy4-Flash with every expert on the GPU then keep 256 MiB free for kernel loading instead of their 320 MiB graph reserve.
 
 #### `--cuda-graph`
 
 **Default** see `--no-cuda-graph`
 
-Decode in CUDA Graphs, as by default: undoes a configuration file's `cuda-graph = false`. Qwen4-35B-A3B's experts split between the GPU and the host then also keep their per-layer staging, whatever the cache holds.
+Enable graphs and report graph allocation failures. This overrides `cuda-graph = false` in a configuration file. Qwen4-35B-A3B's experts split between the GPU and the host then also keep their per-layer staging, whatever the cache holds.
 
 #### `--gpu-clock-floor`
 
@@ -843,7 +896,7 @@ Draw sampled tokens by Gumbel-max over keyed noise, and the drafts of MTP-style 
 
 #### `--lora`
 
-Available on Qwen3.5-core, Mistral 5, [Qwen4-35B-A3B, Inkling 2 Mini, DeepSeek-V4.1-Flash 1214](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#openuncensored-direction-adapters) and [Muse Glimmer](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#lora-adapters-on-muse-glimmer).
+Available on Qwen3.5-core, Mistral 5, [Qwen4-35B-A3B, Agnes-3.1-Flash, Inkling 2 Mini, DeepSeek-V4.1-Flash 1214](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#openuncensored-direction-adapters) and [Muse Glimmer](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#lora-adapters-on-muse-glimmer).
 
 `--lora FNAME[,...]`, `--lora-scaled FNAME:SCALE[,...]` · **Default** none
 

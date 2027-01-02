@@ -22,6 +22,10 @@ ninfer_add_test(ninfer_multi_gpu_test
           "${CMAKE_CURRENT_LIST_DIR}/../test_tensor_parallel.cu"
   LIBRARIES ninfer_core)
 
+ninfer_add_test(ninfer_expert_exchange_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_expert_exchange.cpp"
+  LIBRARIES ninfer_core)
+
 ninfer_add_test(ninfer_io_priority_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_io_priority.cpp"
   LIBRARIES ninfer_core)
@@ -42,9 +46,30 @@ ninfer_add_test(ninfer_expert_tier_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_expert_tier.cpp"
   LIBRARIES ninfer_core)
 
+ninfer_add_test(ninfer_expert_map_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_expert_map.cpp"
+  LIBRARIES ninfer_core)
+
 ninfer_add_test(ninfer_expert_delivery_test STANDALONE
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_expert_delivery.cu"
   LIBRARIES ninfer_core)
+
+# Check the graph copy policy before the process opens a CUDA device.
+foreach(mode limited copy normal unset)
+  add_test(NAME ninfer_expert_connections_${mode}_test
+    COMMAND ninfer_expert_delivery_test --connections ${mode})
+  set_tests_properties(ninfer_expert_connections_${mode}_test PROPERTIES
+    ENVIRONMENT_MODIFICATION "NINFER_MISS_COPY_KERNEL=unset:")
+endforeach()
+set_tests_properties(ninfer_expert_connections_unset_test PROPERTIES
+  ENVIRONMENT_MODIFICATION "NINFER_MISS_COPY_KERNEL=unset:;CUDA_DEVICE_MAX_CONNECTIONS=unset:;CUDA_DEVICE_MAX_COPY_CONNECTIONS=unset:")
+set_tests_properties(ninfer_expert_connections_limited_test PROPERTIES
+  ENVIRONMENT "CUDA_DEVICE_MAX_CONNECTIONS=2"
+  ENVIRONMENT_MODIFICATION "NINFER_MISS_COPY_KERNEL=unset:;CUDA_DEVICE_MAX_COPY_CONNECTIONS=unset:")
+set_tests_properties(ninfer_expert_connections_copy_test PROPERTIES
+  ENVIRONMENT "CUDA_DEVICE_MAX_CONNECTIONS=8;CUDA_DEVICE_MAX_COPY_CONNECTIONS=1")
+set_tests_properties(ninfer_expert_connections_normal_test PROPERTIES
+  ENVIRONMENT "CUDA_DEVICE_MAX_CONNECTIONS=8;CUDA_DEVICE_MAX_COPY_CONNECTIONS=8")
 
 ninfer_add_test(ninfer_vmm_graph_remap_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_vmm_graph_remap.cu"
@@ -148,9 +173,6 @@ if(NOT MSVC)
 endif()
 
 ninfer_add_test(ninfer_layout_test       SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_layout.cpp"
-  LIBRARIES ninfer_core)
-
-ninfer_add_test(ninfer_materialization_budget_test SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_materialization_budget.cpp"
   LIBRARIES ninfer_core)
 
 ninfer_add_test(ninfer_kv_cache_test

@@ -11,6 +11,7 @@
 #include "core/qtype.h"
 #include "core/tensor.h"
 #include "core/weight.h"
+#include "largest_error.h"
 #include "ninfer/ops/embedding.h"
 #include "ninfer/ops/linear.h"
 #include "ninfer/ops/linear_add.h"
@@ -254,7 +255,7 @@ Error compare(const std::vector<float>& got, const std::vector<double>& want) {
         const double d = double(got[i]) - want[i];
         num += d * d;
         den += want[i] * want[i];
-        worst = std::max(worst, std::abs(d));
+        ninfer::test::keep_largest(worst, std::abs(d));
         scale = std::max(scale, std::abs(want[i]));
     }
     // Outputs below the floor are zeros: a SwiGLU whose gates are all near -70 keeps about 1e-30, which
@@ -309,9 +310,27 @@ int run_type(const TypeCase& c, std::uint32_t seed, std::int32_t k, std::int32_t
         return 1;
     }
 
+    // The sum of the gate's rows: its product with a column is the sum of the column's gates.
+    std::vector<double> weight_sums(kK);
+    for (std::int32_t r = 0; r < kRows; ++r) {
+        for (std::int32_t i = 0; i < kK; ++i) { weight_sums[i] += exact[std::size_t(r) * kK + i]; }
+    }
+
     std::normal_distribution<float> normal(0.0f, 1.0f);
     std::vector<__nv_bfloat16> x_host(std::size_t(kK) * max_t);
     for (auto& v : x_host) { v = __float2bfloat16(normal(rng)); }
+    // A block's values share an offset, so one column's gates can all lie far below zero. Its SwiGLU
+    // outputs are then all near zero, and the activation's rounding changes each by a factor: the
+    // comparison would judge nothing (libstdc++'s draws) or fail a right product (MSVC's). Such a
+    // column is negated.
+    for (std::int32_t col = 0; col < max_t; ++col) {
+        __nv_bfloat16* x = x_host.data() + std::size_t(col) * kK;
+        double gates     = 0;
+        for (std::int32_t i = 0; i < kK; ++i) { gates += weight_sums[i] * __bfloat162float(x[i]); }
+        if (gates < 0) {
+            for (std::int32_t i = 0; i < kK; ++i) { x[i] = -x[i]; }
+        }
+    }
     const auto x_float = to_float(x_host);
     DeviceBuffer x_device(x_host.size() * sizeof(__nv_bfloat16));
     x_device.copy_from_host(x_host.data(), x_host.size() * sizeof(__nv_bfloat16));

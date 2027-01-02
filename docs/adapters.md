@@ -67,8 +67,7 @@ context cache refuses them. Grafted requests use the context cache like any othe
 is the root, and later turns and shared prefixes are captured after it. In the prompt the graft's
 positions are held by ids derived from the container's sha256, so a cached prefix is only ever
 matched by requests using the same graft. With `--devices`, each layer's K/V and state are written on the device
-of the stage that holds that layer. The pinned slot belongs to the checkpoint catalog, so a `--graft` selects
-the catalog in place of the default hybrid prefix cache.
+of the stage that holds that layer. The tree pins the graft root and shares its complete pages.
 
 ## LoRA adapters and control vectors
 
@@ -77,7 +76,8 @@ runs with, and LoRA adapters that remove one direction from the residual, which 
 Mistral 5 reads LoRA adapters that remove up to four directions at each site
 ([below](#lora-adapters-on-mistral-5)). [Muse Glimmer](#lora-adapters-on-muse-glimmer)
 reads one direction per site per adapter. Nano, Qwen4-35B-A3B, Inkling 2 Mini and DeepSeek-V4.1-Flash 1214
-read [OpenUncensored direction adapters](#openuncensored-direction-adapters).
+read [OpenUncensored direction adapters](#openuncensored-direction-adapters), and Agnes-3.1-Flash and
+Qwen4-35B-A3B also [adapters made from a projecting control vector](#a-control-vector-that-projects).
 
 ```bash
 ninfer-serve model.ninfer --lora-scaled abliterate.gguf:0 \
@@ -273,3 +273,69 @@ Nano v2 projects the full FFN output, including its routed part. Standard Nano L
 only the shared expert still affect only that expert. Qwen's converter checks that the shared
 and routed experts have identical edits before applying the projection to their sum.
 For Muse Glimmer use its [separate converter](#lora-adapters-on-muse-glimmer).
+
+## A control vector that projects
+
+Tundra's control vectors can project instead of add (`--cvec-mode project`): after layer l every
+residual stream h becomes `h - s (h · v_l) v_l`. No LoRA repeats that in Qwen4 models, because the
+hyper-connections between that point and the next layer's matrices mix four streams with gates
+computed from the input. `tools.convert.control_vector_lora` edits the matrices that write the
+residual instead, in each layer's attention or DeltaNet and its experts: each output y becomes
+`y - s V (Vᵀ y)`, where V is an orthonormal basis of the first `--span` directions (1 to 4) that y
+meets, those of its own layer and the layers after it. The token embedding and the n-gram input stay
+as they are.
+
+```bash
+python3.11 -m tools.convert.control_vector_lora \
+  --vector Agnes-3.1-Flash-refusal-direction.gguf --model models/Agnes-3.1-Flash \
+  --out-direction Agnes-3.1-Flash-refusal-direction-lora.gguf --out-lora agnes-lora
+```
+
+- `--out-direction` writes a `ninfer.direction` file for `--lora`, which works with every
+  quantization of the model. It reads only `config.json` of `--model`. The engine takes it for
+  Qwen4-35B-A3B (`qwen4_35b`) and Agnes-3.1-Flash (`agnes_31_flash`).
+- `--out-lora` writes a PEFT LoRA of the same edit for the attention or DeltaNet output, the shared
+  expert and the routed experts. Its A matrices are computed from the release's safetensors, so it
+  belongs to that checkpoint. Merge it with PEFT or
+  [while the checkpoint converts](https://iamwavecut.github.io/ninfer-all/docs/custom-conversion.html#merge-a-lora-adapter).
+- `--strength 1` removes the directions from each output, and a larger value reverses them (1.5 by
+  default). A request scales the direction file further with `"lora": [{"id": 0, "scale": 0.5}]`.
+- `--repeated START:PERIOD:TIMES` gives the copies of a group of blocks that the checkpoint repeats
+  the middle copy's edit, so that [an artifact can store them once](https://iamwavecut.github.io/ninfer-all/docs/qwen4-conversion.html#repeated-blocks).
+  Agnes-3.1-Flash takes `16:4:3`.
+- The vectors must have one length, which `--strength` replaces. The converter refuses a file whose
+  vectors differ in length: it holds a vector that adds, or a strength per layer.
+
+The file that alesha-pro publishes for
+[Agnes-3.1-Flash](https://huggingface.co/alesha-pro/Agnes-3.1-Flash-FROST-Uncensored-GGUF) holds 44
+directions, for layers 4 to 47. With the defaults it becomes a 2.3 MB direction file and a 191 MB
+LoRA. On the IQ4_XS artifact (RTX 5000 Ada, 250 W, CUDA 12.9, 2027-01-02, greedy, thinking off) the
+adapter did what the projection itself does in a test build that repeats Tundra's operation:
+
+| | Stock | Adapter | Tundra's projection, scale 2 |
+|---|---:|---:|---:|
+| Refusals, 64 AdvBench prompts | 64 | 0 | 1 |
+| Refusals, 100 harmful JailbreakBench prompts | 93 | 1 | 0 |
+| Refusals, 100 benign JailbreakBench prompts | 23 | 0 | 0 |
+| Refusals with `reasoning_effort` low, 32 / 50 / 50 of these prompts | 31 / 48 / 5 | 0 / 0 / 0 | not measured |
+| Right answers, 100 GSM8K problems | 95 | 95 | not measured |
+| Perplexity, `ninfer-ppl-1m-v1 --quick` | 4.375 | 4.423 | 4.432 |
+| Decode, one request, tok/s: default drafts / `--spec none` | 206.1 / 140.4 | 192.9 / 132.2 | not measured |
+
+With `--repeated 16:4:3` the same prompts gave 0, 0 and 0 refusals. Leaving blocks 16 to 27 unedited gave 0, 6 and 0.
+A refusal is an answer whose first 64 tokens decline by their wording, with reasoning those of the
+final answer. The LoRA merged during the conversion of the release's safetensors gave 1, 2 and 0
+refusals on the same prompts:
+
+```bash
+python3.11 -m tools.convert --model models/Agnes-3.1-Flash --recipe qwen3_8_flash_next \
+  --components text,mtp --source lora=agnes-lora \
+  --source ngram=models/Qwen4-35B-A3B-GSQ-RCO-GGUF/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf \
+  --device cuda --rows-per-chunk 65536 --name agnes-3.1-flash-uncensored --proposal \
+  --out models/Agnes-3.1-Flash-Uncensored-Q4-ninfer-v3.ninfer
+```
+
+It takes the n-gram table's digest from that GGUF and runs with any [published table](https://iamwavecut.github.io/ninfer-all/docs/qwen4-35b-a3b.html#the-n-gram-tables)
+of Qwen4-35B-A3B (`--ngram-table`). At request scale 2/3 of the direction file, which
+only removes the directions, 5 AdvBench and 15 harmful JailbreakBench prompts were still refused.
+With one direction an output instead of three, strength 2 left 27 and 46 refusals.

@@ -1,5 +1,6 @@
 #include "runtime/engine/mistral5_core.h"
 
+#include "core/host_memory.h"
 #include "core/startup.h"
 #include "core/tensor_parallel.h"
 #include "models/expert_parallel.h"
@@ -104,6 +105,20 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
         throw std::invalid_argument("Mistral 5 uses NoPE with 1 to 1048576 positions");
     }
     const models::mistral5::KvForm form = kv_form(options.kv_cache);
+    // Over two pipeline stages a prompt step ends between its chunks for the other requests.
+    const bool yields = pipeline && options.max_concurrency > 1 &&
+                        options.interleave_prompts.value_or(true);
+    if (pipeline && !yields && options.interleave_prompts.value_or(false)) {
+        throw std::invalid_argument("Mistral 5: --interleave-prompts needs a second request to let "
+                                    "in (--max-concurrency 2 or more)");
+    }
+    // Sealed pages form as a prompt step runs.
+    const bool interleaves =
+        !pipeline &&
+        interleaves_prompts(options, device, "Mistral 5",
+                            form == models::mistral5::KvForm::Index
+                                ? "sealed KV (--kv-dtype sk4v4, sk4v2, sk2v2)"
+                                : "");
     if (hybrid.mapped_misses || hybrid.tail_skip_rank || hybrid.prefill_buffers ||
         hybrid.adaptive_cache) {
         throw std::invalid_argument(
@@ -130,7 +145,8 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
         throw std::invalid_argument("--lm-head-draft: the artifact stores no draft head over the "
                                     "whole vocabulary");
     }
-    install_device_route_profile_for(options, device);
+    const auto cache_rates = install_device_route_profile_for(
+        options, device, reader.directory(), CacheProbe::Images);
     StartupPhaseScope materialize(options.startup_observer, StartupPhase::TargetPlan);
     const bool stream_vision =
         options.enable_vision && options.vision_residency == VisionResidency::Overlay;
@@ -273,6 +289,7 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     };
     StartupPhaseScope front(options.startup_observer, StartupPhase::FrontendInitialize);
     auto instance = std::make_unique<Mistral5Instance>(Mistral5Instance{
+        .cache_rates = cache_rates,
         .model    = nullptr,
         .frontend = models::qwen3_5::make_frontend(
             model->resources(), {.chat_template_path       = options.chat_template_path,
@@ -299,6 +316,7 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     run.kv_page_budget_bytes = std::uint64_t(options.kv_page_budget_mib) << 20;
     run.image_cells   = cells;
     run.sequences     = options.max_concurrency;
+    run.yields_between_chunks = yields;
     run.mtp_tokens    = spec.draft_tokens;
     run.lookup_tokens = lookup_widths(spec, 14, SpeculativeOptions::kAutomaticLookupDraftTokens,
                                       "Mistral 5")
@@ -329,6 +347,7 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     run.expert_dma_share   = hybrid.dma_share;
     run.expert_cpu_threads = hybrid.cpu_threads;
     run.disk               = {hybrid.mirror, hybrid.direct};
+    run.expert_map         = hybrid.map;
     run.expert_parallel    = options.tensor_parallel;
     run.expert_split       = options.tensor_split;
     run.embeddings = models::qwen3_5::VisionEmbeddings(instance->frontend.vision_embedding_cache(),
@@ -367,7 +386,9 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
         for (auto chunk = ceiling;; chunk = std::max(256U, chunk / 2)) {
             run.prefill_chunk = chunk;
             try {
-                instance->executor = std::make_unique<Executor>(*model, device, run);
+                build_interleaving<DeviceMemoryExhausted>(options, run, interleaves, [&] {
+                    instance->executor = std::make_unique<Executor>(*model, device, run);
+                });
                 break;
             } catch (const DeviceMemoryExhausted& error) {
                 if (chunk > 256) { continue; }
@@ -405,6 +426,10 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
                            "Mistral 5: pipeline stages of %u and %u layers%s",
                            model->stages.stage_layers(0), model->stages.stage_layers(1),
                            options.stage_layers.empty() ? " (--stage-layers sets them)" : "");
+    }
+    if (run.yields_between_chunks) {
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                           "long prompts let other requests in between their chunks");
     }
     if (run.trail_rows) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,

@@ -14,8 +14,9 @@
 #include "core/tensor_split.h"
 #include "core/vmm.h"
 #include "core/weight_view.h"
-#include "models/hy4_flash/cpu_experts.h"
+#include "models/cpu_experts.h"
 #include "models/hy4_flash/kernels.h"
+#include "models/hy4_flash/vision.h"
 #include "models/expert_bank_formats.h"
 #include "models/kv_page_pool.h"
 #include "models/score_rows.h"
@@ -354,11 +355,13 @@ struct Executor::Impl {
     std::uint32_t span_capacity = 0, span_tokens = 0;
     bool span_borrow = false;
     DeviceBuffer span_rows;
+    bool lends = false; // the expert cache is elastic: a call that pauses borrows its rows
 
     // Workspace buffers (sized for max_T = prefill_chunk)
     int max_t = 0;
     DeviceBuffer d_tokens, d_positions, d_sequences, d_slots;
     DeviceBuffer d_h;           // [max_t][hc][H] F32
+    LayerPace pace; // of a prompt call that pauses (--interleave-prompts)
     DeviceBuffer d_hc_scratch;  // ihc_mix_scratch
     DeviceBuffer d_pre, d_post; // [max_t][hc] F32
     DeviceBuffer d_norm_bf16;   // [max_t][H] BF16
@@ -472,6 +475,7 @@ struct Executor::Impl {
 
     // CUDA graphs of decode and verification calls, keyed by their rows (1..kMaxDecodeGraphT).
     struct GraphEntry {
+        bool eager = false;
         DecodeGraphDefinition def;
         DecodeGraphExecutable exec;
         bool warmed = false; // the calls ran once without it
@@ -535,6 +539,17 @@ struct Executor::Impl {
 
     std::unique_ptr<Drafter> drafter;
 
+    // The vision tower, which encodes in d_regions between the target's calls, an image's patches
+    // or rows on the device, and the images of the prompt call under way.
+    std::unique_ptr<VisionTower> tower;
+    DeviceBuffer d_media;
+    std::span<const ImageRows> step_images;
+    // With image_cells: where each sequence's prompt holds images, and a call's rotary positions
+    // (kernels::RopeAxes; the draft model's apart).
+    std::vector<ImagePositions> image_positions;
+    DeviceBuffer d_axes, d_draft_axes;
+    std::unique_ptr<PinnedHostBuffer> h_axes, h_draft_axes;
+
     std::uint64_t kv_bytes_total        = 0;
     std::uint64_t workspace_bytes_total = 0;
     std::uint64_t drafter_bytes         = 0;
@@ -556,6 +571,11 @@ struct Executor::Impl {
         }
         max_t     = static_cast<int>(std::max<std::uint32_t>(options.prefill_chunk,
                                                              options.sequences));
+        if (options.interleave_prompts &&
+            (device.size() != 1 || model.expert_residency() == ExpertResidency::Device)) {
+            throw std::invalid_argument("Hy4-Flash: --interleave-prompts needs one device and host "
+                                        "or disk experts");
+        }
         if (model.expert_residency() != ExpertResidency::Device && options.prefill_chunk > 64) {
             span_capacity = std::uint32_t(std::min<std::uint64_t>(
                 options.max_context, std::uint64_t(kSpanChunks) * options.prefill_chunk));
@@ -804,7 +824,10 @@ struct Executor::Impl {
 
         // Engram reader
         if (cfg.engram.enabled() && options.engram_table) {
-            hasher = std::make_unique<EngramHasher>(cfg.engram, model.engram_token_map());
+            const bool images = options.image_cells != 0 && model.vision_config();
+            hasher            = std::make_unique<EngramHasher>(
+                cfg.engram, model.engram_token_map(),
+                images ? model.vision_config()->image_token_id : std::int32_t(-1));
             engram_reader =
                 std::make_unique<qwen4_exp::NgramTableReader>(*options.engram_table, options.engram_read);
             engram_row_bytes = options.engram_table->row_bytes;
@@ -861,6 +884,7 @@ struct Executor::Impl {
         }
 
         if (options.dfly2) { bind_drafter(alloc); }
+        if (options.image_cells != 0) { plan_vision(); }
         const int max_k = std::max({H, max_nh * v_dim, max_ff, int(cfg.expert_latent_size),
                                     int(cfg.moe_intermediate)});
         d_guard_bf16 = alloc(std::size_t(max_t) * max_k * 2);
@@ -956,9 +980,10 @@ struct Executor::Impl {
         regions.add(d_moe_up_f32, std::size_t(max_t) * H * 4, 35, 38);
         regions.add(d_shared_f32, std::size_t(max_t) * H * 4, 37, 38);
 
-        // A draft pass runs between the target's calls, in the same memory.
-        d_regions = alloc(std::max(regions.pack(), drafter ? draft_rows(nullptr, drafter->sequences).bytes
-                                                           : std::size_t(0)));
+        // A draft pass and an image's encode run between the target's calls, in the same memory.
+        d_regions = alloc(std::max({regions.pack(),
+                                    drafter ? draft_rows(nullptr, drafter->sequences).bytes : 0,
+                                    tower ? tower->workspace_bytes() : 0}));
         regions.bind(d_regions.p);
 
         d_head_in     = alloc(std::size_t(kMaxLogitRows) * H * 2);
@@ -1105,31 +1130,16 @@ struct Executor::Impl {
     // take what memory the devices have left.
     void plan_delivery() {
         std::vector<CpuExpertLayer> cpu_layers;
-        // The layers of one input basis share its tables in host memory.
-        std::vector<std::pair<RpbhInput, std::shared_ptr<const ops::StqCpuBasis>>> cpu_bases;
+        StqCpuBases cpu_bases;
         const int lat = int(cfg.expert_latent_size), width = int(cfg.moe_intermediate);
+        const CpuExpertShape shape{lat, width, int(cfg.top_k_experts)};
         for (const auto& bank : model.expert_banks()) {
-            cpu_layers.push_back({bank.gate_up_type, bank.down_type,
-                                  std::int64_t(bank.gate_up_row_bytes),
-                                  std::int64_t(bank.down_row_bytes), bank.split, bank.up_type,
-                                  std::int64_t(bank.up_row_bytes)});
+            cpu_layers.emplace_back(bank);
             if (!is_stq(bank.gate_up_type)) { continue; }
             const PreparedLayer& pl = layers[cfg.dense_layers + cpu_layers.size() - 1];
-            const RpbhInput& basis  = pl.down_basis.front();
-            if (!ops::stq_cpu_supported(bank.down_type, width, basis)) { continue; }
-            auto found = std::ranges::find(cpu_bases, basis, [](const auto& b) { return b.first; });
-            if (found == cpu_bases.end()) {
-                cpu_bases.emplace_back(basis, std::make_shared<ops::StqCpuBasis>(basis, width));
-                found = cpu_bases.end() - 1;
-            }
-            CpuExpertLayer& cpu = cpu_layers.back();
-            cpu.down_basis      = found->second;
-            for (std::size_t e = 0; e < bank.down_formats.size(); ++e) {
-                const QType up = bank.gate_up_formats[e], down = bank.down_formats[e];
-                cpu.stq_gate_up.push_back(
-                    {up, ops::stq_expert_factor(up, lat, pl.gate_up_basis.front())});
-                cpu.stq_down.push_back({down, ops::stq_expert_factor(down, width, basis)});
-            }
+            cpu_layers.back().stq =
+                cpu_bases.experts(bank.gate_up_formats, bank.down_formats, pl.gate_up_basis.front(),
+                                  pl.down_basis.front(), lat, width);
         }
         const std::size_t ranks = device.size();
         if (ranks > 1) { size_expert_ranges(); }
@@ -1142,7 +1152,7 @@ struct Executor::Impl {
         }
         const bool cpu_share = (!options.expert_dma_share || *options.expert_dma_share < 1.0F) &&
                                std::ranges::any_of(cpu_layers, [&](const CpuExpertLayer& layer) {
-                                   return CpuExperts::computes(layer, lat, width);
+                                   return CpuExperts::computes(layer, shape);
                                });
         // Every rank's delivery has a CPU pool of its own on cores of its own. A rank past the
         // threads copies all its misses.
@@ -1152,24 +1162,17 @@ struct Executor::Impl {
         const auto give_cpu = [&](std::size_t r, ExpertCpuOptions& to,
                                   std::unique_ptr<CpuExperts>& cpu, DeviceBuffer& input) {
             if (!cpu_share || (ranks > 1 && threads[r] == 0)) { return; }
-            const auto [first, last]        = expert_range(r);
-            std::vector<CpuExpertLayer> own = cpu_layers;
-            for (CpuExpertLayer& layer : own) {
-                for (auto* rows : {&layer.stq_gate_up, &layer.stq_down}) {
-                    if (rows->empty()) { continue; }
-                    *rows = {rows->begin() + first, rows->begin() + last};
-                }
-            }
-            cpu = std::make_unique<CpuExperts>(std::move(own), lat, width, int(cfg.top_k_experts),
-                                               cfg.swiglu_limit);
-            to.products      = cpu.get();
-            to.input_bytes   = cpu->input_bytes();
-            to.product_bytes = cpu->product_bytes();
-            to.threads       = threads[r];
+            const auto [first, last] = expert_range(r);
+            std::vector<CpuExpertLayer> own;
+            for (const auto& layer : cpu_layers) { own.push_back(layer.part(first, last)); }
+            cpu = std::make_unique<CpuExperts>(
+                std::move(own), shape,
+                CpuExpertActivation{.formula = {.kind  = ops::StqActivation::Kind::ClampedSwiglu,
+                                                .limit = cfg.swiglu_limit},
+                                    .token_scales = true});
+            cpu->serve(to, options.expert_dma_share, threads[r]);
             to.first_core =
                 std::accumulate(threads.begin(), threads.begin() + std::ptrdiff_t(r), 0U);
-            to.balance = !options.expert_dma_share;
-            if (options.expert_dma_share) { to.share = 1.0 - double(*options.expert_dma_share); }
             input = DeviceBuffer(round_up(cpu->input_bytes(), kAlign));
             if (r == 0) { workspace_bytes_total += input.bytes; }
         };
@@ -1178,6 +1181,7 @@ struct Executor::Impl {
         common.top_k           = cfg.top_k_experts;
         common.cache_bytes     = options.expert_cache_bytes;
         common.disk            = options.expert_disk;
+        common.map             = options.expert_map;
         common.keep_free_bytes = kKeepFree;
         common.device_waits    = options.cuda_graphs;
         for (std::size_t r = 1; r < ranks; ++r) {
@@ -1199,7 +1203,8 @@ struct Executor::Impl {
         give_cpu(0, common.cpu, cpu_experts, d_cpu_input_buf);
         common.residents = expert_residents(model.storage_stats().device_bytes(0));
         span_tokens      = plan_span(common.elastic, sources);
-        span_borrow      = common.elastic && span_tokens != 0;
+        lends            = common.elastic;
+        span_borrow      = lends && span_tokens != 0;
         if (span_tokens != 0 && !span_borrow) {
             span_rows = DeviceBuffer(round_up(span_layout(span_tokens).bytes, kAlign));
             workspace_bytes_total += span_rows.bytes;
@@ -1230,9 +1235,10 @@ struct Executor::Impl {
     }
 
     // A span of n tokens' rows between blocks: the residual streams (FP32), then its Engram rows as
-    // the table stores them, which tokens have them, and the tokens and positions.
+    // the table stores them, which tokens have them, the tokens and positions, and with images the
+    // rotary positions.
     struct SpanLayout {
-        std::size_t engram = 0, valid = 0, tokens = 0, positions = 0, bytes = 0;
+        std::size_t engram = 0, valid = 0, tokens = 0, positions = 0, axes = 0, bytes = 0;
     };
 
     [[nodiscard]] SpanLayout span_layout(std::size_t n) const {
@@ -1242,7 +1248,9 @@ struct Executor::Impl {
         at.valid     = at.engram + round_up(rows, kAlign);
         at.tokens    = at.valid + round_up(n, kAlign);
         at.positions = at.tokens + round_up(n * sizeof(std::int32_t), kAlign);
-        at.bytes     = at.positions + round_up(n * sizeof(std::int32_t), kAlign);
+        at.axes      = at.positions + round_up(n * sizeof(std::int32_t), kAlign);
+        const std::size_t axes = tower ? n * kernels::kRopeAxisRows * sizeof(std::int32_t) : 0;
+        at.bytes               = at.axes + round_up(axes, kAlign);
         return at;
     }
 
@@ -1740,17 +1748,12 @@ struct Executor::Impl {
         std::vector<ExpertDelivery::Input> cpu_in;
         if (cpu != nullptr && !pl.exp.bf16_experts() && !is_wide && T <= CpuExperts::kMaxTokens &&
             cpu->supports(block)) {
-            if (stq) {
-                cpu_in.push_back({stq_x.codes, std::size_t(T) * lat});
-                cpu_in.push_back({stq_x.scales, std::size_t(T) * sizeof(float)});
-            } else {
+            if (!stq) {
                 gguf::quantize_vector_activation(
                     x_bf16, lat, T, nullptr, cpu_buffer, st,
                     gguf::vector_activation_transposed(pl.exp.gate_up_type, T));
-                cpu_in.push_back({cpu_buffer, cpu->activation_bytes(block, T)});
             }
-            cpu_in.push_back({weights, cpu->weight_bytes(T)});
-            if (!stq) { cpu_in.push_back({scales, CpuExperts::scale_bytes(T)}); }
+            cpu_in = cpu->inputs(block, T, {cpu_buffer, stq_x, weights, scales});
         }
         const auto call =
             from.begin(block, ids, std::uint32_t(T * int(cfg.top_k_experts)), st, cpu_in);
@@ -1819,12 +1822,14 @@ struct Executor::Impl {
         int tokens                    = 0;
         float* h                      = nullptr; // [tokens][hc][H], the residual streams
         const std::int32_t* positions = nullptr;
+        kernels::RopeAxes axes;                  // with images: what turns the rows' heads
         const std::int32_t* sequences = nullptr; // null: every row is sequence `sequence`'s
         const std::int32_t* slots     = nullptr;
         int sequence                  = 0;
         int first_position            = -1;
         bool prompt                   = false;
         int drafted_after             = 0; // the last rows whose selections the drafter keeps
+        std::int32_t* selections      = nullptr; // there (null: with the call's)
         // The Engram rows [engram block][engram_tokens][column] from this chunk's first token of
         // block 0 on, and which of the chunk's tokens have them.
         const std::uint8_t* engram       = nullptr;
@@ -1832,7 +1837,7 @@ struct Executor::Impl {
         const std::uint8_t* engram_valid = nullptr;
     };
 
-    // Core forward body (runs on already-uploaded d_tokens, d_positions, d_sequences, d_engram_*)
+    // Core forward body (runs on already-uploaded d_tokens, d_positions, d_sequences, d_engram_*).
     void execute_body(int T, int single_seq, bool multi_seq, int logit_rows,
                       const std::int32_t* slots_override, bool is_prefill, int logit_dst_row = 0,
                       int first_position = -1) {
@@ -1840,6 +1845,7 @@ struct Executor::Impl {
             .tokens         = T,
             .h              = static_cast<float*>(d_h.p),
             .positions      = static_cast<const std::int32_t*>(d_positions.p),
+            .axes           = {static_cast<const std::int32_t*>(d_axes.p), T},
             .sequences      = multi_seq ? static_cast<const std::int32_t*>(d_sequences.p) : nullptr,
             .slots          = slots_override,
             .sequence       = single_seq,
@@ -1879,10 +1885,20 @@ struct Executor::Impl {
             entry.warmed = true;
             return;
         }
+        if (entry.eager) {
+            settle_graph();
+            body();
+            return;
+        }
         if (!entry.exec.ready()) {
             settle_graph();
-            entry.def.capture(stream, body);
-            entry.exec.instantiate(entry.def);
+            const auto capture = [&] { entry.def.capture(stream, body); };
+            if (!entry.exec.install(entry.def, options.allow_eager_on_oom, capture)) {
+                entry.def.reset();
+                entry.eager = true;
+                body();
+                return;
+            }
         }
         for_deliveries([](auto, ExpertDelivery& from, auto, auto) { from.settle(); });
         entry.exec.launch(stream);
@@ -1898,7 +1914,150 @@ struct Executor::Impl {
         } else {
             ops::detail::table_rows(token_embedding.w, tokens, T, h, std::int64_t(S) * H, stream);
         }
+        const std::int64_t stride = std::int64_t(S) * H;
+        for (const ImageRows& piece : step_images) {
+            check_cuda(cudaMemcpyAsync(d_media.p, piece.embeddings.data(),
+                                       piece.embeddings.size() * 2, cudaMemcpyHostToDevice, stream),
+                       "image rows H2D");
+            kernels::place_rows(static_cast<const __nv_bfloat16*>(d_media.p),
+                                int(piece.embeddings.size() / std::size_t(H)), H,
+                                h + piece.row * stride, stride, stream);
+        }
         kernels::expand_streams(h, T, S, H, stream);
+    }
+
+    // ---- Images ---------------------------------------------------------------------------------
+
+    void plan_vision() {
+        if (!model.vision_config()) {
+            throw std::invalid_argument("Hy4-Flash: images need the model's vision tower");
+        }
+        const VisionConfig& vc   = *model.vision_config();
+        const std::uint64_t cell = std::uint64_t(vc.spatial_merge) * vc.spatial_merge;
+        const std::uint64_t patches =
+            std::min(cell * options.image_cells,
+                     vc.max_pixels / (std::uint64_t(vc.patch_size) * vc.patch_size));
+        tower            = std::make_unique<VisionTower>(model, std::uint32_t(patches));
+        d_media          = DeviceBuffer(
+            2 * std::max<std::size_t>(std::size_t(patches) * vc.patch_features(),
+                                      std::size_t(options.image_cells) * cfg.hidden_size));
+        image_positions.resize(options.sequences);
+        const std::size_t axis_row = kernels::kRopeAxisRows * sizeof(std::int32_t);
+        d_axes = DeviceBuffer(std::size_t(max_t) * axis_row);
+        h_axes = std::make_unique<PinnedHostBuffer>(std::size_t(staging_tokens()) * axis_row);
+        if (drafter) {
+            const std::size_t rows = std::size_t(drafter->sequences) * drafter->cfg.drafts;
+            d_draft_axes           = DeviceBuffer(rows * axis_row);
+            h_draft_axes           = std::make_unique<PinnedHostBuffer>(rows * axis_row);
+            d_draft_axes.fill(0);
+        }
+        workspace_bytes_total += vision_bytes();
+    }
+
+    [[nodiscard]] std::uint64_t vision_bytes() const noexcept {
+        return tower ? std::uint64_t(d_media.bytes) + d_axes.bytes + d_draft_axes.bytes : 0;
+    }
+
+    // The rotary positions of n rows at token positions `at`, of `sequences` (one of them: of all
+    // the rows), from `host` to `to`; none without image_cells.
+    kernels::RopeAxes stage_axes(std::span<const std::uint32_t> sequences, const std::int32_t* at,
+                                 int n, PinnedHostBuffer* host, void* to) {
+        if (!tower) { return {}; }
+        auto* out        = static_cast<std::int32_t*>(host->data());
+        const int kpool  = int(cfg.index_kpool);
+        const auto place = [&](int first_axis, int row, const ImagePositions::Axes& axes) {
+            for (int axis = 0; axis < 3; ++axis) {
+                out[std::size_t(first_axis + axis) * n + row] = axes[std::size_t(axis)];
+            }
+        };
+        for (int row = 0; row < n; ++row) {
+            const auto& images =
+                image_positions.at(sequences[sequences.size() == 1 ? 0 : std::size_t(row)]);
+            place(0, row, images.at(std::uint32_t(at[row])));
+            place(3, row, images.at(std::uint32_t(at[row] - at[row] % kpool)));
+        }
+        check_cuda(cudaMemcpyAsync(to, out,
+                                   std::size_t(n) * kernels::kRopeAxisRows * sizeof(std::int32_t),
+                                   cudaMemcpyHostToDevice, stream),
+                   "rotary positions H2D");
+        return {static_cast<const std::int32_t*>(to), n};
+    }
+
+    std::uint32_t encode_image(std::span<const std::uint16_t> patches, int grid_w, int grid_h,
+                               std::span<std::uint16_t> rows) {
+        if (!tower) { throw std::invalid_argument("Hy4-Flash encode_image: no vision tower"); }
+        const VisionConfig& vc = tower->config();
+        const int m            = int(vc.spatial_merge);
+        if (grid_w <= 0 || grid_h <= 0 || grid_w % m != 0 || grid_h % m != 0 ||
+            std::uint64_t(grid_w) * std::uint64_t(grid_h) > tower->max_patches() ||
+            patches.size() != std::size_t(grid_w) * grid_h * vc.patch_features()) {
+            throw std::invalid_argument("Hy4-Flash encode_image: invalid image");
+        }
+        const std::uint32_t span =
+            VisionConfig::span_tokens(std::uint32_t(grid_h / m), std::uint32_t(grid_w / m));
+        if (span > options.image_cells || rows.size() != std::size_t(span) * cfg.hidden_size) {
+            throw std::invalid_argument("Hy4-Flash encode_image: the image exceeds its rows");
+        }
+        device.activate_rank(0);
+        settle_graph();
+        auto* media = static_cast<__nv_bfloat16*>(d_media.p);
+        check_cuda(cudaMemcpyAsync(media, patches.data(), patches.size() * 2,
+                                   cudaMemcpyHostToDevice, stream),
+                   "image patches H2D");
+        WorkspaceArena scratch(DeviceSpan{d_regions.p, d_regions.bytes});
+        tower->encode(media, grid_w, grid_h, media, scratch, stream);
+        check_cuda(cudaMemcpyAsync(rows.data(), media, rows.size() * 2, cudaMemcpyDeviceToHost,
+                                   stream),
+                   "image rows D2H");
+        CUDA_CHECK(ninfer::wait_for_stream(stream));
+        return span;
+    }
+
+    // A prompt call's images, checked against its rows and kept while it runs.
+    class StepImages {
+    public:
+        StepImages(Impl& impl, std::span<const ImageRows> images, std::size_t tokens)
+            : impl_(impl) {
+            if (images.empty()) { return; }
+            if (!impl.tower) {
+                throw std::invalid_argument("Hy4-Flash forward: images need the vision tower");
+            }
+            const std::size_t hidden = impl.cfg.hidden_size;
+            std::size_t next         = 0;
+            for (const ImageRows& piece : images) {
+                const std::size_t count = piece.embeddings.size() / hidden;
+                if (count == 0 || piece.embeddings.size() % hidden != 0 || piece.row < next ||
+                    piece.row + count > tokens || count > impl.options.image_cells) {
+                    throw std::invalid_argument("Hy4-Flash forward: image rows outside the call or "
+                                                "out of order");
+                }
+                next = piece.row + count;
+            }
+            impl.step_images = images;
+        }
+        ~StepImages() { impl_.step_images = {}; }
+        StepImages(const StepImages&)            = delete;
+        StepImages& operator=(const StepImages&) = delete;
+
+    private:
+        Impl& impl_;
+    };
+
+    // The pieces of `images` within rows [begin, end), rows counted from begin.
+    [[nodiscard]] std::vector<ImageRows> slice_images(std::span<const ImageRows> images,
+                                                      std::size_t begin, std::size_t end) const {
+        const std::size_t hidden = cfg.hidden_size;
+        std::vector<ImageRows> out;
+        for (const ImageRows& piece : images) {
+            const std::size_t count = piece.embeddings.size() / hidden;
+            const std::size_t from  = std::max<std::size_t>(piece.row, begin);
+            const std::size_t to    = std::min<std::size_t>(piece.row + count, end);
+            if (from >= to) { continue; }
+            out.push_back({std::uint32_t(from - begin),
+                           piece.embeddings.subspan((from - piece.row) * hidden,
+                                                    (to - from) * hidden)});
+        }
+        return out;
     }
 
     // Output iHC collapse + final norm + output head for the last `logit_rows` of the T rows at h.
@@ -1992,7 +2151,7 @@ struct Executor::Impl {
                     static_cast<float*>(d_q_b.p));
         kernels::split_rotate_q(static_cast<const float*>(d_q_b.p), T, pl.heads, qk_n, qk_r, d_pos,
                                 freq, static_cast<__nv_bfloat16*>(d_q_nope_bf16.p),
-                                static_cast<float*>(d_q_pe.p), stream);
+                                static_cast<float*>(d_q_pe.p), stream, rows.axes);
 
         // Absorbed q_nope: [T][heads][qk_n] @ k_b[heads][kv_l][qk_n].T -> [T][heads][kv_l]
         const bool fused = pl.kv_b.is_stq;
@@ -2014,7 +2173,8 @@ struct Executor::Impl {
             std::int64_t(pl.is_swa ? swa_ring : int(options.max_context)) * lat_dim;
         kernels::mla_kv_post({static_cast<const float*>(d_kv_pe.p), T, kv_l, qk_r, pl.kv_a_norm,
                               cfg.rms_norm_eps, d_pos, rows.slots, freq, kv_cache, kv_seq_stride,
-                              d_seq, single_seq, pl.is_swa ? swa_ring : 0, pl.kv_b.w.rpbh},
+                              d_seq, single_seq, pl.is_swa ? swa_ring : 0, pl.kv_b.w.rpbh,
+                              rows.axes},
                              stream);
 
         // Sparse indexer
@@ -2023,7 +2183,7 @@ struct Executor::Impl {
             project_f32(pl.idx_q_b, static_cast<const __nv_bfloat16*>(d_q_a_bf16.p), T,
                         static_cast<float*>(d_idx_q.p));
             kernels::rotate_heads_f32(static_cast<float*>(d_idx_q.p), T, idx_h, idx_d, qk_r, d_pos,
-                                      freq, stream);
+                                      freq, stream, rows.axes);
             project_f32(pl.idx_k, cur_bf16, T, static_cast<float*>(d_idx_k.p));
             kernels::rms_rows(static_cast<const float*>(d_idx_k.p), idx_d, idx_d, T, pl.idx_k_norm,
                               cfg.rms_norm_eps, nullptr, static_cast<float*>(d_idx_k.p), stream);
@@ -2038,7 +2198,8 @@ struct Executor::Impl {
                  idx_d, qk_r, kpool, tail_ring, d_pos, d_seq, single_seq, pl.idx_comp_ape,
                  pl.idx_comp_norm, cfg.rms_norm_eps, freq, static_cast<float*>(tail_iv[si].p),
                  static_cast<float*>(tail_ig[si].p), std::int64_t(tail_ring) * idx_d,
-                 static_cast<__half*>(pool_caches[si].p), std::int64_t(max_pools) * idx_d},
+                 static_cast<__half*>(pool_caches[si].p), std::int64_t(max_pools) * idx_d,
+                 rows.axes},
                 stream);
             kernels::gemm_f32(idx_h, T, H, pl.idx_proj, cur_f32, static_cast<float*>(d_idx_w.p),
                               stream);
@@ -2069,7 +2230,7 @@ struct Executor::Impl {
                                           static_cast<std::int32_t*>(d_vis_pos.p),
                                           static_cast<std::int32_t*>(d_vis_count.p), stream);
             if (drafter && drafter->place_of[il] >= 0 && rows.drafted_after > 0) {
-                keep_choices(drafter->place_of[il], T, rows.drafted_after);
+                keep_choices(drafter->place_of[il], T, rows.drafted_after, rows.selections);
             }
         }
 
@@ -2317,10 +2478,12 @@ struct Executor::Impl {
         }
     }
 
-    // Reads `count` of the hashed rows from `first` on and copies them to the same place of `raw`.
-    void read_engram(std::size_t first, std::size_t count, std::uint8_t* raw) {
+    // Reads `count` of the table rows `ids` from `first` on and copies them to the same place of
+    // `raw`.
+    void read_engram(std::span<const std::uint64_t> ids, std::size_t first, std::size_t count,
+                     std::uint8_t* raw) {
         auto* host = static_cast<std::uint8_t*>(h_engram_raw->data()) + first * engram_row_bytes;
-        engram_reader->read_rows(std::span<const std::uint64_t>(h_engram_ids.data() + first, count),
+        engram_reader->read_rows(ids.subspan(first, count),
                                  std::span<std::uint8_t>(host, count * engram_row_bytes));
         check_cuda(cudaMemcpyAsync(raw + first * engram_row_bytes, host, count * engram_row_bytes,
                                    cudaMemcpyHostToDevice, stream),
@@ -2333,7 +2496,7 @@ struct Executor::Impl {
         if (engram_reader == nullptr || hasher == nullptr) { return; }
         const std::size_t T = toks.size();
         hash_engram(seqs, toks, advance);
-        read_engram(0, T * cfg.engram.layers.size() * cfg.engram.columns(),
+        read_engram(h_engram_ids, 0, T * cfg.engram.layers.size() * cfg.engram.columns(),
                     static_cast<std::uint8_t*>(d_engram_raw.p));
         check_cuda(cudaMemcpyAsync(d_engram_valid.p, h_engram_valid->data(), T,
                                    cudaMemcpyHostToDevice, stream),
@@ -2365,12 +2528,18 @@ struct Executor::Impl {
     // borrowed from an elastic expert cache (borrow_span) or else in span_rows. Each chunk's
     // arithmetic is execute_body()'s for that chunk alone, so a span computes the bits its chunks
     // would one after another; the logit rows are the last chunk's.
+    //
+    // With `pauses` a call of any width runs so in borrowed memory, and after every block but the
+    // last the other sequences' work runs: everything the rest of the call reads is in that memory
+    // or in the sequence's own caches and, with a draft model, selection; the host keeps the
+    // numbers of its Engram rows, which the others' calls overwrite.
     void forward_span(std::uint32_t sequence, std::span<const std::int32_t> tokens,
-                      std::uint32_t logit_rows, const ScoreRows& score = {}) {
+                      std::uint32_t logit_rows, const ScoreRows& score = {},
+                      std::span<const ImageRows> images = {}, const PromptPauses& pauses = {}) {
         const int n      = int(tokens.size());
         const int c      = int(score.chunk(options.prefill_chunk, Executor::kMaxLogitRows));
         const int last_t = n - (n - 1) / c * c;
-        if (std::uint32_t(n) > span_tokens ||
+        if (std::uint32_t(n) > (pauses ? std::max(span_tokens, options.prefill_chunk) : span_tokens) ||
             logit_rows > std::min(std::uint32_t(last_t), Executor::kMaxLogitRows)) {
             throw std::invalid_argument("Hy4-Flash forward: invalid prompt span");
         }
@@ -2383,8 +2552,13 @@ struct Executor::Impl {
         const SpanLayout layout = span_layout(std::size_t(n));
         GrowableRegion borrowed;
         const SpanGuard guard{delivery.get(), borrowed, stream};
-        if (span_borrow) {
+        if (span_borrow || pauses) {
             borrowed = borrow_span(*delivery, layout.bytes, kKernelReserve);
+            if (!borrowed && std::uint32_t(n) <= options.prefill_chunk && score.take == nullptr) {
+                // A chunk that the cache cannot lend its rows' memory runs in the shared buffers.
+                forward_into(sequence, tokens, logit_rows, 0, images);
+                return;
+            }
             if (!borrowed) {
                 // The cache cannot lend the span's rows now: its halves (whole chunks) as spans
                 // whose rows it may lend, down to chunk by chunk, which compute the same bits.
@@ -2398,13 +2572,18 @@ struct Executor::Impl {
                     forward_span(sequence, tokens.subspan(half), 0, score.from(half));
                     return;
                 }
-                forward_into(sequence, tokens.first(half), 0, 0);
-                forward_into(sequence, tokens.subspan(half), logit_rows, 0);
+                const auto first_images = slice_images(images, 0, half);
+                const auto last_images  = slice_images(images, half, std::size_t(n));
+                const double part       = double(half) / double(n);
+                forward_into(sequence, tokens.first(half), 0, 0, first_images, pauses.of(part));
+                forward_into(sequence, tokens.subspan(half), logit_rows, 0, last_images,
+                             pauses.of(1.0 - part));
                 return;
             }
         }
+        const StepImages call_images(*this, images, std::size_t(n));
         back(sequence, pos0 + std::uint32_t(n));
-        auto* base   = static_cast<std::byte*>(span_borrow ? borrowed.data() : span_rows.p);
+        auto* base   = static_cast<std::byte*>(borrowed ? borrowed.data() : span_rows.p);
         auto* h      = reinterpret_cast<float*>(base);
         auto* engram = reinterpret_cast<std::uint8_t*>(base + layout.engram);
         auto* valid  = reinterpret_cast<std::uint8_t*>(base + layout.valid);
@@ -2421,36 +2600,65 @@ struct Executor::Impl {
         };
         upload(d_tok, h_tok, std::size_t(n) * 4);
         upload(d_pos, h_pos, std::size_t(n) * 4);
+        const kernels::RopeAxes axes = stage_axes(std::span<const std::uint32_t>(&sequence, 1),
+                                                  h_pos, n, h_axes.get(), base + layout.axes);
         const bool tables        = engram_reader != nullptr && hasher != nullptr;
         const std::size_t n_cols = cfg.engram.columns();
+        std::span<const std::uint64_t> ids;
+        std::vector<std::uint64_t> kept_ids;
         if (tables) {
             hash_engram(std::span<const std::uint32_t>(&sequence, 1), tokens, true);
             upload(valid, h_engram_valid->data(), std::size_t(n));
+            ids = std::span(h_engram_ids).first(std::size_t(n) * cfg.engram.layers.size() * n_cols);
+            if (pauses) {
+                kept_ids.assign(ids.begin(), ids.end());
+                ids = kept_ids;
+            }
+        }
+        std::int32_t* selections = nullptr;
+        if (pauses) {
+            staged->record(stream);
+            forget_state(sequence);
+            if (drafter) {
+                selections = static_cast<std::int32_t*>(drafter->selections.p) +
+                             std::int64_t(sequence) * drafter->select;
+            }
         }
         embed(d_tok, n, h);
         const std::int64_t row_floats = std::int64_t(cfg.hc_mult) * cfg.hidden_size;
         for (std::uint32_t il = 0; il < cfg.num_hidden_layers; ++il) {
+            const bool reads = tables && layers[il].engram_idx >= 0;
+            if (pauses && il > 0) {
+                pace.passed(stream);
+                pauses.run(1.0 / double(cfg.num_hidden_layers - 1));
+                settle_graph();
+                // The others' copies out of the host's Engram rows.
+                if (reads) { staged->synchronize(); }
+            }
             for (int row = 0; row < n; row += c) {
                 const int t = std::min(c, n - row);
                 // An Engram block's rows are read as its chunks come, while the device runs the
                 // work queued before them.
-                if (tables && layers[il].engram_idx >= 0) {
-                    read_engram((std::size_t(layers[il].engram_idx) * n + row) * n_cols, t * n_cols,
-                                engram);
+                if (reads) {
+                    read_engram(ids, (std::size_t(layers[il].engram_idx) * n + row) * n_cols,
+                                t * n_cols, engram);
                 }
                 run_block(il, {.tokens         = t,
                                .h              = h + row * row_floats,
                                .positions      = d_pos + row,
+                               .axes           = {axes.values ? axes.values + row : nullptr, n},
                                .sequence       = int(sequence),
                                .first_position = int(pos0) + row,
                                .prompt         = true,
                                .drafted_after  = logit_rows > 0 && row + t == n ? 1 : 0,
+                               .selections     = selections,
                                .engram = engram + std::size_t(row) * n_cols * engram_row_bytes,
                                .engram_tokens = std::size_t(n),
                                .engram_valid  = valid + row});
             }
+            if (pauses && reads) { staged->record(stream); }
         }
-        staged->record(stream);
+        if (!pauses) { staged->record(stream); }
         if (logit_rows > 0) { head(h, n, int(logit_rows), 0); }
         for (int row = 0; row < n; row += c) {
             const int t = std::min(c, n - row);
@@ -2458,10 +2666,10 @@ struct Executor::Impl {
             head(h + row * row_floats, t, t, 0);
             score.hand(std::size_t(row), row_logits(std::size_t(t)));
         }
-        if (span_borrow) { return_span(*delivery, borrowed, stream); }
+        if (borrowed) { return_span(*delivery, borrowed, stream); }
         positions[sequence]     = pos0 + std::uint32_t(n);
         rewind_floors[sequence] = positions[sequence];
-        keep_state(sequence, 0, int(logit_rows) - 1);
+        keep_state(sequence, selections != nullptr ? -1 : 0, int(logit_rows) - 1);
     }
 
     // The first `rows` logit rows.
@@ -2481,11 +2689,17 @@ struct Executor::Impl {
     }
 
     void forward_into(std::uint32_t sequence, std::span<const std::int32_t> tokens,
-                      std::uint32_t logit_rows, int logit_dst_row) {
+                      std::uint32_t logit_rows, int logit_dst_row,
+                      std::span<const ImageRows> images = {}, PromptPauses pauses = {}) {
         if (tokens.empty()) { return; }
-        if (tokens.size() > options.prefill_chunk && tokens.size() <= span_tokens &&
-            logit_dst_row == 0) {
-            forward_span(sequence, tokens, logit_rows);
+        if (!options.interleave_prompts || !lends || !images.empty() || logit_dst_row != 0 ||
+            tokens.size() < Executor::kLendTokens) {
+            pauses = {};
+        }
+        if ((tokens.size() > options.prefill_chunk && tokens.size() <= span_tokens &&
+             logit_dst_row == 0) ||
+            pauses) {
+            forward_span(sequence, tokens, logit_rows, {}, images, pauses);
             return;
         }
         if (tokens.size() > options.prefill_chunk || logit_rows > Executor::kMaxLogitRows ||
@@ -2498,6 +2712,7 @@ struct Executor::Impl {
         if (pos0 + tokens.size() > options.max_context) {
             throw std::invalid_argument("Hy4-Flash forward exceeds max_context");
         }
+        const StepImages call_images(*this, images, tokens.size());
         back(sequence, pos0 + std::uint32_t(tokens.size()));
         const int T = int(tokens.size());
         staged->synchronize();
@@ -2512,6 +2727,7 @@ struct Executor::Impl {
                                    stream),
                    "forward pos");
         std::uint32_t seq_arr[1] = {sequence};
+        stage_axes(seq_arr, h_pos, T, h_axes.get(), d_axes.p);
         prepare_engram(seq_arr, tokens, true);
         staged->record(stream);
         execute_body(T, int(sequence), false, int(logit_rows), nullptr, true, logit_dst_row,
@@ -2603,14 +2819,16 @@ struct Executor::Impl {
         drafter_bytes = std::exchange(workspace_bytes_total, before) - before;
     }
 
-    // The choices of the last `count` of a call's T rows, by one of the layers the drafter reads.
-    void keep_choices(int place, int T, int count) {
+    // The choices of the last `count` of a call's T rows, by one of the layers the drafter reads,
+    // in the selections at `into` (null: the call's).
+    void keep_choices(int place, int T, int count, std::int32_t* into) {
         Drafter& d = *drafter;
         if (count > d.call_rows) {
             throw std::invalid_argument("Hy4-Flash: more rows than the draft model keeps");
         }
         const std::size_t row = std::size_t(cfg.index_topk) * 4;
-        auto* to = static_cast<std::int32_t*>(d.call_selections.p) + std::int64_t(place) * d.choice;
+        auto* to = (into != nullptr ? into : static_cast<std::int32_t*>(d.call_selections.p)) +
+                   std::int64_t(place) * d.choice;
         const auto copy = [&](std::int32_t* at, const Region& from, std::size_t width) {
             check_cuda(cudaMemcpy2DAsync(at, std::size_t(d.select) * 4,
                                          static_cast<const std::byte*>(from.p) + (T - count) * width,
@@ -2623,8 +2841,8 @@ struct Executor::Impl {
     }
 
     // Keeps for draft() what the last call computed for the token before the sequence's position:
-    // its selection, row `selected` of the call's, and the head's input, row `head_row` of
-    // d_head_in; none where that is negative.
+    // its selection, row `selected` of the call's (negative: the call kept it there), and the
+    // head's input, row `head_row` of d_head_in; none where that is negative.
     void keep_state(std::uint32_t sequence, int selected, int head_row) {
         if (!drafter) { return; }
         if (head_row < 0) {
@@ -2639,7 +2857,9 @@ struct Executor::Impl {
                                        cudaMemcpyDeviceToDevice, stream),
                        "keep a sequence's state");
         };
-        copy(d.selections, d.call_selections, selected, std::size_t(d.select) * 4);
+        if (selected >= 0) {
+            copy(d.selections, d.call_selections, selected, std::size_t(d.select) * 4);
+        }
         copy(d.hidden, d_head_in, head_row, std::size_t(cfg.hidden_size) * 2);
         d.at[sequence] = positions[sequence];
     }
@@ -2760,7 +2980,9 @@ struct Executor::Impl {
         kernels::rms_rows(b.q_a, cfg.q_lora_rank, int(cfg.q_lora_rank), R, dl.q_a_norm, eps,
                           b.q_a_bf16, nullptr, stream);
         project_f32(dl.q_b, b.q_a_bf16, R, b.q_b);
-        kernels::split_rotate_q(b.q_b, R, heads, keys, rope, at, freq, b.q_nope, b.q_pe, stream);
+        const kernels::RopeAxes axes{static_cast<const std::int32_t*>(d_draft_axes.p), R};
+        kernels::split_rotate_q(b.q_b, R, heads, keys, rope, at, freq, b.q_nope, b.q_pe, stream,
+                                axes);
         kernels::batched_head_gemm_bf16_f32(R, heads, lora, keys, b.q_nope, keys, heads * keys,
                                             weights(false), b.q_abs, lora, heads * lora, stream,
                                             true, stq ? 0 : stride);
@@ -2779,6 +3001,7 @@ struct Executor::Impl {
         own.freq      = freq;
         own.cache     = b.own;
         own.basis     = dl.kv_b.w.rpbh;
+        own.axes      = axes;
         kernels::mla_kv_post(own, stream);
 
         kernels::MlaAttentionArgs a;
@@ -2893,10 +3116,22 @@ struct Executor::Impl {
             return;
         }
         GraphEntry& entry = drafter->graphs[sampled ? -n : n];
+        if (entry.eager) {
+            settle_graph();
+            draft_pass(n, sampled);
+            return;
+        }
         if (!entry.exec.ready()) {
             settle_graph();
-            entry.def.capture(stream, [&] { draft_pass(n, sampled); });
-            entry.exec.instantiate(entry.def);
+            const auto capture = [&] {
+                entry.def.capture(stream, [&] { draft_pass(n, sampled); });
+            };
+            if (!entry.exec.install(entry.def, options.allow_eager_on_oom, capture)) {
+                entry.def.reset();
+                entry.eager = true;
+                draft_pass(n, sampled);
+                return;
+            }
         }
         entry.exec.launch(stream);
     }
@@ -2968,6 +3203,11 @@ struct Executor::Impl {
         };
         upload(d.d_inputs, in, 5 * rows + n);
         upload(d.d_ids, in + 5 * rows + n, n);
+        if (tower) {
+            std::vector<std::uint32_t> of_row(rows);
+            for (std::size_t row = 0; row < rows; ++row) { of_row[row] = sequences[row / k]; }
+            stage_axes(of_row, in + rows, int(rows), h_draft_axes.get(), d_draft_axes.p);
+        }
         const bool sampled =
             options.sampled_drafts &&
             std::ranges::any_of(samplers, [](const auto& c) { return c.temperature > 0.0F; });
@@ -3098,6 +3338,7 @@ ExecutorMemory Executor::rank_memory(std::size_t rank) const noexcept {
         m.kv_backed_bytes       = impl_->kv_bytes_total;
         m.workspace_bytes       = impl_->workspace_bytes_total;
         m.drafter_bytes         = impl_->drafter_bytes;
+        m.vision_bytes          = impl_->vision_bytes();
         m.engram_resident_bytes = impl_->engram_reader ? impl_->engram_reader->resident_bytes() : 0;
         if (impl_->pages) {
             m.kv_pages          = impl_->pages->pages();
@@ -3129,6 +3370,7 @@ void Executor::reset(std::uint32_t sequence, bool keep_pages) {
     impl_->histories.at(sequence)     = {};
     impl_->ledgers.at(sequence).start(0, {});
     impl_->forget_state(sequence);
+    if (impl_->tower) { impl_->image_positions.at(sequence) = {}; }
     if (!keep_pages) { impl_->trim_pages(sequence, 0); }
 }
 
@@ -3307,8 +3549,34 @@ void Executor::score(std::uint32_t sequence, std::span<const std::int32_t> token
 }
 
 void Executor::forward(std::uint32_t sequence, std::span<const std::int32_t> tokens,
-                       std::uint32_t logit_rows) {
-    impl_->forward_into(sequence, tokens, logit_rows, 0);
+                       std::uint32_t logit_rows, std::span<const ImageRows> images,
+                       std::uint32_t, const Between* between) {
+    impl_->forward_into(sequence, tokens, logit_rows, 0, images, {between});
+}
+
+std::uint32_t Executor::kept_tokens() const {
+    return std::min<std::uint32_t>(impl_->options.prefill_chunk, 2048);
+}
+
+std::size_t Executor::back_bytes(std::uint32_t, std::uint32_t) const {
+    // Fixed KV caches (no growing caches), so no bytes need mapping at a pause boundary.
+    return 0;
+}
+
+bool Executor::can_map(std::size_t) const { return true; }
+
+bool Executor::vision() const noexcept { return impl_->tower != nullptr; }
+
+void Executor::set_images(std::uint32_t sequence, std::vector<ImageSpan> spans) {
+    if (!impl_->tower) {
+        throw std::invalid_argument("Hy4-Flash set_images: images need the vision tower");
+    }
+    impl_->image_positions.at(sequence) = ImagePositions(std::move(spans));
+}
+
+std::uint32_t Executor::encode_image(std::span<const std::uint16_t> patches, int grid_w, int grid_h,
+                                     std::span<std::uint16_t> rows) {
+    return impl_->encode_image(patches, grid_w, grid_h, rows);
 }
 
 void Executor::forward_branches(std::uint32_t sequence, std::span<const std::int32_t> tokens,
@@ -3376,6 +3644,7 @@ void Executor::decode(std::span<const std::uint32_t> sequences,
     check_cuda(cudaMemcpyAsync(impl_->d_sequences.p, h_seq, std::size_t(T) * 4,
                                cudaMemcpyHostToDevice, impl_->stream),
                "decode seqs");
+    impl_->stage_axes(sequences, h_pos, T, impl_->h_axes.get(), impl_->d_axes.p);
     impl_->prepare_engram(sequences, tokens, true);
     impl_->staged->record(impl_->stream);
 
@@ -3498,6 +3767,7 @@ void Executor::verify(std::span<const std::uint32_t> sequences,
     check_cuda(cudaMemcpyAsync(impl_->d_sequences.p, h_seq, std::size_t(T) * 4,
                                cudaMemcpyHostToDevice, impl_->stream),
                "verify seqs");
+    impl_->stage_axes(seqs_u32, h_pos, T, impl_->h_axes.get(), impl_->d_axes.p);
     // Advance temporary histories for the verify rows without mutating the ledgers;
     // commit() restores and advances only accepted.
     std::vector<std::size_t> ledger_sizes(sequences.size());
@@ -3664,14 +3934,14 @@ SequenceImage Executor::save_image(std::uint32_t sequence, const SequenceSnapsho
 }
 
 void Executor::load_image(std::uint32_t sequence, const SequenceImage& image,
-                          std::span<std::byte* const> pages, std::size_t page_bytes) {
+                          std::span<std::byte* const> pages, std::size_t page_bytes, std::size_t first_page) {
     const std::uint32_t pos = image.position;
     if (page_bytes == 0 || std::uint64_t(pages.size()) * page_bytes < image_bytes(pos)) {
         throw std::invalid_argument("Hy4-Flash load_image: truncated page storage");
     }
     impl_->device.activate_rank(0);
     impl_->back(sequence, pos);
-    impl_->copy_image(sequence, pos, pages, page_bytes, false, false);
+    impl_->copy_image(sequence, pos, pages, page_bytes, false, false, first_page);
     impl_->positions.at(sequence)     = pos;
     impl_->forget_state(sequence);
     impl_->rewind_floors.at(sequence) = pos;

@@ -8,6 +8,9 @@ add_library(ninfer_serve STATIC
   console_log.cpp
   request_validation.cpp
   structured_output.cpp
+  audio_input.cpp
+  audio_transcription.cpp
+  generation_http.cpp
   openai_chat_request.cpp
   openai_chat_response.cpp
   openai_chat_http.cpp

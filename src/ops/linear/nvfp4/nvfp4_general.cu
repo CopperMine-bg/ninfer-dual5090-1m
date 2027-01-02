@@ -1,7 +1,9 @@
+#include "core/work_observer.h"
 #include "ninfer/ops/nvfp4_decode.h"
 #include "ops/linear/nvfp4/nvfp4_dispatch.h"
 #include "ops/linear/nvfp4/nvfp4_format.h"
 #include "ops/common/device_route_lookup.h"
+#include <cstdio>
 #include "ops/common/device_tier.h"
 #include "ops/linear/nvfp4/nvfp4_general_routes.h"
 #include "ops/linear/nvfp4/nvfp4_instances.cuh"
@@ -45,18 +47,19 @@ static_assert(kNvfp4ShareUnits.columns % Sliced8::kBlockK == 0 &&
 
 // Decode widths at a K the schedules know at compile time: Muse Glimmer's 6,656 (its q, k, v and
 // gate rows, gate and up, the head), 4,096 (attention output) and 19,968 (down), whose projections
-// all run here (their geometries have no table row, and they write FP32). T = 1 takes a GEMV and
-// T = 2 the two-token SIMT kernel, each reading a code once for every token instead of padding
-// the sliced-K MMA's 8-token tile; T = 3..8 the sliced-K MMA with K known, and T = 9..16 its
-// 16-token tile with K known (2 to 15% faster than with K read at run time on an RTX 3090, 0 to
-// 7% on an RTX 4090 and RTX 5090; eight K-warps or one CTA an SM were slower on all three). Both
-// sliced-K routes stage two 16-row tiles a CTA, at two CTAs an SM, and reuse each k-step's
-// activation fragments for both: the per-row sums keep their order, and DFlash2 decoding with 4, 8
-// and 15 drafts gained 11 to 20% on an RTX 3090, 2 to 6% on an RTX 5090 and -1 to 5% on an RTX
-// 4090. Three stages were slower in eight of nine runs, four row tiles slower on the RTX 3090 and
-// RTX 4090 (up to 9% faster on the RTX 5090 at T = 16), other K-warp counts changed the sums'
-// order. Each K's GEMV is the fastest of ten schedules in a microbenchmark on an RTX 3090: a
-// 128-row tile split over fewer rows a CTA where K is long and the rows few.
+// all run here (their geometries have no table row, and they write FP32). T = 1 takes a GEMV and T
+// = 2 the two-token SIMT kernel, each reading a code once for every token instead of padding the
+// sliced-K MMA's 8-token tile; T = 3..8 the sliced-K MMA with K known, and T = 9..16 its 16-token
+// tile with K known (2 to 15% faster than with K read at run time on an RTX 3090, 0 to 7% on an RTX
+// 4090 and RTX 5090; eight K-warps or one CTA an SM were slower on all three). Both sliced-K routes
+// stage two 16-row tiles a CTA, at two CTAs an SM, and reuse each k-step's activation fragments for
+// both: the per-row sums keep their order, and DFlash2 decoding with 4, 8 and 15 drafts gained 11
+// to 20% on an RTX 3090, 2 to 6% on an RTX 5090 and -1 to 5% on an RTX 4090. Three stages were
+// slower in eight of nine runs, four row tiles slower on the RTX 3090 and RTX 4090 (up to 9% faster
+// on the RTX 5090 at T = 16), other K-warp counts changed the sums' order. Three CTAs an SM at T =
+// 9..16 are the profile's `nvfp4_general_round`. Each K's GEMV is the fastest of ten schedules in a
+// microbenchmark on an RTX 3090: a 128-row tile split over fewer rows a CTA where K is long and the
+// rows few.
 template <int K, class Gemv>
 struct StaticK {
     static constexpr int kK = K;
@@ -68,6 +71,7 @@ struct StaticK {
                K, 2, true>;
     using SlicedRoute   = Nvfp4ScheduleInstance<Nvfp4SlicedInstance<8, 8, 2, 2, 2>, K>;
     using Sliced16Route = Nvfp4ScheduleInstance<Nvfp4SlicedInstance<16, 4, 2, 2, 2>, K>;
+    using Three16Route  = Nvfp4ScheduleInstance<Nvfp4SlicedInstance<16, 4, 2, 2, 3>, K>;
 };
 using K4096  = StaticK<4096, Nvfp4A16GemvSchedule<4, 2, 16, 4, Nvfp4ScaleAccess::StagedRaw,
                                                   Nvfp4CodeCache::Streaming, 4>>;
@@ -76,16 +80,34 @@ using K6656  = StaticK<6656, Nvfp4A16GemvSchedule<8, 2, 16, 4, Nvfp4ScaleAccess:
 using K19968 = StaticK<19968, Nvfp4A16GemvSchedule<4, 1, 16, 4, Nvfp4ScaleAccess::StagedRaw,
                                                    Nvfp4CodeCache::Streaming, 8>>;
 
+// Vary only the cache hint on the decode paths. The sliced-K
+// alternative holds one row tile per block with the same K partition.
+template <class Route>
+struct Cached : Route {
+    static constexpr auto kCodeCache = Nvfp4CodeCache::Default;
+};
+
 template <class Routes, class Output>
-bool launch_static_k(const Nvfp4A16Operands& p, Output output, cudaStream_t stream) {
+bool launch_static_k(const Nvfp4A16Operands& p, Output output, cudaStream_t stream,
+                     bool alternate) {
     if (p.k != Routes::kK || p.tokens > 16) return false;
     const LinearIdentityEpilogue epilogue{};
-    if (p.tokens == 1) {
+    if (alternate && p.tokens == 1) {
+        launch_nvfp4_a16_gemv<Cached<typename Routes::GemvRoute>>(p, output, epilogue, stream);
+    } else if (alternate && p.tokens == 2) {
+        launch_nvfp4_a16_simt<Cached<typename Routes::Simt2Route>>(p, output, epilogue, stream);
+    } else if (alternate) {
+        using Single = Nvfp4ScheduleInstance<Nvfp4SlicedInstance<8, 8, 2, 1, 2>, Routes::kK>;
+        launch_nvfp4_a16_sliced_k_mma<Single>(p, output, epilogue, stream);
+    } else if (p.tokens == 1) {
         launch_nvfp4_a16_gemv<typename Routes::GemvRoute>(p, output, epilogue, stream);
     } else if (p.tokens == 2) {
         launch_nvfp4_a16_simt<typename Routes::Simt2Route>(p, output, epilogue, stream);
     } else if (p.tokens <= 8) {
         launch_nvfp4_a16_sliced_k_mma<typename Routes::SlicedRoute>(p, output, epilogue, stream);
+    } else if (const auto round = nvfp4_general_shape(p.rows, p.k, false).round;
+               !round.empty() && device_route_schedule(round, 16) == "b3") {
+        launch_nvfp4_a16_sliced_k_mma<typename Routes::Three16Route>(p, output, epilogue, stream);
     } else {
         launch_nvfp4_a16_sliced_k_mma<typename Routes::Sliced16Route>(p, output, epilogue, stream);
     }
@@ -127,8 +149,13 @@ int mid_columns(const Nvfp4A16Operands& p) {
 }
 
 bool packed_prefill(const Nvfp4A16Operands& p) {
-    return device_route_schedule(nvfp4_general_shape(p.rows, p.k, true).prefill, p.tokens) ==
-           "packed";
+    char key[96];
+    std::snprintf(key, sizeof(key), "nvfp4_general_prefill/%dx%d", p.rows, p.k);
+    if (device_route_measured(key, p.tokens)) {
+        return device_route_schedule(key, p.tokens) == "packed";
+    }
+    const auto& nearest = nvfp4_general_shape(p.rows, p.k, true);
+    return device_route_schedule(nearest.prefill, p.tokens) == "packed";
 }
 
 template <class Output>
@@ -136,9 +163,17 @@ void launch(const Tensor& x, const Weight& w, Output output, cudaStream_t stream
     const auto p     = nvfp4_a16_operands(x, w);
     const int tokens = x.ne[1];
     const LinearIdentityEpilogue epilogue{};
-    if (launch_static_k<K6656>(p, output, stream) || launch_static_k<K4096>(p, output, stream) ||
-        launch_static_k<K19968>(p, output, stream)) {
+    const bool alternate = tokens <= 8 && WorkObserver::current &&
+        WorkObserver::choose({WorkShape::nvfp4, w.n, w.k, tokens, false,
+                              std::is_same_v<Output, LinearFp32Output>, w.n}) == 1;
+    if (launch_static_k<K6656>(p, output, stream, alternate) ||
+        launch_static_k<K4096>(p, output, stream, alternate) ||
+        launch_static_k<K19968>(p, output, stream, alternate)) {
         return;
+    }
+    if (alternate) {
+        return launch_nvfp4_a16_sliced_k_mma<Nvfp4SlicedInstance<8, 4, 1>>(
+            p, output, epilogue, stream);
     }
     if (tokens <= 8) return launch_nvfp4_a16_sliced_k_mma<Sliced8>(p, output, epilogue, stream);
     if (tokens <= 16) return launch_nvfp4_a16_sliced_k_mma<Sliced16>(p, output, epilogue, stream);

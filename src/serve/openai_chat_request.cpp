@@ -1,3 +1,4 @@
+#include "serve/audio_input.h"
 #include "serve/structured_output.h"
 #include "serve/openai_chat.h"
 #include "serve/openai_common.h"
@@ -225,6 +226,9 @@ void validate_compatibility_hints(const Json& body) {
         }
         for (auto iterator = body.at("mm_processor_kwargs").begin();
              iterator != body.at("mm_processor_kwargs").end(); ++iterator) {
+            if (iterator.key() == "use_audio_in_video" && iterator.value().is_boolean()) {
+                continue; // apply_video_audio
+            }
             if (!iterator.value().is_null()) {
                 bad_request(
                     "mm_processor_kwargs contains a non-null preprocessing override that NInfer's "
@@ -326,6 +330,18 @@ void parse_content_parts(const Json& content, ChatTurn& turn, std::size_t index)
             }
             parsed.kind   = ContentKind::Video;
             parsed.source = parse_media_url(part, "video_url", nullptr);
+        } else if (type == "input_audio" || type == "audio_url") {
+            // OpenAI's inline audio, and the URL form of vLLM. A system message may hold the voice
+            // an assistant answers with.
+            if (turn.role == ChatRole::Assistant) {
+                bad_request(type + " is not supported on assistant messages", "messages",
+                            "modality_not_supported");
+            }
+            if (!part.contains(type)) {
+                bad_request(type + " content part must contain " + type, "messages");
+            }
+            parsed.kind   = ContentKind::Audio;
+            parsed.source = parse_input_audio(part.at(type), "messages");
         } else {
             bad_request("content type '" + type + "' is not supported", "messages",
                         "modality_not_supported");
@@ -565,6 +581,17 @@ ChatTurn parse_message(const Json& item, std::size_t index) {
     validate_non_tool_call_id(item);
     if (role == ChatRole::Assistant) { return parse_assistant_message(item, index); }
     return parse_regular_message(item, index, role);
+}
+
+// vLLM's mm_processor_kwargs.use_audio_in_video: whether the videos bring their sound along.
+void apply_video_audio(const Json& body, GenerationRequest& output) {
+    const auto options = body.find("mm_processor_kwargs");
+    if (options == body.end() || !options->is_object()) { return; }
+    const auto use = options->find("use_audio_in_video");
+    if (use == options->end() || !use->is_boolean()) { return; }
+    for (ChatTurn& turn : output.messages) {
+        for (ContentPart& part : turn.content) { part.use_audio_in_video = use->get<bool>(); }
+    }
 }
 
 void parse_messages(const Json& body, bool assistant_prefill, GenerationRequest& output) {
@@ -1010,6 +1037,7 @@ OpenAIChatRequest parse_chat_completion_request(const Json& body, const RequestL
     parse_tool_choice(body, output.generation);
     parse_parallel_tool_calls(body, output.generation);
     parse_messages(body, limits.assistant_prefill, output.generation);
+    apply_video_audio(body, output.generation);
     settle_image_details(output.generation.messages, limits, "messages", "image_url.detail");
     parse_stop(body, output.generation);
     output.generation.bad_words      = parse_bad_words_field(body);

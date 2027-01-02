@@ -1,5 +1,6 @@
 #include "serve/systemone.h"
 
+#include "serve/audio_input.h"
 #include "serve/generation_service.h"
 #include "serve/json_dump.h"
 #include "serve/openai_common.h"
@@ -82,41 +83,10 @@ void refuse_media(const Json& body, std::initializer_list<const char*> keys) {
     for (const char* key : keys) {
         if (present(body, key)) {
             not_implemented(std::string(key) +
-                                " are not supported: decisions read text, images and video",
+                                " are not supported: put the media into files as data URLs",
                             key);
         }
     }
-}
-
-// An image or video data URL, or an image's HTTP(S) URL, which the server fetches only when
-// started with --media-urls (the acquisition refuses it otherwise); audio is not read.
-ContentPart media_source(const Json& value, const std::string& param) {
-    if (!value.is_string()) { bad_request(param + " must be a data URL or an HTTP(S) URL", param); }
-    const std::string& url = value.get_ref<const std::string&>();
-    ContentPart part;
-    if (url.starts_with("http://") || url.starts_with("https://")) {
-        part.kind         = ContentKind::Image;
-        part.type_raw     = "image_url";
-        part.source.kind  = ninfer::product::media_acquire::SourceKind::Url;
-        part.source.value = url;
-        return part;
-    }
-    if (url.starts_with("data:image/")) {
-        part.kind     = ContentKind::Image;
-        part.type_raw = "image_url";
-    } else if (url.starts_with("data:video/")) {
-        part.kind     = ContentKind::Video;
-        part.type_raw = "video_url";
-    } else if (url.starts_with("data:audio/")) {
-        not_implemented("audio is not supported: decisions read text, images and video", param);
-    } else {
-        bad_request(param + " must be an image or video data URL (data:image/...;base64,...) or an "
-                            "image's HTTP(S) URL",
-                    param);
-    }
-    part.source.kind  = ninfer::product::media_acquire::SourceKind::Data;
-    part.source.value = url;
-    return part;
 }
 
 // System One's `files` or `images`: an array of media sources.
@@ -128,7 +98,7 @@ void append_media_array(const Json& body, const char* key, std::vector<ContentPa
     }
     for (std::size_t index = 0; index < values.size(); ++index) {
         media.push_back(
-            media_source(values[index], std::string(key) + "[" + std::to_string(index) + "]"));
+            decision_media_source(values[index], std::string(key) + "[" + std::to_string(index) + "]"));
     }
 }
 
@@ -141,8 +111,8 @@ bool chat_messages(const Json& value) {
 }
 
 // A state of chat messages, an array of them or an object with a `messages` array, as llama.cpp
-// reads it: each image_url part of a message's content becomes one of the request's media, in
-// order, and leaves the state.
+// reads it: each image_url or input_audio part of a message's content becomes one of the request's
+// media, in order, and leaves the state.
 void take_state_media(Json& state, std::vector<ContentPart>& media) {
     Json* messages = chat_messages(state) ? &state : nullptr;
     if (messages == nullptr && state.is_object() && state.contains("messages") &&
@@ -163,8 +133,15 @@ void take_state_media(Json& state, std::vector<ContentPart>& media) {
                     ? entry.at("type").get<std::string>()
                     : std::string();
             if (type == "input_audio") {
-                not_implemented("audio is not supported: decisions read text, images and video",
-                                scope);
+                if (!entry.contains("input_audio")) {
+                    bad_request(scope + " must contain input_audio", scope);
+                }
+                ContentPart sound;
+                sound.kind     = ContentKind::Audio;
+                sound.type_raw = type;
+                sound.source   = parse_input_audio(entry.at("input_audio"), scope);
+                media.push_back(std::move(sound));
+                continue;
             }
             if (type != "image_url") {
                 kept.push_back(entry);
@@ -175,7 +152,7 @@ void take_state_media(Json& state, std::vector<ContentPart>& media) {
             }
             const Json& url = entry.at("image_url");
             media.push_back(
-                media_source(url.is_object() && url.contains("url") ? url.at("url") : url,
+                decision_media_source(url.is_object() && url.contains("url") ? url.at("url") : url,
                              scope + ".image_url"));
         }
         content = std::move(kept);
@@ -410,7 +387,8 @@ void require_question_count(std::size_t count, const char* param) {
     }
 }
 
-// OpenAI's input: its text, and its input_image parts appended to `media` in order.
+// OpenAI's input: its text, and its input_image and input_audio parts appended to `media` in
+// order.
 std::string openai_input(const Json& input, std::vector<ContentPart>& media) {
     if (input.is_string()) { return input.get<std::string>(); }
     if (!input.is_array() || input.empty()) {
@@ -433,7 +411,7 @@ std::string openai_input(const Json& input, std::vector<ContentPart>& media) {
         }
         const Json& content = message.at("content");
         std::string piece;
-        // A message of images alone adds no text to the input.
+        // A message of media alone adds no text to the input.
         bool text_part = content.is_string();
         if (content.is_string()) {
             piece = content.get<std::string>();
@@ -454,7 +432,7 @@ std::string openai_input(const Json& input, std::vector<ContentPart>& media) {
                         bad_request(part_scope + " must contain image_url", part_scope);
                     }
                     ContentPart image =
-                        media_source(entry.at("image_url"), part_scope + ".image_url");
+                        decision_media_source(entry.at("image_url"), part_scope + ".image_url");
                     if (present(entry, "detail")) {
                         const std::optional<ninfer::ImageDetail> detail =
                             entry.at("detail").is_string()
@@ -469,9 +447,21 @@ std::string openai_input(const Json& input, std::vector<ContentPart>& media) {
                     media.push_back(std::move(image));
                     continue;
                 }
+                if (entry.is_object() && present(entry, "type") &&
+                    entry.at("type") == "input_audio") {
+                    const auto nested = entry.find("input_audio");
+                    ContentPart sound;
+                    sound.kind     = ContentKind::Audio;
+                    sound.type_raw = "input_audio";
+                    sound.source =
+                        parse_input_audio(nested == entry.end() ? entry : *nested, part_scope);
+                    media.push_back(std::move(sound));
+                    continue;
+                }
                 if (!entry.is_object() || !present(entry, "type") ||
                     entry.at("type") != "input_text") {
-                    bad_request(part_scope + " must be an input_text or input_image part",
+                    bad_request(part_scope +
+                                    " must be an input_text, input_image or input_audio part",
                                 part_scope);
                 }
                 refuse_unknown_fields(entry, {"type", "text"}, part_scope + ".");
@@ -483,8 +473,8 @@ std::string openai_input(const Json& input, std::vector<ContentPart>& media) {
                 text_part = true;
             }
         } else {
-            bad_request(scope + ".content must be a string or an array of input_text and "
-                                "input_image parts",
+            bad_request(scope + ".content must be a string or an array of input_text, "
+                                "input_image and input_audio parts",
                         scope + ".content");
         }
         if (!text_part) { continue; }
@@ -549,6 +539,38 @@ double probability_margin(std::span<const double> probabilities) {
 }
 
 } // namespace
+
+// An image, video or audio data URL, or an image's HTTP(S) URL, which the server fetches only when
+// started with --media-urls (the acquisition refuses it otherwise).
+ContentPart decision_media_source(const Json& value, const std::string& param) {
+    if (!value.is_string()) { bad_request(param + " must be a data URL or an HTTP(S) URL", param); }
+    const std::string& url = value.get_ref<const std::string&>();
+    ContentPart part;
+    if (url.starts_with("http://") || url.starts_with("https://")) {
+        part.kind         = ContentKind::Image;
+        part.type_raw     = "image_url";
+        part.source.kind  = ninfer::product::media_acquire::SourceKind::Url;
+        part.source.value = url;
+        return part;
+    }
+    if (url.starts_with("data:image/")) {
+        part.kind     = ContentKind::Image;
+        part.type_raw = "image_url";
+    } else if (url.starts_with("data:video/")) {
+        part.kind     = ContentKind::Video;
+        part.type_raw = "video_url";
+    } else if (url.starts_with("data:audio/")) {
+        part.kind     = ContentKind::Audio;
+        part.type_raw = "audio_url";
+    } else {
+        bad_request(param + " must be an image, video or audio data URL "
+                            "(data:image/...;base64,...) or an image's HTTP(S) URL",
+                    param);
+    }
+    part.source.kind  = ninfer::product::media_acquire::SourceKind::Data;
+    part.source.value = url;
+    return part;
+}
 
 void parse_decision_mode(const RequestJson& body, const std::string& scope, bool& runoff,
                          std::optional<RotationOptions>& rotations, bool level_l0) {

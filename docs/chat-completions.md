@@ -29,6 +29,8 @@ The endpoint supports:
   URIs, or HTTP(S) URLs on a server started with
   [`--media-urls`](https://iamwavecut.github.io/ninfer-all/docs/media.html#media-urls); image `detail` `auto`, `high` or `low` (see
   [image detail](https://iamwavecut.github.io/ninfer-all/docs/server-drafting.html#image-detail));
+- `input_audio` parts and vLLM's `audio_url` in System, User and tool messages on a server started with
+  `--audio` (see [Sound](https://iamwavecut.github.io/ninfer-all/docs/media.html#sound));
 - nonnegative `max_completion_tokens` and the legacy `max_tokens` spelling; zero performs prompt
   processing without generation; llama.cpp's `-1` ("no limit", the WebUI's default) and omitting
   both apply the [default output limit](https://iamwavecut.github.io/ninfer-all/docs/scheduling.html#default-output-limit); llama.cpp's `n_predict` overrides
@@ -68,7 +70,7 @@ The endpoint supports:
   advisory narrowing;
 - `function.strict:true`, enforced with `--structured-output` and advisory without it (see
   [Structured output](https://iamwavecut.github.io/ninfer-all/docs/structured-output.html#structured-output)), and `parallel_tool_calls:false`, honored by keeping
-  the first call;
+  the first call; `--strict-tools unset` treats a tool without `strict` as strict, `all` also one with `false`;
 - assistant tool-call history, tool-result messages, and legacy function-call history;
 - the top-level `reasoning_effort` field, where the `default` and `auto` aliases resolve to the
   server-configured level;
@@ -85,6 +87,12 @@ it runs with `--unconstrained-response-format`), nonzero `logit_bias`, audio/fil
 output, `required` tool choice over several callable tools, `web_search_options`, moderation, low/high verbosity, stored Chat Completions, and non-empty legacy `functions`.
 Hosted entries in `tools` (`web_search`, `mcp` and the like) are dropped, and the request runs without them.
 Each capability rejection identifies the affected field and the guarantee NInfer cannot provide.
+
+A prompt that does not fit `--max-context` is refused in every API with HTTP 400
+`context_length_exceeded` (`invalid_request_error` in Messages) and a message with its length, in
+the words by which agents know that they have to compact a conversation: `prompt is too long: 140250
+tokens > 131072 maximum (this server's maximum context length is 131072 tokens)`. A prompt of more
+than four contexts is counted up to there and has "at least" so many tokens.
 
 Semantically neutral fields do not make an otherwise executable request fail. All-zero
 `logit_bias`, `logprobs:false`, `verbosity:"medium"`, empty legacy tool controls,
@@ -111,8 +119,8 @@ without one that follow it are paired in order. `allowed_tools` entries use the 
 also accepted.
 
 For commonly generated OpenAI-compatible payloads, `repetition_penalty` is accepted only at its
-neutral value `1`, and `mm_processor_kwargs` when empty or containing only null values. String-form
-image/video URLs are also accepted.
+neutral value `1`, and `mm_processor_kwargs` when empty or containing only null values and
+[`use_audio_in_video`](https://iamwavecut.github.io/ninfer-all/docs/media.html#sound). String-form image, video and audio URLs are also accepted.
 
 Malformed protocol values return field-specific HTTP 400 errors. Invalid media sources, bytes, or
 decoded content use `invalid_media`; remote fetch and timeout failures retain their dedicated
@@ -250,7 +258,7 @@ assistant message is an assistant prefill, as on `/v1/messages`: generation cont
 place instead of opening a new assistant turn after it. The prefill must be text only, and a prefill
 whose thinking is not explicitly disabled (top-level or `chat_template_kwargs` `enable_thinking`, or
 `reasoning_effort: "none"`) is refused with `assistant_prefill_not_supported`, unless the server's
-default is thinking off (`--no-thinking`, or Gemma 4).
+default is thinking off (`--no-thinking`, or a template that keeps it off: Gemma 4, MiniCPM-o 5.5).
 
 Prompt-bearing JSON objects retain their received member order through request parsing and prompt
 rendering, including tool schemas and historical tool inputs. Canonical model-origin tool arguments

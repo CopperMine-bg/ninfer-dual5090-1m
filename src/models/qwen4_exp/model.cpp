@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <map>
 #include <numeric>
 #include <set>
 #include <stdexcept>
@@ -1428,18 +1429,35 @@ StagePlan balanced_stages(std::span<const std::uint64_t> layer_bytes, std::uint6
     return StagePlan(layers, std::move(boundaries));
 }
 
-// balanced_stages with a loop adapter's core as one unit of its layers' bytes: every pass of a
-// looping core runs on one device.
-StagePlan balanced_core_stages(std::span<const std::uint64_t> layer_bytes,
-                               std::uint64_t first_extra, std::uint64_t last_extra,
-                               std::size_t ranks, const LoopConfig* loop) {
-    if (loop == nullptr || !loop->looping()) {
-        return balanced_stages(layer_bytes, first_extra, last_extra, ranks);
+// Whether each layer stays on the device of the layer before it: inside a looping core, whose
+// passes run on one device, and up to the last layer that shares a stored object with an earlier
+// one (an artifact may store repeated blocks once).
+std::vector<bool> joined_layers(const Bindings& b, const TextWeights& weights,
+                                const LoopConfig* loop, bool with_experts) {
+    std::vector<bool> joined(weights.layers.size(), false);
+    std::map<std::size_t, std::size_t> first;
+    for (std::size_t i = 0; i < weights.layers.size(); ++i) {
+        for (const WeightId id : layer_weights(weights.layers[i], with_experts)) {
+            for (const auto& part : b.at(id).reference.binding.parts) {
+                const std::size_t holder = first.try_emplace(part.object.index, i).first->second;
+                std::fill(joined.begin() + holder + 1, joined.begin() + i + 1, true);
+            }
+        }
     }
+    if (loop != nullptr && loop->looping()) {
+        std::fill(joined.begin() + loop->core_begin + 1, joined.begin() + loop->core_end, true);
+    }
+    return joined;
+}
+
+// balanced_stages with each run of joined layers as one unit of its bytes.
+StagePlan balanced_joined_stages(std::span<const std::uint64_t> layer_bytes,
+                                 std::uint64_t first_extra, std::uint64_t last_extra,
+                                 std::size_t ranks, const std::vector<bool>& joined) {
     std::vector<std::uint64_t> units;
     std::vector<std::uint32_t> ends; // the stored layers each unit ends before
     for (std::uint32_t i = 0; i < layer_bytes.size(); ++i) {
-        if (loop->core(i) && i != loop->core_begin) {
+        if (joined[i]) {
             units.back() += layer_bytes[i];
             ends.back() = i + 1;
             continue;
@@ -1448,8 +1466,8 @@ StagePlan balanced_core_stages(std::span<const std::uint64_t> layer_bytes,
         ends.push_back(i + 1);
     }
     if (units.size() < ranks) {
-        throw std::invalid_argument("the layers outside the loop core cannot give each of the " +
-                                    std::to_string(ranks) + " stages one");
+        throw std::invalid_argument("the layers that one device must hold together leave too few "
+                                    "parts for " + std::to_string(ranks) + " stages");
     }
     const StagePlan plan = balanced_stages(units, first_extra, last_extra, ranks);
     std::vector<std::uint32_t> boundaries;
@@ -1995,6 +2013,8 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     const bool device_experts = options.experts == ExpertResidency::Device;
     StagePlan stages(config.num_hidden_layers);
     if (options.ranks > 1 && !tensor_parallel) {
+        const std::vector<bool> joined = joined_layers(
+            b, weights, config.loop ? &*config.loop : nullptr, device_experts);
         if (!options.stage_layers.empty()) {
             if (options.stage_layers.size() != options.ranks) {
                 throw std::invalid_argument("--stage-layers must list one count per device");
@@ -2022,11 +2042,22 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
                 const auto drafter = dflash2_parameters(*dflash2_weights);
                 last.insert(last.end(), drafter.begin(), drafter.end());
             }
-            stages = balanced_core_stages(layer_bytes, stored_bytes(b, first, seen),
-                                          stored_bytes(b, last, seen), options.ranks,
-                                          config.loop ? &*config.loop : nullptr);
+            // In this order: an object that both ends share counts for the first.
+            const std::uint64_t first_extra = stored_bytes(b, first, seen);
+            const std::uint64_t last_extra  = stored_bytes(b, last, seen);
+            stages = balanced_joined_stages(layer_bytes, first_extra, last_extra, options.ranks,
+                                            joined);
         }
         if (config.loop) { check_loop_stages(*config.loop, stages); }
+        for (std::size_t stage = 1; stage < stages.stages(); ++stage) {
+            const std::uint32_t begin = stages.stage_begin(stage);
+            if (joined[begin]) {
+                throw std::invalid_argument(
+                    "--stage-layers: stage " + std::to_string(stage) + " begins at layer " +
+                    std::to_string(begin) +
+                    ", between blocks that the artifact stores once, which run on one device");
+            }
+        }
         for (std::uint32_t i = 0; i < config.num_hidden_layers; ++i) {
             const std::size_t rank = stages.placement(i).stage;
             for (const WeightId id : layer_weights(weights.layers[i], device_experts)) {

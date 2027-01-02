@@ -1,18 +1,23 @@
 #include "core/file_read_pool.h"
+#include "core/thread_batch.h"
+#include "core/worker_group.h"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <exception>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <mutex>
 #include <random>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -48,6 +53,59 @@ struct Fixture {
         }
     }
 };
+
+struct Refused {
+    Refused() = default;
+    Refused(const Refused&) {
+        throw std::system_error(std::make_error_code(std::errc::resource_unavailable_try_again));
+    }
+    void operator()() const {}
+};
+
+void partial_batch() {
+    int result = 0;
+    try {
+        ninfer::ThreadBatch batch;
+        batch.start([&] { result = 23; });
+        const Refused refused;
+        batch.start(refused);
+        throw std::runtime_error("second task unexpectedly started");
+    } catch (const std::system_error& error) {
+        require(error.code() == std::errc::resource_unavailable_try_again && result == 23,
+                "a partial batch lost a task or the startup error");
+    }
+}
+
+// A worker can fail to start after both the ordinary and extra readers have
+// gone to sleep. Throw while copying the next task, without exhausting the OS.
+void partial_start() {
+    std::mutex mutex;
+    std::condition_variable ready, more, changed;
+    bool stop = false;
+    int waiting = 0, exited = 0;
+    const auto read = [&](std::condition_variable& wake) {
+        std::unique_lock lock(mutex);
+        ++waiting;
+        changed.notify_one();
+        if (wake.wait_for(lock, std::chrono::seconds(5), [&] { return stop; })) { ++exited; }
+    };
+    try {
+        ninfer::WorkerGroup<> workers(mutex, stop, ready, &more);
+        workers.start([&] { read(ready); });
+        workers.start([&] { read(more); });
+        {
+            std::unique_lock lock(mutex);
+            changed.wait(lock, [&] { return waiting == 2; });
+        }
+        const Refused refused;
+        workers.start(refused);
+        throw std::runtime_error("third worker unexpectedly started");
+    } catch (const std::system_error& error) {
+        require(error.code() == std::errc::resource_unavailable_try_again,
+                "worker startup lost the original error");
+    }
+    require(exited == 2, "a partial launch left a reader behind");
+}
 
 // Extra threads take reads while the pool is wide, and only then: `threads` reads that wait for one
 // another end only if that many threads run them.
@@ -227,6 +285,8 @@ void run() {
 
 int main() {
     try {
+        partial_batch();
+        partial_start();
         widening();
         run();
         return 0;

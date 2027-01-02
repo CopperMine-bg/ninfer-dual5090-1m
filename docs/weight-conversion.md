@@ -52,6 +52,11 @@ counts. An older engine still needs to support the model and its numeric formats
 - Use `--expert-layout tiles` or `--expert-layout rows` on a Mistral 5 Nano artifact to store its
   experts' `w2` [by column](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#expert-columns) or by row.
   The values and the file size stay the same.
+- Use `--share-equal` to store tensors of equal bytes once. Agnes-3.1 repeats a group of four blocks
+  three times, so its [artifacts](https://iamwavecut.github.io/ninfer-all/docs/qwen4-conversion.html#repeated-blocks)
+  then hold 40 blocks of 48 or 48 of 56, in the file and in memory. Both parameters name the tensor that
+  stays, and the results do not change. It reads the digests of a v4 input and leaves tensors below
+  64 KiB as they are.
 - To test physical order, use a trace with one JSON object per line. Each record supplies
   `artifact_id`, `layer` (for example `text/layers/0/moe`), `phase` (`prefill`, `decode` or
   `verify`), and the list `experts` or `misses`. Aggregate profile counts alone cannot
@@ -122,7 +127,8 @@ a proposal head in that head's own GGUF blocks is read from it at run time and i
 file. Beside a head of [STQ tiles](#stq-matrices-from-an-orbitquant-calibration), whose sixteen rows
 cannot be taken apart, the proposal head is a matrix of its own: the converter rounds the original rows of
 the listed tokens to 3 bits a weight with OrbitQuant's search. For the 131,072 rows of Qwen4-35B-A3B that
-takes 15 seconds with `--device cuda` on an RTX 4090 and adds 101 MB.
+takes 15 seconds with `--device cuda` on an RTX 4090 and adds 101 MB. A folder of STQ matrices that holds
+`proposal/head` replaces these rows with calibrated ones.
 
 The built-in recipes are ordinary Python functions in
 [`official_recipes.py`](../tools/convert/official_recipes.py):
@@ -134,6 +140,7 @@ The built-in recipes are ordinary Python functions in
 | `qwen3_8_27b_q6` | Q4/Q5 projections, Q6 MLP gate/up, Q8 vocabulary weights | None |
 | `qwen3_8_27b_imatrix` | `grouped_search` with signed scales; Q4/Q5 projections, Q4 mixer outputs and MLP down in layers 36-63, Q4 embedding, Q6 head | `imatrix` |
 | `qwen3_6_35b_a3b` | Q4 experts, Q5/Q6 expert down, Q8 shared/projection weights | None |
+| `minicpm_o_5_5` | [MiniCPM-o 5.5](https://iamwavecut.github.io/ninfer-all/docs/minicpm-o.html): the text as `qwen3_6_35b_a3b`, the vision and audio towers BF16 | None |
 | `qwen3_6_35b_a3b_nvfp4` | Imported NVFP4 routed and shared experts, Q8 projection weights, Q8/Q6 vocabulary weights | `quantized` |
 | `qwen3_6_27b_nvfp4` | Imported NVFP4, selected BF16 projections, Q8 vocabulary weights | `quantized` |
 | `qwen3_8_27b_nvfp4` | Imported NVFP4/FP8, FP8 embedding generated from BF16 | `quantized` |
@@ -202,6 +209,7 @@ The folder's safetensors files name each matrix as the artifact does. List those
 |---|---|---|
 | `text/layers/0/mlp/down.codes_nR` | UINT8 `[rows / 16, bytes]` | the matrix's tiles, `R` bits per 16 weights (`codes_n48`: 3 bits a weight) |
 | `text/layers/0/mlp/down.norms` | BF16 `[rows]` | the norm of each row |
+| `proposal/head.token_ids` | INT32 `[rows]` | the tokens of the draft head's rows |
 | `text/layers/3/moe.experts_nR` | INT32 `[count]` | the layer's routed experts of `R` bits per 16 weights |
 | `text/layers/3/moe.gate_up_codes_nR` | UINT8 `[count, rows / 16, bytes]` | the tiles of those experts in that order, gate rows before up rows |
 | `text/layers/3/moe.down_codes_nR` | UINT8 `[count, rows / 16, bytes]` | the same for their down matrices |
@@ -212,6 +220,10 @@ The folder's safetensors files name each matrix as the artifact does. List those
   the model stores; the converter adds zero rows.
 - The experts of a layer may differ in width, and so may the matrices of a block.
 - With `--layers`, the names are those of the whole model.
+- `proposal/head` holds the rows of the tokens that `--proposal` lists, in the order of
+  `proposal/token_ids`. Without `--proposal` the converter refuses it. On drafts of Agnes-3.1-Flash by a
+  DFlash2 drafter, 2.5 bits with a calibration on the head's inputs accept 1.930 tokens a round, 3 bits
+  without one 1.914 and BF16 rows 1.944.
 - A matrix of a component or layer that the artifact does not hold stays out of it, and the converter
   prints which. It refuses a name that begins with no component.
 - The metadata of every file names one rotation: `format` `orbitquant-stq`, `rotation` `rpbh`,
@@ -232,8 +244,9 @@ some of them: each of the others is then an object of its own. These limits appl
   `a_projection` and `b_projection`.
 - The vision towers of Muse Glimmer and Gemma 4 take STQ for all of a block's query, key and value or for none.
 - DSpine and DMTP drafters and DeepSeek-V4.1's loop adapter overlay convert without STQ matrices.
-- For experts in host memory or files, CPU threads compute a share of the misses in Hy4-Flash and Mistral 5.
-  In the other families with STQ experts off the device, the GPU copies all of them.
+- A DFlash2 drafter of a Qwen4 model takes them from a folder of its own, by
+  `scripts/pods/attach_dflash2.py --orbitquant FOLDER`. Hyper-connection matrices stay in Q8_0 or BF16.
+- For experts in host memory or files, CPU threads compute a share of the misses with the GPU's bits.
 - Gemma 4's vision tower on the CPU takes BF16 matrices only.
 
 ### OrbitQuant packages

@@ -12,7 +12,9 @@
 // streaming row cancels after its first
 // output. A watchdog cancels and stops the Engine, and exits 124 if the requests cannot finish;
 // CTest also has an outer timeout. The follow-up request checks that cancellation leaves the
-// Engine usable, and every text row runs again alone and must give the same greedy tokens.
+// Engine usable, and every text row runs again alone and must give the same greedy tokens. Then a
+// short request comes while a prompt of eight chunks computes: it is answered first, and both give
+// the tokens that they give alone.
 
 #include "artifact/reader.h"
 #include "guarded_main.h"
@@ -20,6 +22,7 @@
 #include "ninfer/engine.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <chrono>
@@ -462,6 +465,71 @@ bool is_cancel_error(const std::exception_ptr& error) {
     return false;
 }
 
+// When a request's first token came.
+class FirstToken final : public OutputSink {
+public:
+    void start(GenerationStart) override {}
+
+    void progress(PromptProgress) override {}
+
+    void timing(GenerationTimingObservation event) override {
+        if (event.generated_tokens != 0 && !at) { at = Clock::now(); }
+    }
+
+    void publish(OutputDelta) override {}
+
+    std::optional<Clock::time_point> at;
+};
+
+// A prompt that one step of eight chunks would compute, and a short one that comes during it.
+void short_request_during_a_long_prompt(Engine& engine, std::chrono::milliseconds timeout,
+                                        const std::atomic<bool>& cancel) {
+    const std::array prompts{raw_prompt(4090, 0x5151U), raw_prompt(40, 0x6161U)};
+    const auto run_all = [&](bool together) {
+        std::array<GenerationResult, 2> results;
+        std::array<FirstToken, 2> first;
+        std::array<std::exception_ptr, 2> errors;
+        std::array<std::thread, 2> threads;
+        for (std::size_t i = 0; i < 2; ++i) {
+            threads[i] = std::thread([&, i] {
+                try {
+                    auto handle =
+                        engine.submit(engine.prepare_tokens(prompts[i], false, false, true),
+                                      greedy_request(12), OutputConsumerMode::Streaming,
+                                      {.live_timings = true}, Clock::now() + timeout);
+                    results[i] = handle.wait(&first[i], CancellationView([&] {
+                        return cancel.load(std::memory_order_acquire);
+                    }));
+                } catch (...) { errors[i] = std::current_exception(); }
+            });
+            if (!together) {
+                threads[i].join();
+            } else if (i == 0) {
+                // Well inside the long prompt's step, which takes several hundred milliseconds.
+                std::this_thread::sleep_for(std::chrono::milliseconds{60});
+            }
+        }
+        for (std::size_t i = 0; i < 2; ++i) {
+            if (threads[i].joinable()) { threads[i].join(); }
+            if (errors[i]) {
+                expect(false, "a short request in a long prompt: " + error_text(errors[i]));
+            }
+        }
+        if (together && first[0].at && first[1].at) {
+            std::cout
+                << "PP2 short request in a long prompt: its first token "
+                << std::chrono::duration<double, std::milli>(*first[0].at - *first[1].at).count()
+                << " ms before the long one's\n";
+            expect(*first[1].at < *first[0].at, "a short request passes a long prompt's step");
+        }
+        return std::pair{results[0].generated_token_ids, results[1].generated_token_ids};
+    };
+    const auto together = run_all(true);
+    expect(
+        together.first.size() == 12 && together.second.size() == 12 && together == run_all(false),
+        "a long prompt that lets a short request in, and that request: the tokens of each alone");
+}
+
 int run_real() {
     const char* artifact = std::getenv("NINFER_MISTRAL5_ARTIFACT");
     if (artifact == nullptr) {
@@ -625,6 +693,7 @@ int run_real() {
             expect(alone.generated_token_ids == results[i]->generated_token_ids,
                    again[i].spec.name + ": the tokens of the same request alone");
         }
+        if (!watchdog.timed_out()) { short_request_during_a_long_prompt(engine, timeout, cancel); }
     }
     watchdog.finish();
     if (watchdog.timed_out()) { return 1; }

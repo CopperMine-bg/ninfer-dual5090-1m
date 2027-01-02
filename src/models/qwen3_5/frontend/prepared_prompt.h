@@ -1,6 +1,7 @@
 #pragma once
 
 #include "runtime/contract/resources.h"
+#include "runtime/prefix_cache/branch_history.h"
 #include "runtime/prefix_cache/tap_planner.h"
 
 #include "models/qwen3_5/frontend/frontend.h"
@@ -27,6 +28,8 @@ inline constexpr std::uint64_t kRawPatchesPerVisionToken  = 4;
 // One item's execution capacity. A prompt's items pass through the Vision tower one at a time, so
 // their sum is bounded only by the context and the media live-byte capacity.
 inline constexpr std::uint64_t kMaximumVisionItemTokens = 16'384;
+// The same of a tower that reads a large picture in slices: at most this many for all slices.
+inline constexpr std::uint64_t kMaximumSlicedItemTokens = 1'024;
 inline constexpr std::uint64_t kMaximumVisionItemRawPatches =
     kMaximumVisionItemTokens * kRawPatchesPerVisionToken;
 
@@ -51,6 +54,9 @@ struct PreparedMediaPayload {
 enum class PromptModality : std::uint8_t {
     Image = 1,
     Video = 2,
+    // Sound: an item is one window of log-mel frames, which stand for the patches of a picture, on a
+    // grid of one row.
+    Audio = 3,
 };
 
 struct VisionGrid {
@@ -69,6 +75,9 @@ struct VisionItem {
     VisionGrid grid;
     std::size_t patch_begin = 0;
     std::size_t patch_count = 0;
+    // The first of its encode's rows that the item takes. The parts of a window of sound that
+    // pictures come between are items of their own with the same patches, in the rows' order.
+    std::uint32_t row_begin = 0;
     // SHA-256 of the owned encoded media bytes. Grid/modality/span identity is carried
     // separately so this digest binds the content without retaining the request payload.
     std::array<std::uint8_t, 32> content_digest{};
@@ -123,6 +132,13 @@ struct PreparedContextCache {
     std::vector<PreparedCacheOpportunity> opportunities;
     // Controls replacement of a named SessionIndex entry, not anonymous source ownership.
     bool update_session_index = true;
+    runtime::prefix_cache::PrefixGrid grid;
+
+    [[nodiscard]] std::string_view live_session() const noexcept {
+        if (!update_session_index || retention != runtime::RetentionClass::LiveSession ||
+            !session_key) { return {}; }
+        return session_key->view();
+    }
 };
 
 struct PrepareStats {
@@ -134,6 +150,7 @@ struct PrepareStats {
     std::size_t media_bytes              = 0;
     std::uint64_t raw_patches            = 0;
     std::uint64_t vision_tokens          = 0;
+    std::uint64_t audio_tokens           = 0;
     std::uint64_t attention_pairs        = 0; // Informational; not enforced against any budget.
     std::size_t patch_bytes              = 0;
     std::size_t media_cache_hits         = 0;
@@ -166,10 +183,14 @@ struct PreparedPromptData {
     std::shared_ptr<detail::NgramIndexBuild> ngram_index;
     // How the tokenizer writes numbers, for a context lookup's rows (runtime::SeriesDraft).
     std::shared_ptr<const runtime::DigitTokens> digits;
+    // The tokenizer, for its escaped copies (runtime::EscapedLookup).
+    std::shared_ptr<const runtime::TokenText> token_text;
     // Hybrid prefix-cache lookup keys over token_ids (program/prefix/block_keys.h): one chained
     // hash per full 64-token block and, with media, one cumulative Vision key per block.
     std::vector<std::uint64_t> block_hashes;
     std::vector<std::uint64_t> block_extras;
+    // The adapter and all media, including items in a final partial block.
+    std::uint64_t trailing_extra = 0;
     std::vector<TokenId> token_ids;
     std::vector<std::uint8_t> token_types;
     std::vector<std::int32_t> positions;
@@ -187,7 +208,7 @@ struct PreparedPromptData {
     std::string graft_name;
     std::uint32_t graft_frontier = 0;
     // The request's scale for each loaded LoRA adapter (frontend/steering.h), zero past them, and
-    // what the scales add to the prompt's cache identity: zero when every scale is zero.
+    // the cache identity of the active adapter (scales, loop mode or direct graft).
     std::array<float, kMaximumLoraAdapters> lora_scales{};
     std::array<std::uint64_t, 2> lora_key{};
     // A chat request with thinking off on a model whose loop adapter contrasts its last pass: it

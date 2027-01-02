@@ -36,6 +36,11 @@ struct ExpertBlob {
     // region are copied together; a copy never spans two allocations.
     std::uintptr_t pinned_region = 0;
     std::vector<ExpertExtent> extents;
+    // Of a pinned blob: its bytes in the artifact's files. Given, the pinned place is the delivery's
+    // to write: while the cache holds the expert, an expert that leaves the cache and that host
+    // memory does not hold may take it (ExpertDeliveryOptions::exchange). No other reader may
+    // expect the blob there. Empty: the place keeps its bytes.
+    std::vector<ExpertExtent> stored;
     std::uint64_t bytes = 0;
     // Zero bytes a kernel may read past the blob's end (whole K steps past a row's end decode the
     // following bytes as blocks of the same format, so they must be zeros or that format's data).
@@ -126,6 +131,12 @@ struct ExpertDeliveryOptions {
     // of a wide call (a prompt chunk, a wide verification) arrive while the current one computes;
     // one halves their memory and gives that up. Two fall back to one when memory is short.
     std::uint32_t banks = 2;
+    // Where host memory pins only some of the experts: one that leaves the cache and lies only in the
+    // files is copied from its slot into the pinned place of one the cache holds
+    // (ExpertBlob::stored), so the two memories together hold different experts and a later miss
+    // reads pinned memory instead of a file. Each pool keeps a few slots free for the misses, so no
+    // miss waits for such a copy.
+    bool exchange = true;
     // Between wide calls the banks serve as cache slots: once two narrow passes have run without a
     // wide call, each bank holds whole slots for the narrow calls' misses that find no free cache
     // slot and no colder expert in one, and the next wide call takes its bank back.
@@ -145,13 +156,16 @@ struct ExpertDeliveryOptions {
     // the device has copied a list whose memory it fills again.
     // Under WDDM work it submitted while the replay waited on the device for it never ran, neither
     // the copy engine's nor a kernel (#357, #444). Eager calls copy with the copy engine: only the
-    // host waits for those. Unset: copy_kernel_default(device_waits).
+    // host waits for those. The default follows copy_kernel_default for this rank.
     std::optional<bool> copy_kernel;
     // With it, the pinned memory that a replayed call's file reads (and experts in ordinary host
     // memory) pass through, in four parts, a list of copies each; direct reads take the direct
     // window's two. A captured call enqueues as many lists as every expert it can route needs, so
     // smaller parts lengthen its graph.
     std::uint64_t replay_staging_bytes = 128ULL << 20;
+    // --expert-map: the file that counts every expert's routes for a viewer (core/expert_map.h), one
+    // per device. Empty: none.
+    std::filesystem::path map;
     // Whether a replayed CUDA Graph may wait on the device for the calls (the owner captures
     // graphs); without, only the host waits for them.
     bool device_waits = true;
@@ -174,6 +188,8 @@ struct ExpertDeliveryStats {
     std::uint64_t lent_admissions = 0, lent_evictions = 0;
     // Host-to-device expert bytes (misses and prefetches); device copies from a bank into the cache.
     std::uint64_t read_bytes = 0, copied_bytes = 0, promoted_bytes = 0;
+    // Experts that left the cache for a pinned place (ExpertDeliveryOptions::exchange).
+    std::uint64_t returned = 0;
     double service_seconds = 0;
 };
 // Counters accumulated after `start` (startup warm-up work excluded from request statistics).
@@ -196,6 +212,7 @@ struct ExpertDeliveryStats {
     now.read_bytes -= start.read_bytes;
     now.copied_bytes -= start.copied_bytes;
     now.promoted_bytes -= start.promoted_bytes;
+    now.returned -= start.returned;
     now.service_seconds -= start.service_seconds;
     return now;
 }
@@ -219,6 +236,7 @@ struct ExpertDeliveryStats {
     a.read_bytes += b.read_bytes;
     a.copied_bytes += b.copied_bytes;
     a.promoted_bytes += b.promoted_bytes;
+    a.returned += b.returned;
     a.service_seconds += b.service_seconds;
     return a;
 }
@@ -286,6 +304,8 @@ public:
         const void* data = nullptr;
         std::size_t bytes = 0;
     };
+    // The most inputs of a begin: an activation of two parts, the route weights, the tokens' factors.
+    static constexpr int kCpuInputs = 4;
 
     // Capturable. The next begin must follow every consumer of the preceding call on stream, and
     // every begin needs its await. Cached pairs can run immediately. Missing pairs run only after
@@ -325,7 +345,7 @@ public:
     [[nodiscard]] ExpertDeliveryStats stats() const;
     [[nodiscard]] ExpertDeliveryMemory memory() const noexcept;
     // Once warm-up is done, before the first request: empties the cache, forgets the routes the
-    // tier and the totals learned, and fills the slots with the most routed (layer, expert) pairs
+    // tier, the totals and the map (ExpertDeliveryOptions::map) learned, and fills the slots with the most routed (layer, expert) pairs
     // of `profile` ([layer][expert], a routing profile of these layers) over every layer; with
     // top_k, the profile also seeds the tier's counts (ExpertTier::seed). An explicit full
     // preload keeps its tables and slots across prime so captured resident calls stay valid.

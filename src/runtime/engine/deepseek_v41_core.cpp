@@ -184,6 +184,8 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
                                     "host or disk experts (--expert-residency host|disk)");
     }
     check_expert_route_bias(options);
+    const bool interleaves = interleaves_prompts(options, device, "DeepSeek-V4.1",
+                                                 dspine ? "the DSpine drafter" : "");
     if (options.tensor_parallel ? device.size() < 2 : device.size() != 1) {
         throw std::invalid_argument("DeepSeek-V4.1 runs on one device, or divides its routed "
                                     "experts over several with --tensor-parallel");
@@ -258,7 +260,8 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
         engram_format = source.row_format;
     }
     inspect.complete();
-    install_device_route_profile_for(options, device);
+    const auto cache_rates = install_device_route_profile_for(
+        options, device, reader.directory(), CacheProbe::Images);
     StartupPhaseScope materialize(options.startup_observer, StartupPhase::TargetPlan);
     auto model = models::deepseek_v41::load_model(
         reader,
@@ -321,6 +324,7 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
                                 geometry.num_hidden_layers, options.lora_adapters, *steering);
     StartupPhaseScope frontend_phase(options.startup_observer, StartupPhase::FrontendInitialize);
     auto instance = std::make_unique<DeepSeekV41Instance>(DeepSeekV41Instance{
+        .cache_rates = cache_rates,
         .model    = nullptr,
         .frontend = models::qwen3_5::make_frontend(
             model->resources(),
@@ -352,6 +356,7 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
     executor.max_context        = options.max_context + 1;
     executor.sequences          = std::clamp<std::uint32_t>(options.max_concurrency, 1, kMaximumConcurrency);
     executor.cuda_graphs               = resolve_cuda_graphs(options);
+    executor.allow_eager_on_oom = options.cuda_graph_mode == CudaGraphMode::Auto;
     executor.draft_tokens       = drafts;
     executor.lookup_tokens      = lookups.rows;
     executor.kv_page_budget_bytes = std::uint64_t(options.kv_page_budget_mib) << 20;
@@ -368,6 +373,7 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
     executor.expert_route_bias_prompts = hybrid.route_bias_prompts;
     executor.record_expert_profile     = !hybrid.record_profile.empty();
     executor.expert_disk        = {hybrid.mirror, hybrid.direct};
+    executor.expert_map         = hybrid.map;
     // Expert parallelism: every device serves a share of the routed experts from host memory or
     // the files over its own bus; without --tensor-split the executor sizes the shares by each
     // device's room for its expert cache and its bus speed.
@@ -433,8 +439,11 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
         for (std::size_t i = 0; i < chunks.size(); ++i) {
             executor.prefill_chunk = chunks[i];
             try {
-                instance->executor =
-                    std::make_unique<models::deepseek_v41::Executor>(*model, device, executor);
+                build_interleaving<models::deepseek_v41::InsufficientMemory>(
+                    options, executor, interleaves, [&] {
+                        instance->executor = std::make_unique<models::deepseek_v41::Executor>(
+                            *model, device, executor);
+                    });
                 break;
             } catch (const models::deepseek_v41::InsufficientMemory& error) {
                 if (i + 1 != chunks.size()) { continue; }

@@ -33,6 +33,8 @@ struct ExpertPinning {
 struct LoadOptions {
     EnginePurpose purpose          = EnginePurpose::Generation;
     bool vision                    = false;
+    // The tower that encodes a prompt's sound.
+    bool audio                     = false;
     SpeculativeBackend speculative = SpeculativeBackend::None;
     // --spec dspine: the standalone drafter artifact, loaded beside the model's own.
     std::filesystem::path draft_model;
@@ -80,9 +82,9 @@ struct LoadOptions {
     // preprocessing, and the Vision workspace is planned for this bound.
     std::uint32_t vision_max_merged_tokens = 16384;
     std::uint32_t vision_min_merged_tokens = 0;
-    // Overlay keeps the Vision tower in pinned Host memory and places the output head, token
+    // Of both towers. Overlay keeps them in pinned Host memory and places the output head, token
     // embedding, proposal head and MTP layer in an evictable device tail that one encode window
-    // may borrow. Resident whenever Vision is disabled.
+    // may borrow. Resident without a tower.
     VisionResidency vision_residency = VisionResidency::Resident;
     // How many devices the instance spans (`--devices`). One is the single-GPU route; more split
     // the layers into that many stages, each owning its layers' weights, KV cache and recurrent
@@ -115,15 +117,18 @@ struct LoadOptions {
         return speculative != SpeculativeBackend::None;
     }
 
+    // Whether prompts may hold pictures, video or sound, which a tower encodes.
+    [[nodiscard]] bool media() const noexcept { return vision || audio; }
+
     [[nodiscard]] bool overlay_vision() const noexcept {
-        return vision && vision_residency == VisionResidency::Overlay;
+        return media() && vision_residency == VisionResidency::Overlay;
     }
 
     [[nodiscard]] bool cpu_vision() const noexcept {
-        return vision && vision_residency == VisionResidency::Cpu;
+        return media() && vision_residency == VisionResidency::Cpu;
     }
 
-    // The tower's embeddings reach prefill from host memory, a chunk's columns at a time.
+    // The towers' embeddings reach prefill from host memory, a chunk's columns at a time.
     [[nodiscard]] bool host_staged_vision() const noexcept {
         return overlay_vision() || cpu_vision();
     }
@@ -182,14 +187,16 @@ struct LoadOptions {
     return backend == SpeculativeBackend::DFlash2 || backend == SpeculativeBackend::DSpine;
 }
 
-// Device state images a Qwen3.5-core Program with the context catalog keeps beside the catalog's:
+// Device images a Qwen3.5-core Program can keep outside the checkpoint pool for stop strings:
 // the state at the token where a stop string's match began, which a turn that ends at that stop
 // string returns to. One for each concurrent request up to kDefaultCheckpointImages; past that the
 // requests share them, and a request that finds none free resumes such a turn from its prompt.
-// The hybrid prefix cache keeps that state in a snapshot slot.
+// The tree uses its snapshot slots instead when it has any.
 [[nodiscard]] inline std::uint32_t stop_hold_slots(const ContextCacheOptions& cache,
                                                    std::uint32_t concurrency) noexcept {
-    return cache.enabled && cache.mode == ContextCacheMode::Legacy && cache.stop_hold_images
+    const bool separate =
+        cache.mode == ContextCacheMode::Hybrid && cache.hybrid.device_snapshot_slots == 0U;
+    return cache.enabled && separate && cache.stop_hold_images
                ? std::min(concurrency, kDefaultCheckpointImages)
                : 0U;
 }
@@ -206,9 +213,13 @@ struct LoadOptions {
 // the families with a core of their own take what is left.
 [[nodiscard]] inline ExpertPinning expert_pinning(const EngineOptions& options) {
     const ContextCacheOptions& cache = options.context_cache;
-    const std::uint64_t context      = cache.enabled && !cache.host_cache_auto
-                                           ? cache.host_cache_budget_bytes.value_or(0)
-                                           : 0;
+    // State padding is known only after planning. Reserve at least the requested KV
+    // bytes before allocating the host experts.
+    const std::uint64_t split = cache.host_limits &&
+        !(cache.mode == ContextCacheMode::Images && cache.host_limits->images == 0U)
+        ? cache.host_limits->kv_bytes : 0;
+    const std::uint64_t context = cache.enabled && !cache.host_cache_auto
+        ? cache.host_budget().value_or(split) : 0;
     const std::uint64_t kv = options.kv_host_tier.automatic ? 0 : options.kv_host_tier.bytes;
     return {.profile          = options.hybrid_experts.routing_profile,
             .cache_bytes      = options.expert_cache_bytes,
@@ -218,6 +229,7 @@ struct LoadOptions {
 [[nodiscard]] inline LoadOptions load_options(const EngineOptions& options) noexcept {
     return {.purpose        = options.purpose,
             .vision         = options.enable_vision,
+            .audio          = options.enable_audio,
             .speculative    = options.speculative.backend,
             .draft_model    = options.speculative.draft_model,
             .proposal_head  = planned_proposal_head(options.speculative.proposal_head),
@@ -243,8 +255,9 @@ struct LoadOptions {
             .gdn_state_fp16 = options.gdn_state_fp16,
             .vision_max_merged_tokens = options.vision_max_merged_tokens,
             .vision_min_merged_tokens = options.vision_min_merged_tokens,
-            .vision_residency         = options.enable_vision ? options.vision_residency
-                                                              : VisionResidency::Resident,
+            .vision_residency = options.enable_vision || options.enable_audio
+                                    ? options.vision_residency
+                                    : VisionResidency::Resident,
             .ranks = std::max<std::size_t>(options.devices.size(), 1),
             .stage_layers = options.stage_layers,
             .tensor_parallel = options.tensor_parallel,

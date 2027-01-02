@@ -395,7 +395,8 @@ int main(int argc, char** argv) {
             cli.messages_path.empty()
                 ? ninfer::product::prompt_from_text(cli.prompt, cli.enable_thinking)
                 : ninfer::product::prompt_from_messages(cli.messages_path, cli.enable_thinking,
-                                                        cli.enable_vision);
+                                                        {.vision = cli.enable_vision,
+                                                         .audio  = cli.enable_audio});
         input.options.reasoning_effort = cli.reasoning_effort;
         ninfer::product::apply_response_format(input, cli.structured_output);
         ninfer::product::apply_structured_output_instruction(input, cli.structured_output);
@@ -418,6 +419,8 @@ int main(int argc, char** argv) {
         engine_options.artifact_path            = cli.artifact_path;
         engine_options.chat_template_path       = cli.chat_template_path;
         engine_options.device                   = cli.device;
+        engine_options.device_profile           = cli.device_profile;
+        engine_options.device_profile_path      = cli.device_profile_path;
         engine_options.devices                  = cli.devices;
         engine_options.stage_layers             = cli.stage_layers;
         engine_options.tensor_parallel          = cli.tensor_parallel;
@@ -437,6 +440,7 @@ int main(int argc, char** argv) {
         engine_options.kv_host_tier             = cli.kv_host_tier;
         engine_options.kv_recall                = cli.kv_recall;
         engine_options.prefill_chunk            = cli.prefill_chunk;
+        engine_options.kv_transforms = cli.kv_transforms;
         engine_options.kv_cache                 = cli.kv_cache;
         engine_options.kv_cache_automatic       = cli.kv_cache_automatic;
         engine_options.loop_kv                  = cli.loop_kv;
@@ -444,6 +448,7 @@ int main(int argc, char** argv) {
         engine_options.speculative              = cli.speculative;
         engine_options.gumbel_sampling          = cli.gumbel_sampling;
         engine_options.enable_vision            = cli.enable_vision;
+        engine_options.enable_audio             = cli.enable_audio;
         engine_options.vision_residency         = cli.vision_residency;
         engine_options.vision_max_merged_tokens = cli.vision_max_merged_tokens;
         engine_options.vision_min_merged_tokens = cli.vision_min_merged_tokens;

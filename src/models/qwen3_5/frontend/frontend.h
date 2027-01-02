@@ -9,6 +9,7 @@
 #include "models/qwen3_5/frontend/output_session.h"
 #include "models/registry.h"
 #include "runtime/contract/request.h"
+#include "runtime/contract/escaped_lookup.h"
 #include "runtime/contract/series_draft.h"
 #include "runtime/contract/vision_embedding_cache.h"
 
@@ -35,6 +36,7 @@ struct FrontendOptions {
     const DiagnosticObserver* diagnostics = nullptr;
     Architecture architecture              = Architecture::Qwen3_5;
     bool vision_enabled                    = true;
+    bool audio_enabled                     = false;
     std::uint32_t max_context              = 2'048;
     std::size_t media_cache_bytes          = kDefaultMediaCacheBytes;
     std::size_t media_live_bytes           = kDefaultMediaLiveBytes;
@@ -57,7 +59,7 @@ struct FrontendOptions {
     // geometrically widening grid, so a later history rewrite diverging there resumes from the
     // retained anchor instead of root. The Engine may raise it after startup through
     // Frontend::publish_long_anchor_limit.
-    std::uint32_t automatic_long_anchors = 0;
+    std::uint32_t message_anchor_limit = 0;
     // Minimum token gap between consecutive automatic anchors (and between the prompt end and the
     // first one), doubling per anchor; 0 anchors every one of the last boundaries.
     std::uint32_t long_anchor_min_spacing_tokens = 0;
@@ -160,6 +162,8 @@ public:
     [[nodiscard]] std::string token_bytes(TokenId token) const;
     // How the tokenizer writes numbers, for the drafting of a table's rows (SeriesDraft).
     [[nodiscard]] const runtime::DigitTokens& digit_tokens() const;
+    // Its tokenizer for a context lookup's escaped copies.
+    [[nodiscard]] const runtime::TokenText& token_text() const;
     // The public record of a raw logprob record: the bytes of its token and of each alternative,
     // and its typed readout.
     [[nodiscard]] TokenLogprob token_logprob(const runtime::RawTokenLogprob& raw) const;

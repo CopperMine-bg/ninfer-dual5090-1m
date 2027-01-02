@@ -42,6 +42,7 @@ HOST_DATA = {
     'src/runtime/engine/device_profiles.json': 'src/runtime/engine/device_profiles_builtin.cpp.in',
     'tools/chat_templates/qwen3_6.jinja': 'src/models/qwen3_5/frontend/maintained_template.cpp.in',
     'tools/chat_templates/qwen3_8.jinja': 'src/models/qwen3_5/frontend/maintained_template.cpp.in',
+    'tools/chat_templates/minicpm_o_5_5.jinja': 'src/models/qwen3_5/frontend/maintained_template.cpp.in',
     'tools/convert/templates/deepseek_v41/chat_template.jinja': 'src/models/qwen3_5/frontend/maintained_template.cpp.in',
 }
 
@@ -110,12 +111,14 @@ def classify(paths):
         # CI compiles developer tools, benchmarks and test targets in addition to release products.
         ci_source = path.startswith(('tests/', 'bench/', 'tools/')) and path.endswith(COMPILED_INPUTS)
         result['native'] |= product
-        # tests/test_media_decode.cpp decodes the media fixtures.
+        # tests/test_media_decode.cpp and test_media_sound.cpp decode the media fixtures.
         result['changed'] |= product or ci_source or path.startswith('tests/fixtures/media/')
         host = product or ci_source or path == 'scripts/check-host-compile.py'
         result['host'] |= host
-        result['includes'] |= path.startswith(('src/', 'include/')) or ci_source or path in (
-            'scripts/check-include-boundaries.py', 'scripts/check-test-entries.py')
+        result['includes'] |= (path.startswith(('src/', 'include/')) or ci_source
+                               or (path.startswith(('apps/', 'cmake/')) and path.endswith(COMPILED_INPUTS))
+                               or path in ('scripts/check-include-boundaries.py', 'scripts/check-test-entries.py',
+                                           'scripts/check-nvcc-constexpr.py'))
         result['calculator'] |= path.startswith('docs/config-calculator')
         result['linux_scripts'] |= path in LAUNCH_INPUTS or path.endswith('.sh') or path == '.gitattributes'
         result['linux_runtime'] |= path in LAUNCH_INPUTS or path in ('scripts/run.sh', 'scripts/download-model.sh', 'scripts/check-linux-scripts.sh', '.gitattributes')
@@ -123,6 +126,7 @@ def classify(paths):
                              or path.startswith(('src/artifact/', 'include/ninfer/artifact')))
         result['docker'] |= path in ('Dockerfile', '.dockerignore', 'tests/test_docker_build_cache.sh', '.github/scripts/toolchain-image.sh')
         result['release_tools'] |= (path.startswith(('.github/scripts/', 'tests/release/'))
+                                   or path in ('scripts/check-nvcc-constexpr.py', 'scripts/catalog.py', 'catalog/models.json')
                                    or path in RUNTIME_INPUTS or path.startswith('.github/workflows/'))
     return result
 

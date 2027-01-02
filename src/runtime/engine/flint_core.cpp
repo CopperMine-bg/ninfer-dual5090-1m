@@ -6,6 +6,7 @@
 #include "core/arena.h"
 #include "core/device_buffer.h"
 #include "core/device_wait.h"
+#include "core/host_memory.h"
 #include "core/pinned_memory.h"
 #include "core/startup.h"
 #include "core/tensor_parallel.h"
@@ -116,6 +117,11 @@ ConstructedFlint construct_flint(const EngineOptions& options, DeviceContext& de
                                     "--draft-min-p only with --spec dspine");
     }
     const models::flint::KvFormat flint_kv = models::flint::kv_format(options.kv_cache);
+    const bool interleaves =
+        interleaves_prompts(options, device, "Flint",
+                            flint_kv.sealed() ? "sealed KV (--kv-dtype sk4v4, sk4v2, sk2v2)"
+                            : dspine          ? "the DSpine drafter"
+                                              : "");
     const auto& hybrid = options.hybrid_experts;
     if (hybrid.mapped_misses || hybrid.tail_skip_rank != 0 || hybrid.prefill_buffers != 0 ||
         hybrid.adaptive_cache) {
@@ -141,7 +147,8 @@ ConstructedFlint construct_flint(const EngineOptions& options, DeviceContext& de
     StartupPhaseScope inspect(options.startup_observer, StartupPhase::ArtifactInspect);
     const artifact::Reader reader(options.artifact_path, {}, weight_source(options));
     inspect.complete();
-    install_device_route_profile_for(options, device);
+    const auto cache_rates = install_device_route_profile_for(
+        options, device, reader.directory(), CacheProbe::Images);
     StartupPhaseScope materialize(options.startup_observer, StartupPhase::TargetPlan);
     models::flint::LoadOptions load{.artifact          = options.artifact_path,
                                     .experts_per_token = hybrid.experts_per_token,
@@ -182,6 +189,7 @@ ConstructedFlint construct_flint(const EngineOptions& options, DeviceContext& de
 
     StartupPhaseScope frontend_phase(options.startup_observer, StartupPhase::FrontendInitialize);
     auto instance = std::make_unique<FlintInstance>(FlintInstance{
+        .cache_rates = cache_rates,
         .model    = nullptr,
         .frontend = models::qwen3_5::make_frontend(
             model->resources(), {.chat_template_path      = options.chat_template_path,
@@ -198,6 +206,7 @@ ConstructedFlint construct_flint(const EngineOptions& options, DeviceContext& de
     executor.max_context   = options.max_context;
     executor.sequences     = std::clamp<std::uint32_t>(options.max_concurrency, 1, kMaximumConcurrency);
     executor.cuda_graphs   = resolve_cuda_graphs(options);
+    executor.allow_eager_on_oom = options.cuda_graph_mode == CudaGraphMode::Auto;
     executor.draft_tokens  = dspine ? speculative.draft_tokens : 0;
     executor.lookup_tokens = lookups.rows;
     // Several requests verify their drafts in one pass while its rows are few; the Engine plans how
@@ -213,8 +222,11 @@ ConstructedFlint construct_flint(const EngineOptions& options, DeviceContext& de
     executor.expert_route_bias  = hybrid.route_bias;
     executor.expert_route_bias_prompts = hybrid.route_bias_prompts;
     executor.expert_disk        = {hybrid.mirror, hybrid.direct};
+    executor.expert_map         = hybrid.map;
+    executor.kv_transforms = options.kv_transforms;
     executor.kv_cache           = options.kv_cache;
     executor.kv_page_budget_bytes = std::uint64_t(options.kv_page_budget_mib) << 20;
+    executor.interleave_prompts = interleaves;
     // The full-attention blocks carry no rotation and the sliding ones never rotate a distance past
     // their window, so no position takes scaling.
     if (options.rope_yarn || options.rope_yarn_factor > 1.0F || options.rope_scaling_factor > 1.0F) {

@@ -57,7 +57,7 @@ int run() {
          2},
     };
     int failures = 0;
-    for (const char* file : {"qwen3_6.jinja", "qwen3_8.jinja", "froggeric_v22_5.jinja"}) {
+    for (const char* file : {"qwen3_6.jinja", "qwen3_8.jinja", "froggeric_v22_5.jinja", "minicpm_o_5_5.jinja"}) {
         std::ifstream in(std::string(NINFER_SOURCE_DIR "/tools/chat_templates/") + file,
                          std::ios::binary);
         const std::string source((std::istreambuf_iterator<char>(in)),
@@ -68,6 +68,10 @@ int run() {
             continue;
         }
         const auto compiled = fi::CompiledChatTemplate::resolve(source, file);
+        if (compiled.thinks_by_default() != (std::string_view(file) != "minicpm_o_5_5.jinja")) {
+            std::cerr << file << ": thinking without a request's word\n";
+            ++failures;
+        }
         for (const Case& test : cases) {
             const fi::RenderedChat rendered = compiled.render(test.messages);
             if (rendered.media_placeholders.size() != test.placeholders) {

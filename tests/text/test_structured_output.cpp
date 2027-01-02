@@ -1,5 +1,6 @@
 #include "ninfer/request.h"
 #include "text/structured_output.h"
+#include "../../third_party/xgrammar/cpp/support/container.h"
 #include <nlohmann/json.hpp>
 #include <algorithm>
 #include <iostream>
@@ -29,6 +30,31 @@ bool matches(const std::shared_ptr<GrammarState>& grammar, std::string_view text
         trial->accept(tokens);
         return true;
     } catch (const std::logic_error&) { return false; }
+}
+
+void test_shared_call_prefix(StructuredCompiler& compiler) {
+    using Json = nlohmann::ordered_json;
+    const auto literal = [](std::string value) {
+        return Json{{"type", "const_string"}, {"value", std::move(value)}};
+    };
+    const auto call = [&](std::string name, std::string body) {
+        return Json{{"type", "sequence"}, {"elements", Json::array({literal(name), literal(body)})}};
+    };
+    // Two names share only the first byte of the next scalar. The arguments belong
+    // to the chosen name, including when a whole name is another name's prefix.
+    for (const std::string other : {"@ê", "@"}) {
+        const auto choice = Json{{"type", "or"},
+                                 {"elements", Json::array({call("@é", "1"), call(other, "2")})}};
+        const auto grammar = compiler.compile_format(choice.dump());
+        require(matches(grammar, "@é1") && matches(grammar, other + "2"), "lost a call");
+        require(!matches(grammar, "@é2") && !matches(grammar, other + "1"), "mixed call bodies");
+        std::vector<std::uint32_t> masks(4 * 9);
+        grammar->fill_masks(masks, std::vector<TokenId>{'@', 0xc3, 0xa9});
+        const auto last = masks[3 * 9 + '1' / 32];
+        require((last & (1U << ('1' % 32))) && !(last & (1U << ('2' % 32))),
+                "wrong arguments after speculative name");
+        require(matches(grammar, other + "2"), "mask computation advanced the request");
+    }
 }
 
 // What common generators of schemas write, with values that are and are not valid under them.
@@ -250,7 +276,11 @@ void test_repeated_groups(StructuredCompiler& compiler) {
               {"", "b", "bacacac", "bacbacacac"}},
              {"(ba{1,2}){0,}", R"(("b" "a"{1,2}){0,})", {"", "ba", "babaa"}, {"b", "babaaa"}},
              {"((b{3,})?){1,}", R"((("b"{3,})?){1,})", {"", "bbb", "bbbb"}, {"b", "bb"}},
-             {"(b{1,2}c){2,}", R"(("b"{1,2} "c"){2,})", {"bcbc", "bcbbcbc"}, {"bc", "bcbbbc"}}}) {
+             {"(b{1,2}c){2,}", R"(("b"{1,2} "c"){2,})", {"bcbc", "bcbbcbc"}, {"bc", "bcbbbc"}},
+             // Classes that leave out characters outside ASCII, alone and in a choice.
+             {"[^а-я]{1,3}", "[^а-я]{1,3}", {"A0", "éЯ😀", "Ox"}, {"б", "aя", "abcd"}},
+             {"([^Ł]|q)+", "([^Ł] | \"q\")+", {"A", "qÅŃ"}, {"", "Ł", "aŁ"}},
+             {"([^aé]|[^é日])*", "([^aé] | [^é日])*", {"", "a日b"}, {"é", "aé"}}}) {
         const auto check = [&](const char* kind, const std::shared_ptr<GrammarState>& grammar,
                                const char* quote) {
             for (const std::string& value : test.valid) {
@@ -275,6 +305,69 @@ void test_repeated_groups(StructuredCompiler& compiler) {
               "\"");
         check("a regular expression", of(StructuredOutputKind::Regex, test.pattern), "");
         check("a grammar", of(StructuredOutputKind::Grammar, "root ::= " + test.grammar), "");
+    }
+}
+
+// Repetitions of one character: those that end the text, those before characters that they could not
+// continue, and choices of characters inside. Every mask holds exactly the tokens the grammar accepts.
+void test_repeated_characters() {
+    std::vector<std::string> vocab(257);
+    for (int i = 0; i < 256; ++i) { vocab[i] = std::string(1, static_cast<char>(i)); }
+    for (const char* text :
+         {"ab", "abc", "a\n", "\n\n", " a", "é", "éa", "aé", "😀", "a😀b", "ab, ", "a.", "ab.\n",
+          "日本", "1a", "12", "123", "a-", "END", "aEND", "EN", "x1"}) {
+        vocab.emplace_back(text);
+    }
+    vocab.emplace_back("\xC3"); // the first byte of é, and its second one with a letter
+    vocab.emplace_back("\xA9z");
+    const TokenId stop = 256;
+    StructuredCompiler compiler(vocab, {stop});
+    const std::size_t words = (vocab.size() + 31) / 32;
+    struct Case {
+        const char* pattern;
+        std::string text; // what the pattern accepts
+        bool grammar = false;
+    };
+    for (const Case& test : std::initializer_list<Case>{
+             {"(.|\\n){3,9}", "ab\né😀b"},
+             {"(.|\\n){3,9}", "ab\né😀bab日"},
+             {"[\\s\\S]{0,6}", "é\n日a"},
+             {"[^a]{2,}", "é\n日bc"},
+             {"[a-z]{2,5}[.!]", "abcz."},
+             {"([a-z]|é){2,5}[^a-zé]", "abéz日"},
+             {"([^a]|a){2,200}", "abéz日"},
+             {"([^ab]|a|é){2,7}", "aé\n日a"},
+             {"(x|[0-9]){1,4}-(.|\\n){2,4}", "x12-a\nb"},
+             {"(.|\\n){2,8}END", "ab\nEND"},
+             {"([a-z]{1,3}|[0-9]{2})", "abc"},
+             {"(a|b|ab){2,4}", "abab"},
+             {"root ::= \"a\" tail\ntail ::= [a-z]{2,4} | \"1\" tail", "a11abc", true},
+             {"root ::= tail \"!\"\ntail ::= [a-z]{2,4}", "abc!", true}}) {
+        StructuredOutputOptions options{
+            test.grammar ? StructuredOutputKind::Grammar : StructuredOutputKind::Regex, {}};
+        options.grammar    = test.pattern;
+        const auto grammar = compiler.compile(options);
+        for (std::size_t at = 0;; ++at) {
+            std::vector<std::uint32_t> mask(words);
+            grammar->fill_masks(mask, {});
+            for (TokenId token = 0; token < static_cast<TokenId>(vocab.size()); ++token) {
+                bool accepted = true;
+                try {
+                    grammar->fork()->accept(std::vector<TokenId>{token});
+                } catch (const std::logic_error&) { accepted = false; }
+                require(accepted == (((mask[token / 32] >> (token % 32)) & 1U) != 0),
+                        ("the mask of " + std::string(test.pattern) + " after " +
+                         std::to_string(at) + " bytes is wrong about token " +
+                         std::to_string(token))
+                            .c_str());
+            }
+            if (at == test.text.size()) {
+                require(((mask[stop / 32] >> (stop % 32)) & 1U) != 0,
+                        ("the whole text of " + std::string(test.pattern) + " cannot end").c_str());
+                break;
+            }
+            grammar->accept(std::vector<TokenId>{static_cast<unsigned char>(test.text[at])});
+        }
     }
 }
 
@@ -353,15 +446,183 @@ void test_deep_schemas(StructuredCompiler& compiler) {
     require(failure.empty(), failure.c_str());
 }
 
+// XGrammar's cache of token masks evicts through List::Erase: an erased value is gone at once, not
+// when its slot is taken again, or the masks of many distinct grammars pile up past the cache's size.
+void test_evicted_values() {
+    xgrammar::List<std::shared_ptr<int>> list;
+    const auto value = std::make_shared<int>(1);
+    (void)list.PushBack(value);
+    (void)list.PushBack(value);
+    (void)list.Erase(list.begin());
+    require(value.use_count() == 2, "an evicted value stayed in its list");
+    (void)list.PushBack(value);
+    require(value.use_count() == 3, "a reused slot lost its value");
+}
+
+// A matcher keeps its history in blocks that its forks share: the masks beside drafts, which come
+// from forks, are those of an answer that took the same tokens, wherever a block begins or ends.
+void test_long_answers(StructuredCompiler& compiler) {
+    const std::string schema =
+        R"({"type":"array","items":{"type":"object","properties":{"name":{"type":"string"},)"
+        R"("count":{"type":"integer"}},"required":["name","count"],"additionalProperties":false}})";
+    std::string answer = "[";
+    while (answer.size() < 1700) {
+        answer += answer.size() == 1 ? "" : ", ";
+        answer += R"({"name": "pump )" + std::to_string(answer.size()) + R"(", "count": 12})";
+    }
+    answer += "]";
+    constexpr int kVocab = 257, kWords = (kVocab + 31) / 32, kDrafts = 15;
+    const auto state = compiler.compile({StructuredOutputKind::JsonSchema, schema});
+    std::vector<std::vector<std::uint32_t>> expected;
+    for (const unsigned char byte : answer) {
+        expected.emplace_back(kWords);
+        state->fill_masks(expected.back(), {});
+        const TokenId token = byte;
+        state->accept({&token, 1});
+    }
+    const auto again = compiler.compile({StructuredOutputKind::JsonSchema, schema});
+    constexpr int kStep = 5;
+    for (std::size_t at = 0; at + kDrafts < answer.size(); at += kStep) {
+        std::vector<TokenId> drafts;
+        for (int i = 0; i < kDrafts; ++i) {
+            drafts.push_back(static_cast<unsigned char>(answer[at + i]));
+        }
+        std::vector<std::uint32_t> masks((kDrafts + 1) * kWords);
+        again->fork()->fill_masks(masks, drafts);
+        for (int column = 0; column <= kDrafts; ++column) {
+            require(std::equal(expected[at + column].begin(), expected[at + column].end(),
+                               masks.begin() + column * kWords),
+                    "a mask beside drafts differs from the answer's own");
+        }
+        again->accept({drafts.data(), kStep});
+    }
+}
+
+// The drafts a grammar dictates: a schema's names and punctuation in the answer's own whitespace.
+void test_dictated(const std::vector<std::string>& vocab) {
+    const auto bytes = [](std::string_view text) {
+        std::vector<TokenId> out;
+        for (const unsigned char c : text) { out.push_back(c); }
+        return out;
+    };
+    const auto text = [](const std::vector<TokenId>& tokens) {
+        std::string out;
+        for (const TokenId token : tokens) { out += static_cast<char>(token); }
+        return out;
+    };
+    StructuredCompiler compiler(vocab, {256}, StructuredCompiler::kCacheBytes, bytes);
+    const std::string schema =
+        R"({"type":"object","properties":{"customer":{"type":"string"},"items":{"type":"array",)"
+        R"("items":{"type":"object","properties":{"name":{"type":"string"},"quantity":)"
+        R"({"type":"integer"}},"required":["name","quantity"],"additionalProperties":false}},)"
+        R"("paid":{"type":"boolean"}},"required":["customer","items","paid"],)"
+        R"("additionalProperties":false})";
+    const auto next = [&](std::string_view answer, std::string_view drafts = {},
+                          std::size_t room = 64, std::size_t least = 0) {
+        auto state = compiler.compile({StructuredOutputKind::JsonSchema, schema});
+        state->accept(bytes(answer));
+        const std::vector<TokenId> out = state->dictate(bytes(drafts), room, least);
+        // Every draft is one the grammar admits, unless they came with the call.
+        if (text(out) != drafts) { state->fork()->accept(out); }
+        return text(out);
+    };
+    const auto expect = [&](const std::string& got, const std::string& want) {
+        require(got == want, ("dictated <" + got + "> instead of <" + want + ">").c_str());
+    };
+    // Names and punctuation, up to where the model has a choice.
+    expect(next("{"), R"("customer": ")");
+    expect(next(R"({"cust)"), R"(omer": ")");
+    expect(next(R"({"customer": "Ann")"), R"(, "items": [)");
+    expect(next(R"({"customer":"Ann","items":[{"name":"a","quantity":1},{)"), R"("name":")");
+    expect(next(R"({"customer": "Ann", "items": [{"name": "a", "quantity": 1}, {"name": "b")"),
+           R"(, "quantity":)");
+    // A name a line.
+    expect(next("{\n  \"customer\": \"Ann\","), "\n  \"items\": [");
+    expect(next("{\n  \"customer\": \"Ann\",\n  \"items\": [\n    {"),
+           "\n      \"name\": \"");
+    // A token that ends inside the whitespace leaves the rest of it.
+    expect(next("{\n  \"customer\": \"Ann\",\n"), "  \"items\": [");
+    expect(next("{\n  \"customer\": \"Ann\",\n "), " \"items\": [");
+    expect(next("{\n  \"customer\": \"Ann\",\n  "), "\"items\": [");
+    expect(next("{\n  \"customer\": \"Ann\",\n  \"items\": [\n    {\n"), "      \"name\": \"");
+    expect(next(R"({"customer": "Ann", )"), R"("items": [)");
+    // Whitespace that is not the usual one goes on as it is.
+    expect(next("{\n  \"customer\": \"Ann\", "), "\"items\": [");
+    // So too in an answer longer than the text a state keeps.
+    std::string items = "{\n  \"customer\": \"Ann\",\n  \"items\": [";
+    for (int i = 0; i < 400; ++i) {
+        items += "\n    {\n      \"name\": \"" + std::string(40, 'a') +
+                 "\",\n      \"quantity\": 1\n    },";
+    }
+    expect(next(items + "\n    {"), "\n      \"name\": \"");
+    expect(next(items + "\n    {\n      \"name\": \"b\""), ",\n      \"quantity\":");
+    // Nothing is dictated inside a string, a number that may go on, or between two choices.
+    expect(next(R"({"customer": "Ann )"), "");
+    expect(next(R"({"customer": "Ann", "items": [{"name": "a", "quantity": 1)"), "");
+    expect(next(R"({"customer": "Ann", "items": [)"), "");
+    // Drafts that the grammar admits stay as they are, and the dictated text takes a wrong name's
+    // place.
+    expect(next(R"({"customer": ")", R"(Ann", )"), R"(Ann", )");
+    expect(next(R"({"customer": ")", R"(Ann", "total": 3)"), R"(Ann", "items": [)");
+    expect(next("{", R"("name": ")"), R"("customer": ")");
+    expect(next(R"({"customer": ")", "Ann Lee"), "Ann Lee");
+    // No more than there is room for.
+    expect(next("{", {}, 5), R"("cust)");
+    expect(next(R"({"customer": ")", R"(Ann", "total")", 7), R"(Ann", ")");
+    // Beside a drafter a text that makes too few drafts leaves the ones that came.
+    expect(next("{", {}, 64, 13), R"("customer": ")");
+    expect(next("{", {}, 64, 14), "");
+    expect(next(R"({"customer": ")", R"(Ann", "total": 3)", 64, 16), R"(Ann", "items": [)");
+    expect(next(R"({"customer": ")", R"(Ann", "total": 3)", 64, 17), R"(Ann", "total": 3)");
+    // A compiler without a tokenizer, and a request with no grammar, leave the drafts alone.
+    StructuredCompiler plain(vocab, {256});
+    auto state = plain.compile({StructuredOutputKind::JsonSchema, schema});
+    state->accept(bytes("{"));
+    require(state->dictate({}, 8).empty(), "a compiler without a tokenizer dictates");
+    // Values whose characters begin with the same bytes, and an answer that stands inside a
+    // character: no part of a character reaches the tokenizer.
+    const auto strict = [&](std::string_view part) {
+        for (std::size_t at = 0; at < part.size();) {
+            const auto lead = static_cast<unsigned char>(part[at]);
+            const std::size_t length = lead < 0x80 ? 1 : lead < 0xE0 ? 2 : lead < 0xF0 ? 3 : 4;
+            require(lead < 0x80 || lead >= 0xC0, "dictated text begins inside a character");
+            require(at + length <= part.size(), "dictated text ends inside a character");
+            at += length;
+        }
+        return bytes(part);
+    };
+    StructuredCompiler whole(vocab, {256}, StructuredCompiler::kCacheBytes, strict);
+    const auto value = [&](const std::string& values, std::string_view answer) {
+        auto at = whole.compile({StructuredOutputKind::JsonSchema, R"({"enum":[)" + values + "]}"});
+        at->accept(bytes(answer));
+        return text(at->dictate({}, 64));
+    };
+    expect(value(R"("\u662f","\u672a")", ""), "\"");
+    expect(value("\"\xD0\xBD\xD0\xB5\",\"\xD0\xBD\xD0\xB0\"", ""), "\"\xD0\xBD");
+    expect(value("\"\xD0\xBD\xD0\xB5\",\"\xD0\xBD\xD0\xB0\"", "\"\xD0\xBD"), "");
+    expect(value("\"\xE6\x98\xAF\"", "\"\xE6"), "");
+    expect(value("\"\xE6\x98\xAF\"", "\""), "\xE6\x98\xAF\"");
+    // The text before the reasoning's close says nothing about the answer's whitespace.
+    auto enveloped =
+        compiler.compile({StructuredOutputKind::JsonSchema, schema}, {.reasoning_close = "</think>"});
+    enveloped->accept(bytes("so {\n  \"items\": 1}</think>{\"customer\": \"Ann\""));
+    expect(text(enveloped->dictate({}, 64)), R"(, "items": [)");
+}
+
 int main() {
     try {
+        test_evicted_values();
         std::vector<std::string> vocab(257);
         for (int i = 0; i < 256; ++i) { vocab[i] = std::string(1, static_cast<char>(i)); }
         StructuredCompiler compiler(vocab, {256});
+        test_shared_call_prefix(compiler);
         test_schema_forms(compiler);
         test_string_formats(compiler);
         test_repeated_groups(compiler);
+        test_repeated_characters();
         test_deep_schemas(compiler);
+        test_long_answers(compiler);
+        test_dictated(vocab);
         const auto schema =
             R"({"type":"object","properties":{"a":{"type":"string"},"b":{"type":"array","items":{"type":"integer"},"minItems":2,"maxItems":2}},"required":["a","b"],"additionalProperties":false})";
         auto state          = compiler.compile({StructuredOutputKind::JsonSchema, schema});

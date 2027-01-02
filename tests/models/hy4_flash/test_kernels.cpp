@@ -24,7 +24,9 @@
 #include "core/device_buffer.h"
 #include "core/expert_delivery.h"
 #include "core/qtype.h"
-#include "models/hy4_flash/cpu_experts.h"
+#include "largest_error.h"
+#include "models/cpu_expert_inputs.h"
+#include "models/cpu_experts.h"
 #include "models/hy4_flash/kernels.h"
 #include "ninfer/ops/ngram_rows.h"
 #include "ops/linear/gguf/ggml_bridge.h"
@@ -70,7 +72,7 @@ float max_abs_diff(const std::vector<float>& a, const std::vector<double>& b) {
     require(a.size() == b.size(), "size mismatch in max_abs_diff");
     double worst = 0.0;
     for (std::size_t i = 0; i < a.size(); ++i) {
-        worst = std::max(worst, std::abs(double(a[i]) - b[i]));
+        ninfer::test::keep_largest(worst, std::abs(double(a[i]) - b[i]));
     }
     return float(worst);
 }
@@ -515,6 +517,152 @@ void test_latent_rows(std::mt19937& rng, cudaStream_t stream) {
     }
 }
 
+// The rotations of rows with a time, height and width position each (RopeAxes): the queries', the
+// indexer queries', the latent rows', whose slots still go by the token position, and the pools' by
+// the axes of their first token.
+void test_image_axes(std::mt19937& rng, cudaStream_t stream) {
+    const int tokens = 5, stride = 7, heads = 2, nope = 192, rope = 64, kv_l = 512, idx_d = 128;
+    const int row = kv_l + rope, slots = 16, kpool = 4, tail_ring = 32;
+    const float eps = 1e-5F;
+    const std::vector<std::int32_t> position{3, 4, 5, 6, 7};
+    std::vector<std::int32_t> axes(std::size_t(K::kRopeAxisRows) * stride, -1);
+    std::uniform_int_distribution<std::int32_t> any(0, 90);
+    for (int axis = 0; axis < K::kRopeAxisRows; ++axis) {
+        for (int t = 0; t < tokens; ++t) { axes[std::size_t(axis) * stride + t] = any(rng); }
+    }
+    std::vector<float> freq(rope / 2);
+    for (int p = 0; p < rope / 2; ++p) {
+        freq[p] = float(std::pow(1e4, -2.0 * double(p) / double(rope)));
+    }
+    // Pairs 0 to 29 in turn by time, height and width; 30 and 31 by time.
+    const auto rotate = [&](const auto* x, int t, int first_axis, double* out) {
+        for (int p = 0; p < rope / 2; ++p) {
+            const int axis     = p >= 30 ? 0 : p % 3;
+            const double angle = double(axes[std::size_t(first_axis + axis) * stride + t]) *
+                                 double(freq[p]);
+            const double s = std::sin(angle), c = std::cos(angle);
+            const double x0 = x[2 * p], x1 = x[2 * p + 1];
+            out[2 * p]     = x0 * c - x1 * s;
+            out[2 * p + 1] = x0 * s + x1 * c;
+        }
+    };
+    const auto upload = [](const auto& values) {
+        DeviceBuffer to(values.size() * sizeof(values[0]));
+        to.copy_from_host(values.data(), to.bytes);
+        return to;
+    };
+    const auto d_axes = upload(axes), d_pos = upload(position), d_freq = upload(freq);
+    const K::RopeAxes on_device{static_cast<const std::int32_t*>(d_axes.p), stride};
+    const auto* at    = static_cast<const std::int32_t*>(d_pos.p);
+    const auto* turns = static_cast<const float*>(d_freq.p);
+
+    const std::size_t rows = std::size_t(tokens) * heads;
+    const auto q           = rand_vec(rng, rows * (nope + rope));
+    const auto d_q         = upload(q);
+    DeviceBuffer d_nope(rows * nope * 2), d_rope(rows * rope * 4);
+    K::split_rotate_q(static_cast<const float*>(d_q.p), tokens, heads, nope, rope, at, turns,
+                      static_cast<__nv_bfloat16*>(d_nope.p), static_cast<float*>(d_rope.p), stream,
+                      on_device);
+    const auto iq  = rand_vec(rng, rows * idx_d);
+    const auto d_i = upload(iq);
+    K::rotate_heads_f32(static_cast<float*>(d_i.p), tokens, heads, idx_d, rope, at, turns, stream,
+                        on_device);
+    check_cuda_test(cudaStreamSynchronize(stream), "axes queries sync");
+    std::vector<double> want_rope(rows * rope), want_iq(iq.begin(), iq.end());
+    for (std::size_t r = 0; r < rows; ++r) {
+        rotate(q.data() + r * (nope + rope) + nope, int(r) / heads, 0, want_rope.data() + r * rope);
+        rotate(iq.data() + r * idx_d + idx_d - rope, int(r) / heads, 0,
+               want_iq.data() + r * idx_d + idx_d - rope);
+    }
+    std::vector<float> got_rope(rows * rope), got_iq(iq.size());
+    d_rope.copy_to_host(got_rope.data(), d_rope.bytes);
+    d_i.copy_to_host(got_iq.data(), d_i.bytes);
+    require(max_abs_diff(got_rope, want_rope) < 2e-5F, "split_rotate_q image axes mismatch");
+    require(max_abs_diff(got_iq, want_iq) < 2e-5F, "rotate_heads_f32 image axes mismatch");
+
+    const auto latent = rand_vec(rng, std::size_t(tokens) * row);
+    const auto norm   = rand_vec(rng, kv_l, 0.5F, 1.5F);
+    const auto d_lat = upload(latent), d_norm = upload(norm);
+    std::vector<double> want(std::size_t(slots) * row, 0.0);
+    for (int t = 0; t < tokens; ++t) {
+        const float* from = latent.data() + std::size_t(t) * row;
+        double* to        = want.data() + std::size_t(position[t]) * row;
+        double square     = 0.0;
+        for (int i = 0; i < kv_l; ++i) { square += double(from[i]) * from[i]; }
+        const double inverse = 1.0 / std::sqrt(square / kv_l + eps);
+        for (int i = 0; i < kv_l; ++i) { to[i] = from[i] * inverse * norm[i]; }
+        rotate(from + kv_l, t, 0, to + kv_l);
+    }
+    DeviceBuffer d_cache(want.size() * 2);
+    d_cache.fill(0);
+    K::mla_kv_post({.kv_pe      = static_cast<const float*>(d_lat.p),
+                    .tokens     = tokens,
+                    .kv_lora    = kv_l,
+                    .qk_rope    = rope,
+                    .kv_norm    = static_cast<const float*>(d_norm.p),
+                    .rms_eps    = eps,
+                    .positions  = at,
+                    .freq       = turns,
+                    .cache      = static_cast<__half*>(d_cache.p),
+                    .seq_stride = std::int64_t(slots) * row,
+                    .axes       = on_device},
+                   stream);
+
+    // Tokens 4 to 7 complete pool 1 at row 4.
+    const auto iv = rand_vec(rng, std::size_t(tokens) * idx_d);
+    const std::vector<float> flat(iv.size(), 0.0F), ape(std::size_t(kpool) * idx_d, 0.0F);
+    const std::vector<float> ones(idx_d, 1.0F);
+    const auto d_iv = upload(iv), d_ig = upload(flat), d_ape = upload(ape), d_ones = upload(ones);
+    DeviceBuffer d_tiv(std::size_t(tail_ring) * idx_d * 4),
+        d_tig(std::size_t(tail_ring) * idx_d * 4), d_pools(std::size_t(2) * idx_d * 2);
+    d_tiv.fill(0);
+    d_tig.fill(0);
+    d_pools.fill(0);
+    K::indexer_pool_update({.iv              = static_cast<const float*>(d_iv.p),
+                            .ig              = static_cast<const float*>(d_ig.p),
+                            .tokens          = tokens,
+                            .index_dim       = idx_d,
+                            .rope_dim        = rope,
+                            .kpool           = kpool,
+                            .tail_ring       = tail_ring,
+                            .positions       = at,
+                            .comp_ape        = static_cast<const float*>(d_ape.p),
+                            .comp_norm       = static_cast<const float*>(d_ones.p),
+                            .rms_eps         = eps,
+                            .freq            = turns,
+                            .tail_iv         = static_cast<float*>(d_tiv.p),
+                            .tail_ig         = static_cast<float*>(d_tig.p),
+                            .tail_seq_stride = std::int64_t(tail_ring) * idx_d,
+                            .pool_cache      = static_cast<__half*>(d_pools.p),
+                            .pool_seq_stride = std::int64_t(2) * idx_d,
+                            .axes            = on_device},
+                           stream);
+    check_cuda_test(cudaStreamSynchronize(stream), "axes rows sync");
+    std::vector<double> pool(idx_d, 0.0);
+    double square = 0.0;
+    for (int c = 0; c < idx_d; ++c) {
+        for (int m = 1; m <= kpool; ++m) {
+            pool[c] += double(iv[std::size_t(m) * idx_d + c]) / kpool;
+        }
+        square += pool[c] * pool[c];
+    }
+    for (double& v : pool) { v /= std::sqrt(square / idx_d + eps); }
+    std::vector<double> want_pool = pool;
+    rotate(pool.data() + idx_d - rope, 4, 3, want_pool.data() + idx_d - rope);
+
+    const auto fetch = [](const DeviceBuffer& from, std::size_t first, std::size_t count) {
+        std::vector<__half> all(from.bytes / 2);
+        from.copy_to_host(all.data(), from.bytes);
+        std::vector<float> out(count);
+        for (std::size_t i = 0; i < count; ++i) { out[i] = __half2float(all[first + i]); }
+        return out;
+    };
+    require(max_abs_diff(fetch(d_cache, 0, want.size()), want) < 2e-3F,
+            "mla_kv_post image axes mismatch");
+    require(max_abs_diff(fetch(d_pools, idx_d, idx_d), want_pool) < 5e-3F,
+            "indexer pool image axes mismatch");
+}
+
 // Decode calls of 1 to 8 tokens of three sequences: one that starts, one within the first keys and
 // one past them, whose ring has wrapped.
 void test_decode_attention(bool sliding, std::mt19937& rng, cudaStream_t stream) {
@@ -600,8 +748,8 @@ void test_decode_attention(bool sliding, std::mt19937& rng, cudaStream_t stream)
             d_out.copy_to_host(out.data(), out.size() * 2);
             double worst = 0.0;
             for (std::size_t i = 0; i < out.size(); ++i) {
-                const double apart = std::abs(double(__bfloat162float(out[i])) - want[i]);
-                worst              = apart <= worst ? worst : apart; // a NaN stays
+                ninfer::test::keep_largest(worst,
+                                           std::abs(double(__bfloat162float(out[i])) - want[i]));
             }
             const std::string what = std::string("mla_attention ") +
                                      (sliding ? "sliding" : "sparse") + ", " +
@@ -1167,7 +1315,6 @@ std::vector<std::uint8_t> expert_blocks(QType q, int rows, int depth, std::mt199
 void test_cpu_experts(QType gate_up_type, QType down_type, int tokens, std::mt19937& rng,
                       cudaStream_t stream, std::optional<QType> up_type = std::nullopt) {
     namespace gguf     = ops::gguf;
-    namespace md       = models::hy4_flash;
     constexpr int kLat = 1536, kWidth = 1536, kTopK = 16, kExperts = 64, distinct = 3;
     constexpr float limit = 10.0F;
     const int pairs       = tokens * kTopK;
@@ -1339,14 +1486,21 @@ void test_cpu_experts(QType gate_up_type, QType down_type, int tokens, std::mt19
     std::size_t down_wrong = 0;
     for (std::size_t i = 0; i < sums; ++i) { down_wrong += down_sums[i] != whole[i] ? 1 : 0; }
 
-    md::CpuExperts cpu({md::CpuExpertLayer{gate_up_type, down_type, gu_row, dn_row, apart,
-                                           up_type.value_or(gate_up_type), up_row}},
-                       kLat, kWidth, kTopK, limit);
-    std::vector<std::byte> inputs(cpu.input_bytes()), products(cpu.product_bytes());
-    std::memcpy(inputs.data(), xq.data(), cpu.activation_bytes(0, tokens));
-    d_w.copy_to_host(inputs.data() + cpu.activation_bytes(0, tokens), cpu.weight_bytes(tokens));
-    d_scale.copy_to_host(inputs.data() + cpu.activation_bytes(0, tokens) + cpu.weight_bytes(tokens),
-                         md::CpuExperts::scale_bytes(tokens));
+    models::CpuExpertLayer layer;
+    layer.gate_up           = gate_up_type;
+    layer.down              = down_type;
+    layer.gate_up_row_bytes = gu_row;
+    layer.down_row_bytes    = dn_row;
+    layer.split             = apart;
+    layer.up                = up_type.value_or(gate_up_type);
+    layer.up_row_bytes      = up_row;
+    models::CpuExperts cpu({layer}, {kLat, kWidth, kTopK},
+                           {.formula = {.kind  = ops::StqActivation::Kind::ClampedSwiglu,
+                                        .limit = limit},
+                            .token_scales = true});
+    std::vector<std::byte> products(cpu.product_bytes());
+    const auto inputs = test::cpu_expert_inputs(
+        cpu.inputs(0, tokens, {.activation = xq.data(), .weights = static_cast<const float*>(d_w.p), .scales = static_cast<const float*>(d_scale.p)}));
     const auto on_cpu = [&](const std::vector<std::int32_t>& experts) {
         std::vector<std::vector<const std::byte*>> blobs;
         for (const std::int32_t e : experts) {
@@ -1415,7 +1569,6 @@ void test_cpu_experts(QType gate_up_type, QType down_type, int tokens, std::mt19
 void test_stq_cpu_experts(const std::vector<int>& rates, int tokens, std::mt19937& rng,
                           cudaStream_t stream) {
     namespace gguf     = ops::gguf;
-    namespace md       = models::hy4_flash;
     namespace stq      = test::stq;
     constexpr int kLat = 1536, kWidth = 1536, kTopK = 16, kExperts = 40;
     constexpr float limit = 10.0F;
@@ -1490,27 +1643,22 @@ void test_stq_cpu_experts(const std::vector<int>& rates, int tokens, std::mt1993
     std::vector<unsigned long long> gpu(sums), cpu_sums(sums);
     d_fixed.copy_to_host(gpu.data(), d_fixed.bytes);
 
-    md::CpuExpertLayer layer;
+    models::CpuExpertLayer layer;
     layer.gate_up = layer.up = layer.down = formats.front();
-    layer.down_basis = std::make_shared<ops::StqCpuBasis>(down_basis.input, kWidth);
-    for (const QType format : formats) {
-        layer.stq_gate_up.push_back(
-            {format, ops::stq_expert_factor(format, kLat, up_basis.input)});
-        layer.stq_down.push_back(
-            {format, ops::stq_expert_factor(format, kWidth, down_basis.input)});
-    }
-    md::CpuExperts cpu({layer}, kLat, kWidth, kTopK, limit);
+    layer.stq = models::StqCpuBases().experts(formats, formats, up_basis.input, down_basis.input,
+                                              kLat, kWidth);
+    models::CpuExperts cpu({layer}, {kLat, kWidth, kTopK},
+                           {.formula = {.kind  = ops::StqActivation::Kind::ClampedSwiglu,
+                                        .limit = limit},
+                            .token_scales = true});
     require(cpu.supports(0), "the CPU takes STQ experts");
-    std::vector<std::byte> inputs(cpu.input_bytes()), products(cpu.product_bytes());
-    // The parts as the executor hands them to ExpertDelivery::begin.
-    std::byte* at     = inputs.data();
-    const auto append = [&](const void* data, std::size_t bytes) {
-        check_cuda_test(cudaMemcpy(at, data, bytes, cudaMemcpyDeviceToHost), "a CPU input");
-        at += bytes;
-    };
-    append(input.codes, std::size_t(tokens) * kLat);
-    append(input.scales, std::size_t(tokens) * 4);
-    append(d_w.p, cpu.weight_bytes(tokens));
+    std::vector<std::byte> products(cpu.product_bytes());
+    // The GPU's STQ products take no factor of the guard, so the CPU's must not either.
+    const std::vector<float> factors(std::size_t(tokens), 0.5F);
+    const auto inputs = test::cpu_expert_inputs(
+        cpu.inputs(0, tokens, {.stq     = input,
+                               .weights = static_cast<const float*>(d_w.p),
+                               .scales  = factors.data()}));
     std::vector<std::int32_t> active = ids;
     std::sort(active.begin(), active.end());
     active.erase(std::unique(active.begin(), active.end()), active.end());
@@ -1557,6 +1705,10 @@ int main() {
         test_ihc(rng, stream);
         test_indexer_and_mla(rng, stream);
         test_latent_rows(rng, stream);
+        {
+            std::mt19937 own(20261229);
+            test_image_axes(own, stream);
+        }
         test_prompt_indexer(rng, stream);
         for (const bool sliding : {true, false}) {
             test_decode_attention(sliding, rng, stream);

@@ -70,6 +70,9 @@ struct QkvArgs {
     const std::int32_t* slots = nullptr;
 };
 void qkv_post(const QkvArgs& args, cudaStream_t stream);
+// Full attention only. Round K and V to F16 in registers before encoding both MXFP8 planes.
+void qkv_post_mxfp8(const QkvArgs& args, const KvPlaneView& k, const KvPlaneView& v,
+                    cudaStream_t stream);
 
 // The gated attention output, the o-projection's input: out[t][j] = bf16(attn[t][j] *
 // sigmoid(qkvg[t][gate + j])) for j < width, the attention rows FP32 [T][width] or BF16 (in place
@@ -102,23 +105,26 @@ struct RingCopyArgs {
 };
 void ring_copy(const RingCopyArgs& args, cudaStream_t stream);
 
-// One token per row b of `batch` at positions[b] of sequence sequences[b]: attention over its
-// sequence's F16 cache (linear: positions 0..p; ring: the window ending at p) or quantized planes
-// (a linear cache only), split over `splits` key ranges and merged, then gated:
-// out[b][j] = bf16(o[b][j] * sigmoid(gate[b * gate_stride + j])). Width 128, sixteen query heads
-// per KV head.
+// The kept path of a verification tree: row base + path[i] of every plane becomes row base + i,
+// byte for byte, for i from 1. A plane is a cache's F16 rows or a quantized plane's codes or scales:
+// rows of `row_bytes` at a `head` stride of bytes, in a ring of `ring` slots (0: linear).
 struct TreeCommit {
-    struct Layer {
-        __half *keys, *values;
-        std::int64_t stride;
-        int ring;
-    } layers[52];
+    struct Plane {
+        std::uint8_t* rows;
+        std::int64_t head;
+        int row_bytes, ring;
+    } planes[130]; // K and V of the 39 sliding blocks' rings, and codes and scales of the other 13
     int path[16];
     int base, count, heads, blocks;
 };
 
 void compact_tree(const TreeCommit& args, cudaStream_t stream);
 
+// One token per row b of `batch` at positions[b] of sequence sequences[b]: attention over its
+// sequence's F16 cache (linear: positions 0..p; ring: the window ending at p) or quantized planes
+// (a linear cache only), split over `splits` key ranges and merged, then gated:
+// out[b][j] = bf16(o[b][j] * sigmoid(gate[b * gate_stride + j])). Width 128, sixteen query heads
+// per KV head.
 struct DecodeAttentionArgs {
     // For one verification tree, the ancestor rows (including self) at each depth.
     const std::int32_t* paths = nullptr;

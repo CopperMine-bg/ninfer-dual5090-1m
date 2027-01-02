@@ -253,6 +253,12 @@ ninfer-serve models/gemma-4-26B-A4B-it-QAT-Q4_0-MTP-ninfer-v3.ninfer --model-id 
   --max-context 40960 --max-concurrency 4 --spec mtp --draft-tokens 6 --draft-min-p 0.9 --vision
 ```
 
+The 26B-A4B on one device with host or disk experts and `--max-concurrency` 2 or more pauses a prompt
+step between its blocks, so that the other requests run there ([execution
+behavior](https://iamwavecut.github.io/ninfer-all/docs/scheduling.html#interleaving-a-long-prompt)).
+`--no-interleave-prompts` turns the pauses off. Prompts carrying images or video, and runs with a
+masked-block drafter, `--expert-cache-mib` or `--kv-page-budget`, read their steps without pauses.
+
 Past the native 262,144 positions `--rope-yarn` (or a fixed `--rope-yarn-factor F`, `1..4`) rotates
 the five full-attention blocks, the assistant's included, with YaRN at factor `--max-context` /
 262,144, as it does for the Qwen families: their proportional RoPE schedule takes YaRN's
@@ -821,7 +827,8 @@ Experts reach the GPU through the shared transport (`core/expert_delivery`):
   rounds decide whether it enters. A call of 9 to 64 tokens (decode, verification or a
   short prompt) has a CPU share when its experts take the vector kernels ([GGUF
   products](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#products)); a call on the matrix kernel copies every
-  miss.
+  miss. STQ experts share calls of up to eight tokens: the CPU reads the same rotated INT8 activation
+  as the GPU and adds the same integer products.
 - **Calls.** Vector decode and verification run the cached pairs, then the block's dense MLP
   while the rest arrive, then the rest; both expert stages add to one fixed-point sum, so outputs
   equal resident execution bit for bit. A prompt chunk runs the dense MLP while its experts

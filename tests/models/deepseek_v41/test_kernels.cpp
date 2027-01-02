@@ -54,7 +54,9 @@
 #include "core/device_buffer.h"
 #include "core/qtype.h"
 #include "core/weight.h"
-#include "models/deepseek_v41/cpu_experts.h"
+#include "largest_error.h"
+#include "models/cpu_expert_inputs.h"
+#include "models/cpu_experts.h"
 #include "models/deepseek_v41/engram.h"
 #include "models/deepseek_v41/kernels.h"
 #include "ops/linear/gguf/ggml_bridge.h"
@@ -1861,7 +1863,8 @@ void drafter(std::mt19937& rng) {
         double worst_score = 0.0;
         int top = 0;
         for (int v = 0; v < domain; ++v) {
-            worst_score = std::max(worst_score, std::fabs(row[v] - value(logits.data(), 4242, v)));
+            ninfer::test::keep_largest(worst_score,
+                                       std::fabs(row[v] - value(logits.data(), 4242, v)));
             if (row[v] > row[top]) { top = v; }
         }
         bool untouched = true;
@@ -2756,14 +2759,21 @@ void cpu_experts(const char* name, QType gate_up_type, QType down_type, int toke
     sync("routed experts");
     const auto whole = download<unsigned long long>(d_fixed, sums);
 
-    md::CpuExperts cpu({md::CpuExpertLayer{gate_up_type, down_type, gu_row, down_row, apart,
-                                           up_type.value_or(gate_up_type), up_row}},
-                       kHidden, kWidth, kTopK, limit);
-    std::vector<std::byte> inputs(cpu.input_bytes()), products(cpu.product_bytes());
-    d_xq.copy_to_host(inputs.data(), cpu.activation_bytes(tokens));
-    d_w.copy_to_host(inputs.data() + cpu.activation_bytes(tokens), cpu.weight_bytes(tokens));
-    d_scale.copy_to_host(inputs.data() + cpu.activation_bytes(tokens) + cpu.weight_bytes(tokens),
-                         md::CpuExperts::scale_bytes(tokens));
+    models::CpuExpertLayer layer;
+    layer.gate_up           = gate_up_type;
+    layer.down              = down_type;
+    layer.gate_up_row_bytes = gu_row;
+    layer.down_row_bytes    = down_row;
+    layer.split             = apart;
+    layer.up                = up_type.value_or(gate_up_type);
+    layer.up_row_bytes      = up_row;
+    models::CpuExperts cpu({layer}, {kHidden, kWidth, kTopK},
+                           {.formula = {.kind  = ops::StqActivation::Kind::ClampedSwigluBf16,
+                                        .limit = limit},
+                            .token_scales = true});
+    std::vector<std::byte> products(cpu.product_bytes());
+    const auto inputs = test::cpu_expert_inputs(
+        cpu.inputs(0, tokens, {.activation = d_xq.p, .weights = as<float>(d_w), .scales = as<float>(d_scale)}));
     std::size_t done_bytes = 0;
     const auto on_cpu      = [&](const std::vector<std::int32_t>& experts) {
         std::vector<std::vector<const std::byte*>> blobs;

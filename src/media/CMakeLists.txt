@@ -8,7 +8,12 @@ else()
 endif()
 option(NINFER_MEDIA_NATIVE_PNG "Decode PNG images natively instead of through FFmpeg"
        ${_ninfer_native_png_default})
-set(_ninfer_media_sources decode/decode.cpp)
+set(_ninfer_media_sources
+  decode/decode.cpp
+  decode/stream_decoder.cpp
+  audio/fft.cpp
+  audio/mel.cpp
+  audio/sound.cpp)
 if(NINFER_MEDIA_NATIVE_PNG)
   list(APPEND _ninfer_media_sources decode/png_decode.cpp)
 endif()

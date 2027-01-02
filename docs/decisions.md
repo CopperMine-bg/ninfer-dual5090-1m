@@ -44,14 +44,15 @@ must have a distinct token path with one token per character. Each prefix needs 
 For example, 40 letter-digit options need five reads, one for the first letter and one for the
 digits after each of `A`, `B`, `C` and `D`. The probability of a code is the product along its path.
 Unknown fields, `joint` reads and a thinking request are
-refused with 400; `audio` and `videos` fields and audio data with 501.
+refused with 400; `audio` and `videos` fields with 501.
 
-Images and video need a model with a vision tower started with `--vision` (otherwise 501).
-System One takes `files` and its alias `images` (arrays of sources), and the `image_url` parts of
+Images and video need a model with a vision tower started with `--vision`, and sound one with an
+audio tower started with `--audio` (otherwise 501). System One takes `files` and its alias `images`
+(arrays of sources), and the `image_url` and [`input_audio`](https://iamwavecut.github.io/ninfer-all/docs/media.html#sound) parts of
 a `state` made of chat messages (an array of `{role, content}` messages, or an object with a
-`messages` array), which leave the state's text; `/v1/decisions` takes `input_image` parts
-(`image_url`, optional `detail`) in its input messages. A source is an image or video data URL
-(`data:image/...;base64,...`, `data:video/...`) or an image's HTTP(S) URL, which the server fetches
+`messages` array), which leave the state's text; `/v1/decisions` takes `input_image`
+(`image_url`, optional `detail`) and `input_audio` parts in its input messages. A source is an image,
+video or sound data URL (`data:image/...;base64,...`, `data:video/...`, `data:audio/...`) or an image's HTTP(S) URL, which the server fetches
 only with [`--media-urls`](https://iamwavecut.github.io/ninfer-all/docs/media.html#media-urls). Each source is acquired once per request, before its
 reads. Every read places the media, `files` first, then `images`, then the state's own, ahead of
 the state, inside the part that the state's cache boundary closes; `state` may be left out of a
@@ -299,7 +300,7 @@ nothing: under `--spec` the drafter runs over the state only up to its boundary,
 keeps the drafter's state for generation requests, and over no question; Flash-Next runs no MTP
 block over a read's prompt at all, and its cache images of such prompts serve only requests that
 do not draft. The reads are disposable: a read supersedes nothing it resumed from, keeps no cache
-tap or image past the state, the checkpoint catalog evicts the reads' own continuations first, and
+tap or image past the state, and
 they start no session lineage under `--derive-session-keys`. Gemma 4, Flint, Mistral 5 Nano, Muse
 Glimmer, DeepSeek-V4.1, Inkling 2 and Flash-Next keep an image
 of the state at its boundary in their host store when copying it back costs less than computing it
@@ -330,7 +331,7 @@ tokens/s. The SystemOne bench attached to issue #64 (160 cases of three question
 per read; `scripts/pods/decision_ab.py`) took 22.3-22.6 s with one client and 22.0-22.3 s with four
 on Bonsai under `bf16`, `int8` and `rk2v4-e8`, 24.6 and 24.3 s under `--spec mtp`, 24.7 and 24.3 s
 under `--spec dflash2`, and 22.3 and 21.9 s with the checkpoint catalog (`--auto-prefix-grid
---auto-long-anchors --derive-session-keys`); 21.0-23.1 s and 20.5-22.6 s on Gemma over the nine
+--derive-session-keys`); 21.0-23.1 s and 20.5-22.6 s on Gemma over the nine
 `--kv-dtype` formats, and 22.9 and 22.5 s under `--spec mtp`; 143.8 s on Flash-Next under `bf16`
 with one client.
 

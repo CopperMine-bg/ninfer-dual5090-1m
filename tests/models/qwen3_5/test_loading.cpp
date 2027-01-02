@@ -769,6 +769,45 @@ void vision_direct_format() {
     }
 }
 
+// MiniCPM-o's tower: a second merge inside it, nearest positions and a padded patch projection.
+void vision_window_merger() {
+    artifact::Directory directory;
+    auto& config = directory.components["vision"].config;
+    config       = {{"model_type", "minicpmv4_7_vision"},
+                    {"depth", 27},
+                    {"hidden_size", 1152},
+                    {"intermediate_size", 4304},
+                    {"num_heads", 16},
+                    {"patch_size", 14},
+                    {"num_position_embeddings", 4900},
+                    {"insert_layer_id", 6},
+                    {"window_kernel_size", 2},
+                    {"window_intermediate_size", 17216},
+                    {"spatial_merge_size", 2},
+                    {"padded_patch_width", 640},
+                    {"scale_resolution", 448},
+                    {"max_slice_nums", 9},
+                    {"use_image_id", true}};
+    const auto parsed = qwen::parse_vision_config(directory);
+    require(parsed.window_merger && parsed.window_merger->after_layer == 6 &&
+                parsed.window_merger->intermediate_size == 17216 &&
+                parsed.positions == qwen::VisionPositions::Nearest && parsed.patch_width() == 640 &&
+                parsed.patches_per_side() == 4 && parsed.patches_per_token() == 16 &&
+                parsed.merger_width() == 4608 && parsed.position_grid_side == 70,
+            "the window merger's tower lost its geometry");
+    const Json whole = config;
+    const auto bad   = [&](const char* name, Json value) {
+        config       = whole;
+        config[name] = std::move(value);
+        rejects([&] { (void)qwen::parse_vision_config(directory); },
+                "Vision accepted an invalid window merger");
+    };
+    bad("insert_layer_id", 27);
+    bad("window_kernel_size", 3);
+    bad("padded_patch_width", 512);
+    bad("temporal_patch_size", 2);
+}
+
 void invalid_model_data() {
     ModelFixture fixture;
     const Json original = fixture.file.root;
@@ -809,6 +848,7 @@ int main() {
         automatic_embedding_residency();
         drafters_need_the_official_vocabulary();
         vision_direct_format();
+        vision_window_merger();
         invalid_model_data();
         std::cout << "model config, binding, resources and Use checks passed\n";
         return 0;

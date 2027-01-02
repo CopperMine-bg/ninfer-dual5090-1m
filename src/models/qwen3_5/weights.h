@@ -91,13 +91,14 @@ struct PinnedRange {
     std::size_t bytes  = 0;
 };
 
-// Overlay Vision residency: the pinned groups a window stages through borrowed device memory. Each
-// range covers exactly its group's parents; staging_bytes is the prelude, the merger and two layer
-// slots of slot_bytes, each 256-aligned.
+// Overlay residency of the Vision or the audio tower: the pinned groups a window stages through
+// borrowed device memory. Each range covers exactly its group's parents; staging_bytes is the
+// prelude, the merger and two layer slots of slot_bytes, each 256-aligned. A window merger is one
+// more entry of `layers`, after the block it follows.
 struct VisionOverlayLayout {
-    PinnedRange prelude; // patch embedding, its bias, position embedding
+    PinnedRange prelude; // what comes before the blocks: an embedding or convolutions, positions
     std::vector<PinnedRange> layers;
-    PinnedRange merger; // merger norm, fc1, fc2 and biases
+    PinnedRange merger; // what comes after them: the last norms and the projector
     std::size_t slot_bytes    = 0;
     std::size_t staging_bytes = 0;
 };
@@ -274,11 +275,28 @@ struct VisionBlockWeights {
     WeightId fc1, fc1_bias, fc2, fc2_bias;
 };
 
+// The window merger as a block: its norm2, fc1 and fc2 read the four patches of a square.
+struct VisionWindowMergerWeights {
+    std::uint32_t after_layer = 0;
+    VisionBlockWeights block;
+};
+
 struct VisionWeights {
     WeightId patch_embedding, patch_embedding_bias, position_embedding;
     std::vector<VisionBlockWeights> layers;
+    std::optional<VisionWindowMergerWeights> window_merger;
+    // The norm after the last block, which only a tower with a window merger has.
+    std::optional<NormWeights> post_norm;
     NormWeights merger_norm;
     WeightId merger_fc1, merger_fc1_bias, merger_fc2, merger_fc2_bias;
+};
+
+// Whisper's audio encoder (models/whisper), its blocks as the Vision tower's.
+struct AudioWeights {
+    WeightId conv1, conv1_bias, conv2, conv2_bias, positions;
+    std::vector<VisionBlockWeights> layers;
+    NormWeights final_norm;
+    WeightId projector1, projector1_bias, projector2, projector2_bias;
 };
 
 struct DraftAttentionWeights {
@@ -327,6 +345,7 @@ struct ProposalWeights {
 struct ModelWeights {
     TextWeights text;
     std::optional<VisionWeights> vision;
+    std::optional<AudioWeights> audio;
     std::optional<MtpWeights> mtp;
     std::optional<DraftWeights> draft;
     std::optional<ProposalWeights> proposal;

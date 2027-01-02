@@ -52,14 +52,6 @@ HttpServer::DecisionExecutionResult HttpServer::execute_decisions(
     validate_decision_media(request, conversation);
     has_media = !request.media.empty() || (conversation && conversation->media_item_count() != 0);
     if (has_media) {
-        if (!lease.service().options().enable_vision) {
-            ApiError error;
-            error.status  = 501;
-            error.type    = "not_implemented_error";
-            error.param   = request.media.empty() ? "conversation.messages" : "images";
-            error.message = "the served model reads no images or video";
-            throw ApiException(std::move(error));
-        }
         std::vector<ContentPart*> media;
         for (ContentPart& part : request.media) { media.push_back(&part); }
         if (conversation) {
@@ -68,6 +60,20 @@ HttpServer::DecisionExecutionResult HttpServer::execute_decisions(
                     if (part.kind != ContentKind::Text) { media.push_back(&part); }
                 }
             }
+        }
+        for (const ContentPart* part : media) {
+            const bool sound = part->kind == ContentKind::Audio;
+            if (sound ? lease.service().options().enable_audio
+                      : lease.service().options().enable_vision) {
+                continue;
+            }
+            ApiError error;
+            error.status  = 501;
+            error.type    = "not_implemented_error";
+            error.param   = request.media.empty() ? "conversation.messages" : "images";
+            error.message = sound ? "the served model hears no sound"
+                                  : "the served model reads no images or video";
+            throw ApiException(std::move(error));
         }
         // Bound owned copies before materializing sources. Later digit reads refer to these
         // requests, not new media copies; Runoff also owns judgements and rotated listings.

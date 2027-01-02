@@ -144,9 +144,18 @@ def qwen3_8_27b_imatrix(model, recipe, sources):
 
 
 def qwen3_6_35b_a3b(model, recipe, sources):
+    _optional(model, recipe)
+    _moe_groupwise(model, recipe)
+
+
+def minicpm_o_5_5(model, recipe, sources):
+    """Qwen3.6-35B-A3B's text formats; the towers stay in the release's BF16."""
+    _moe_groupwise(model, recipe)
+
+
+def _moe_groupwise(model, recipe):
     if "num_experts" not in model.config:
         raise ValueError("this official recipe requires Qwen3.5 MoE mathematics")
-    _optional(model, recipe)
     _assign(recipe, "text/token_embedding", Q8)
     _assign(recipe, "text/output_head", Q6)
     for name, parameter in model.parameters.items():
@@ -663,5 +672,6 @@ RECIPES = {
     "qwen3_8_27b_nvfp4_nvidia": qwen3_8_27b_nvfp4_nvidia,
     "qwen3_8_27b_nvfp4_orcarouter": qwen3_8_27b_nvfp4_orcarouter,
     "qwen3_6_35b_a3b": qwen3_6_35b_a3b,
+    "minicpm_o_5_5": minicpm_o_5_5,
     "qwen3_6_35b_a3b_nvfp4": qwen3_6_35b_a3b_nvfp4,
 }

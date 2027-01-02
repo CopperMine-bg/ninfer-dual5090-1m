@@ -227,6 +227,9 @@ private:
 [[nodiscard]] VisionWeights bind_vision(Bindings& bindings, const VisionConfig& config,
                                         std::uint64_t output_hidden,
                                         artifact::Residency residency);
+// Whisper's encoder and its projector to the text width, in groups as the Vision tower's.
+[[nodiscard]] AudioWeights bind_audio(Bindings& bindings, const whisper::Config& config,
+                                      artifact::Residency residency);
 // Every rank's share of a dense FFN (`shares`, one per rank) bound at `prefix`, or none where its
 // stored runs do not cut at every share's end.
 [[nodiscard]] std::vector<DenseWeights> bind_dense_shares(Bindings& bindings, std::uint64_t hidden,
@@ -281,6 +284,9 @@ void apply_vision_overlay_placement(Bindings& bindings, const ModelWeights& weig
 [[nodiscard]] VisionOverlayLayout vision_overlay_layout(const VisionWeights& weights,
                                                         std::span<const BoundWeight> bound,
                                                         std::span<const std::byte> pinned_block);
+[[nodiscard]] VisionOverlayLayout audio_overlay_layout(const AudioWeights& weights,
+                                                       std::span<const BoundWeight> bound,
+                                                       std::span<const std::byte> pinned_block);
 [[nodiscard]] std::vector<BoundWeight>
 resolve_weights(std::vector<PendingWeight>&& pending,
                 const artifact::MaterializedArtifact& materialized);

@@ -10,6 +10,7 @@
 #include "ninfer/ops/gelu.h"
 #include "ninfer/ops/layer_norm.h"
 #include "ninfer/ops/linear.h"
+#include "ninfer/ops/mean_pool_columns.h"
 #include "ninfer/ops/residual_add.h"
 #include "ninfer/ops/rope.h"
 #include "ninfer/ops/softmax_attention.h"
@@ -53,6 +54,8 @@ std::size_t align_up(std::size_t value, std::size_t alignment, const char* label
 }
 
 constexpr std::size_t kWorkspaceAlignment = 256;
+// A window merger turns each 2x2 square of patches into one.
+constexpr std::int32_t kWindowPatches = 4;
 
 struct VisionWorkspaceLayout {
     TensorRegion position_ids;
@@ -67,10 +70,13 @@ struct VisionWorkspaceLayout {
     TensorRegion mlp_down;
     TensorRegion mlp_up;
     TensorRegion mlp_norm;
+    TensorRegion window_mean, window_norm, window_up;
     TensorRegion normalized;
+    TensorRegion merged_norm; // the merged squares' norm, which a tower with a window merger adds
     TensorRegion merger_hidden;
     LayoutRegion patch_scratch, qkv_scratch, projection_scratch;
     LayoutRegion up_scratch, down_scratch, merger_first_scratch, merger_second_scratch;
+    LayoutRegion window_up_scratch, window_down_scratch;
     std::size_t bytes = 0;
 };
 
@@ -93,10 +99,7 @@ VisionWorkspaceLayout build_workspace_layout(const VisionConfig& config,
                                              std::size_t patches64, std::size_t tokens64,
                                              std::size_t handoff_offset_bytes) {
     if (patches64 == 0 || tokens64 == 0 ||
-        patches64 != checked_mul(tokens64,
-                                 dimension(std::uint64_t(config.spatial_merge_size) *
-                                           config.spatial_merge_size),
-                                 "patch/token relation")) {
+        patches64 != checked_mul(tokens64, config.patches_per_token(), "patch/token relation")) {
         throw std::invalid_argument(
             "Vision workspace requires the configured positive patch/token ratio");
     }
@@ -111,16 +114,25 @@ VisionWorkspaceLayout build_workspace_layout(const VisionConfig& config,
         return ops::linear_workspace_capacity_bytes(p.weight.qtype, p.weight.n, p.weight.k,
                                                     p.policy, first, last);
     };
-    const auto minimum_patches =
-        dimension(std::uint64_t(config.spatial_merge_size) * config.spatial_merge_size);
+    const auto minimum_patches = dimension(config.patches_per_token());
     std::size_t qkv_bytes = 0, projection_bytes = 0, up_bytes = 0, down_bytes = 0;
-    for (const auto& layer : parameters.layers) {
-        qkv_bytes = std::max(qkv_bytes, capacity(layer.qkv, minimum_patches, patches));
-        projection_bytes =
-            std::max(projection_bytes, capacity(layer.output, minimum_patches, patches));
-        up_bytes   = std::max(up_bytes, capacity(layer.fc1, minimum_patches, patches));
-        down_bytes = std::max(down_bytes, capacity(layer.fc2, minimum_patches, patches));
+    const auto attention_scratch = [&](const VisionBlockParameters& layer, std::int32_t shrink) {
+        const auto first = minimum_patches / shrink, last = patches / shrink;
+        qkv_bytes        = std::max(qkv_bytes, capacity(layer.qkv, first, last));
+        projection_bytes = std::max(projection_bytes, capacity(layer.output, first, last));
+    };
+    for (std::size_t index = 0; index < parameters.layers.size(); ++index) {
+        const auto& layer         = parameters.layers[index];
+        const std::int32_t shrink = config.window_merger && index > config.window_merger->after_layer
+                                        ? kWindowPatches
+                                        : 1;
+        attention_scratch(layer, shrink);
+        up_bytes = std::max(up_bytes,
+                            capacity(layer.fc1, minimum_patches / shrink, patches / shrink));
+        down_bytes = std::max(down_bytes,
+                              capacity(layer.fc2, minimum_patches / shrink, patches / shrink));
     }
+    if (parameters.window_merger) { attention_scratch(parameters.window_merger->block, 1); }
     LayoutBuilder builder;
     const auto scratch = [&](std::size_t bytes, const char* label) {
         auto scope = builder.scope();
@@ -171,11 +183,32 @@ VisionWorkspaceLayout build_workspace_layout(const VisionConfig& config,
             out.up_scratch   = scratch(up_bytes, "MLP up scratch");
             out.down_scratch = scratch(down_bytes, "MLP down scratch");
         }
+        if (parameters.window_merger) {
+            auto window_scope   = builder.scope();
+            const auto& window  = parameters.window_merger->block;
+            const auto hidden   = dimension(config.hidden_size);
+            const auto squares  = patches / kWindowPatches;
+            const auto smallest = minimum_patches / kWindowPatches;
+            out.window_mean = add(DType::BF16, {hidden, squares}, "vision window merger mean");
+            out.window_norm = add(DType::BF16, {hidden * kWindowPatches, squares},
+                                  "vision window merger norm");
+            out.window_up =
+                add(DType::BF16, {window.fc1.weight.n, squares}, "vision window merger up");
+            out.window_up_scratch =
+                scratch(capacity(window.fc1, smallest, squares), "window merger up scratch");
+            out.window_down_scratch =
+                scratch(capacity(window.fc2, smallest, squares), "window merger down scratch");
+        }
     }
     {
-        auto merger_scope = builder.scope();
+        auto merger_scope  = builder.scope();
+        const auto columns = parameters.window_merger ? patches / kWindowPatches : patches;
         out.normalized =
-            add(DType::BF16, {dimension(config.hidden_size), patches}, "vision merger norm");
+            add(DType::BF16, {dimension(config.hidden_size), columns}, "vision merger norm");
+        if (parameters.window_merger) {
+            out.merged_norm = add(DType::BF16, {dimension(config.merger_width()), tokens},
+                                  "vision merged square norm");
+        }
         out.merger_first_scratch =
             scratch(capacity(parameters.merger_fc1, 1, tokens), "merger first scratch");
         out.merger_hidden = alias_tensor(
@@ -260,9 +293,7 @@ VisionWorkspacePlan VisionContext::plan_workspace(const VisionConfig& config,
     out.encode_peak_bytes =
         build_workspace_layout(
             config, parameters,
-            checked_mul(max_merged_tokens,
-                        std::uint64_t(config.spatial_merge_size) * config.spatial_merge_size,
-                        "capacity patch count"),
+            checked_mul(max_merged_tokens, config.patches_per_token(), "capacity patch count"),
             max_merged_tokens, out.handoff_offset_bytes)
             .bytes;
     out.capacity_bytes = std::max(
@@ -324,6 +355,12 @@ void VisionContext::encode(const VisionItemView& item, Tensor& output, DeviceSpa
         WorkspaceArena scratch(region.bind(backing));
         ops::linear(x, p.weight, out, p.policy, scratch, stream);
     };
+    // The first `columns` columns of a region laid out for every patch.
+    const auto bind = [&](const TensorRegion& region, std::int32_t columns) {
+        const Tensor whole = region.bind(backing);
+        return whole.ne[1] == columns ? whole : whole.slice(1, 0, columns);
+    };
+    const bool rotary   = config_.positions == VisionPositions::InterpolatedRotary;
     Tensor position_ids = layout.position_ids.bind(backing);
     Tensor x            = layout.x.bind(backing);
     Tensor patch_bf16   = layout.patch_bf16.bind(backing);
@@ -332,7 +369,7 @@ void VisionContext::encode(const VisionItemView& item, Tensor& output, DeviceSpa
     {
         nvtx::ScopedRange patch_range(nvtx::Name::VisionPatchEmbedding, nvtx::Category::Vision,
                                       static_cast<std::uint64_t>(patches64));
-        copy_host(control.position_ids.data(), position_ids, stream);
+        if (rotary) { copy_host(control.position_ids.data(), position_ids, stream); }
         copy_host(item.patches.data(), patch_bf16, stream);
         if (weight_stream != nullptr) { weight_stream->prelude_ready(stream); }
         project(patch_bf16, parameters_.patch_embedding, x, layout.patch_scratch);
@@ -346,65 +383,65 @@ void VisionContext::encode(const VisionItemView& item, Tensor& output, DeviceSpa
             {dimension(config_.hidden_size), dimension(config_.num_position_embeddings)});
         ops::vision_pos_embed_add(position_table, pos_indices, pos_weights, x, stream);
     }
+    // The patches still in the residual and those of one picture or frame group, which see each
+    // other.
+    std::int32_t columns      = patches;
+    std::int32_t segment      = control.segment_length;
+    const auto add_attention  = [&](const VisionBlockParameters& block, std::int32_t length,
+                                   std::uint64_t label) {
+        nvtx::ScopedRange attention_range(nvtx::Name::VisionAttention, nvtx::Category::Attention,
+                                          label);
+        Tensor attended = bind(layout.attended, columns);
+        {
+            Tensor qkv = bind(layout.qkv, columns);
+            {
+                Tensor h = bind(layout.attention_norm, columns);
+                ops::layer_norm(x, block.norm1.weight, block.norm1.bias, 1.0e-6F, h, stream);
+                project(h, block.qkv, qkv, layout.qkv_scratch);
+            }
+            ops::add_bias(block.qkv_bias, qkv, stream);
+            const auto head_dim           = dimension(config_.hidden_size / config_.num_heads);
+            const auto heads              = dimension(config_.num_heads);
+            const std::int32_t plane      = dimension(config_.hidden_size);
+            const std::size_t plane_bytes = static_cast<std::size_t>(plane) * 2;
+            Tensor q(qkv.data, DType::BF16, {head_dim, heads, columns});
+            Tensor k(static_cast<unsigned char*>(qkv.data) + plane_bytes, DType::BF16,
+                     {head_dim, heads, columns});
+            Tensor v(static_cast<unsigned char*>(qkv.data) + 2 * plane_bytes, DType::BF16,
+                     {head_dim, heads, columns});
+            q.nb[2] = qkv.nb[1];
+            k.nb[2] = qkv.nb[1];
+            v.nb[2] = qkv.nb[1];
+            if (rotary) { ops::rope(position_ids, head_dim, 10'000.0F, q, k, stream); }
+            Tensor attended_heads = attended.view({head_dim, heads, columns});
+            ops::packed_softmax_attention(
+                q, k, v, {head_dim, heads, heads},
+                static_cast<float>(1.0 / std::sqrt(static_cast<double>(head_dim))), length,
+                attended_heads, stream);
+        }
+        Tensor projected = bind(layout.projected, columns);
+        project(attended, block.output, projected, layout.projection_scratch);
+        ops::add_bias(block.output_bias, projected, stream);
+        ops::residual_add(projected, x, stream);
+    };
+    std::uint32_t streamed = 0;
+    const auto arrive      = [&] {
+        if (weight_stream != nullptr) { weight_stream->arrive(streamed, stream); }
+        ++streamed;
+    };
     for (std::size_t layer = 0; layer < parameters_.layers.size(); ++layer) {
         nvtx::ScopedRange layer_range(nvtx::Name::VisionLayer, nvtx::Category::Vision,
                                       static_cast<std::uint64_t>(layer));
         const auto& block = parameters_.layers[layer];
-        if (weight_stream != nullptr) {
-            weight_stream->arrive(static_cast<std::uint32_t>(layer), stream);
-        }
-        {
-            nvtx::ScopedRange attention_range(nvtx::Name::VisionAttention,
-                                              nvtx::Category::Attention,
-                                              static_cast<std::uint64_t>(layer));
-            Tensor attended = layout.attended.bind(backing);
-            {
-                Tensor qkv = layout.qkv.bind(backing);
-                {
-                    Tensor h = layout.attention_norm.bind(backing);
-                    ops::layer_norm(x, block.norm1.weight, block.norm1.bias, 1.0e-6F, h, stream);
-                    project(h, block.qkv, qkv, layout.qkv_scratch);
-                }
-                ops::add_bias(block.qkv_bias, qkv, stream);
-                const std::int32_t plane      = dimension(config_.hidden_size);
-                const std::size_t plane_bytes = static_cast<std::size_t>(plane) * 2;
-                Tensor q(qkv.data, DType::BF16,
-                         {dimension(config_.hidden_size / config_.num_heads),
-                          dimension(config_.num_heads), patches});
-                Tensor k(static_cast<unsigned char*>(qkv.data) + plane_bytes, DType::BF16,
-                         {dimension(config_.hidden_size / config_.num_heads),
-                          dimension(config_.num_heads), patches});
-                Tensor v(static_cast<unsigned char*>(qkv.data) + 2 * plane_bytes, DType::BF16,
-                         {dimension(config_.hidden_size / config_.num_heads),
-                          dimension(config_.num_heads), patches});
-                q.nb[2] = qkv.nb[1];
-                k.nb[2] = qkv.nb[1];
-                v.nb[2] = qkv.nb[1];
-                ops::rope(position_ids, dimension(config_.hidden_size / config_.num_heads),
-                          10'000.0F, q, k, stream);
-                Tensor attended_heads =
-                    attended.view({dimension(config_.hidden_size / config_.num_heads),
-                                   dimension(config_.num_heads), patches});
-                ops::packed_softmax_attention(
-                    q, k, v,
-                    {dimension(config_.hidden_size / config_.num_heads),
-                     dimension(config_.num_heads), dimension(config_.num_heads)},
-                    static_cast<float>(1.0 / std::sqrt(static_cast<double>(config_.hidden_size /
-                                                                           config_.num_heads))),
-                    control.segment_length, attended_heads, stream);
-            }
-            Tensor projected = layout.projected.bind(backing);
-            project(attended, block.output, projected, layout.projection_scratch);
-            ops::add_bias(block.output_bias, projected, stream);
-            ops::residual_add(projected, x, stream);
-        }
+        arrive();
+        add_attention(block, segment, static_cast<std::uint64_t>(layer));
         {
             nvtx::ScopedRange mlp_range(nvtx::Name::VisionMlp, nvtx::Category::PostMixer,
                                         static_cast<std::uint64_t>(layer));
-            Tensor down = layout.mlp_down.bind(backing);
-            Tensor up   = layout.mlp_up.bind(backing);
+            Tensor down = bind(layout.mlp_down, columns);
+            Tensor up   = bind(layout.mlp_up, columns);
             {
-                Tensor h = layout.mlp_norm.bind(backing);
+                Tensor h = bind(layout.mlp_norm, columns);
                 ops::layer_norm(x, block.norm2.weight, block.norm2.bias, 1.0e-6F, h, stream);
                 project(h, block.fc1, up, layout.up_scratch);
             }
@@ -414,6 +451,28 @@ void VisionContext::encode(const VisionItemView& item, Tensor& output, DeviceSpa
             ops::add_bias(block.fc2_bias, down, stream);
             ops::residual_add(down, x, stream);
         }
+        if (parameters_.window_merger && layer == parameters_.window_merger->after_layer) {
+            // Consecutive patches form a square, as consecutive squares form a prompt position, so
+            // neither merge moves a column.
+            const auto& window = parameters_.window_merger->block;
+            arrive();
+            add_attention(window, kWindowPatches, static_cast<std::uint64_t>(layer));
+            columns /= kWindowPatches;
+            segment /= kWindowPatches;
+            Tensor mean   = layout.window_mean.bind(backing);
+            Tensor square = layout.window_norm.bind(backing);
+            Tensor up     = layout.window_up.bind(backing);
+            ops::mean_pool_columns(x, kWindowPatches, mean, stream);
+            ops::layer_norm(x.view({square.ne[0], columns}), window.norm2.weight,
+                            window.norm2.bias, 1.0e-6F, square, stream);
+            project(square, window.fc1, up, layout.window_up_scratch);
+            ops::add_bias(window.fc1_bias, up, stream);
+            ops::gelu(up, ops::GeluMode::Tanh, stream);
+            x = bind(layout.x, columns);
+            project(up, window.fc2, x, layout.window_down_scratch);
+            ops::add_bias(window.fc2_bias, x, stream);
+            ops::residual_add(mean, x, stream);
+        }
     }
 
     {
@@ -421,9 +480,16 @@ void VisionContext::encode(const VisionItemView& item, Tensor& output, DeviceSpa
                                       static_cast<std::uint64_t>(tokens64));
         Tensor normalized = layout.normalized.bind(backing);
         if (weight_stream != nullptr) { weight_stream->merger_ready(stream); }
-        ops::layer_norm(x, parameters_.merger_norm.weight, parameters_.merger_norm.bias, 1.0e-6F,
-                        normalized, stream);
+        const auto& first = parameters_.post_norm ? *parameters_.post_norm
+                                                  : parameters_.merger_norm;
+        ops::layer_norm(x, first.weight, first.bias, 1.0e-6F, normalized, stream);
         Tensor merged = normalized.view({dimension(config_.merger_width()), tokens});
+        if (parameters_.post_norm) {
+            Tensor squares = layout.merged_norm.bind(backing);
+            ops::layer_norm(merged, parameters_.merger_norm.weight, parameters_.merger_norm.bias,
+                            1.0e-6F, squares, stream);
+            merged = squares;
+        }
         Tensor hidden = layout.merger_hidden.bind(backing);
         project(merged, parameters_.merger_fc1, hidden, layout.merger_first_scratch);
         ops::add_bias(parameters_.merger_fc1_bias, hidden, stream);
@@ -431,6 +497,78 @@ void VisionContext::encode(const VisionItemView& item, Tensor& output, DeviceSpa
         project(hidden, parameters_.merger_fc2, output, layout.merger_second_scratch);
         ops::add_bias(parameters_.merger_fc2_bias, output, stream);
     }
+}
+
+VisionWorkspacePlan plan_audio_workspace(const whisper::Config& config,
+                                         const whisper::Parameters& parameters,
+                                         std::uint32_t mel_frames,
+                                         std::size_t general_capacity_bytes) {
+    VisionWorkspacePlan out;
+    out.output_hidden          = dimension(config.output_hidden);
+    out.max_merged_tokens      = config.tokens(mel_frames);
+    out.general_capacity_bytes = general_capacity_bytes;
+    out.handoff_offset_bytes =
+        align_up(std::max(general_capacity_bytes,
+                          whisper::Encoder::output_floor_bytes(config, mel_frames)),
+                 kWorkspaceAlignment, "audio handoff offset");
+    out.handoff_capacity_bytes = output_handoff_bytes(out.output_hidden, out.max_merged_tokens);
+    out.encode_peak_bytes = whisper::Encoder::workspace_bytes(config, parameters, mel_frames);
+    out.capacity_bytes    = std::max(
+        out.encode_peak_bytes, checked_add(out.handoff_offset_bytes, out.handoff_capacity_bytes,
+                                              "audio workspace capacity"));
+    return out;
+}
+
+VisionWorkspacePlan plan_media_workspace(const Parameters& parameters,
+                                         std::uint32_t max_merged_tokens,
+                                         std::size_t general_capacity_bytes) {
+    const auto& config = parameters.model.config();
+    if (!config.audio) {
+        return VisionContext::plan_workspace(config.vision.value(), parameters.vision.value(),
+                                             max_merged_tokens, general_capacity_bytes);
+    }
+    VisionWorkspacePlan out =
+        plan_audio_workspace(*config.audio, parameters.audio.value(), config.audio->window_frames(),
+                             general_capacity_bytes);
+    if (!config.vision) { return out; }
+    // Both handoffs start where the later one may.
+    const VisionWorkspacePlan pictures =
+        VisionContext::plan_workspace(*config.vision, parameters.vision.value(), max_merged_tokens,
+                                      std::max(general_capacity_bytes, out.handoff_offset_bytes));
+    out.max_merged_tokens      = std::max(out.max_merged_tokens, pictures.max_merged_tokens);
+    out.handoff_offset_bytes   = pictures.handoff_offset_bytes;
+    out.handoff_capacity_bytes = std::max(out.handoff_capacity_bytes, pictures.handoff_capacity_bytes);
+    out.encode_peak_bytes      = std::max(out.encode_peak_bytes, pictures.encode_peak_bytes);
+    out.capacity_bytes         = std::max(
+        out.encode_peak_bytes, checked_add(out.handoff_offset_bytes, out.handoff_capacity_bytes,
+                                                   "media workspace capacity"));
+    return out;
+}
+
+void encode_audio(const whisper::Config& config, const whisper::Parameters& parameters,
+                  std::span<const std::uint16_t> mel, Tensor& output, DeviceSpan backing,
+                  const VisionWorkspacePlan& plan, cudaStream_t stream,
+                  VisionWeightStream* weight_stream) {
+    class Arrival final : public whisper::WeightArrival {
+    public:
+        explicit Arrival(VisionWeightStream& weights) : weights_(weights) {}
+        void stem(cudaStream_t stream) override { weights_.prelude_ready(stream); }
+        void layer(std::uint32_t index, cudaStream_t stream) override {
+            weights_.arrive(index, stream);
+        }
+        void head(cudaStream_t stream) override { weights_.merger_ready(stream); }
+
+    private:
+        VisionWeightStream& weights_;
+    };
+    const auto frames = static_cast<std::uint32_t>(mel.size() / config.mel_bins);
+    if (plan.handoff_offset_bytes < whisper::Encoder::output_floor_bytes(config, frames)) {
+        throw std::logic_error("the audio handoff overlaps what its encode still reads");
+    }
+    const whisper::Encoder encoder(config, parameters);
+    std::optional<Arrival> arrival;
+    if (weight_stream != nullptr) { arrival.emplace(*weight_stream); }
+    encoder.encode(mel, output, backing, stream, arrival ? &*arrival : nullptr);
 }
 
 VisionWorkspacePlan plan_cpu_vision_workspace(std::int32_t output_hidden,
@@ -452,7 +590,7 @@ VisionPrefillSession::VisionPrefillSession(
     : device_(device), parameters_(parameters), workspace_(workspace),
       workspace_plan_(workspace_plan), prompt_(prompt), plan_(plan),
       handoff_peak_bytes_(handoff_peak_bytes) {
-    context_.emplace(device, parameters);
+    if (parameters.vision) { context_.emplace(device, parameters); }
     if (workspace_.data == nullptr || workspace_.bytes < workspace_plan_.capacity_bytes) {
         throw std::invalid_argument("Vision prefill workspace plan is invalid");
     }
@@ -471,8 +609,7 @@ VisionPrefillSession::VisionPrefillSession(
       bridge_staging_(bridge_staging) {
     overlay_ = std::make_unique<VisionOverlaySession>(device, broker, parameters, window_plan,
                                                       std::move(result));
-    const std::size_t column_bytes =
-        static_cast<std::size_t>(parameters.vision.value().merger_fc2.weight.n) * 2;
+    const std::size_t column_bytes = static_cast<std::size_t>(window_plan.output_hidden) * 2;
     if (bridge_staging_.data == nullptr || bridge_staging_.bytes < column_bytes) {
         throw std::invalid_argument("Vision overlay bridge staging is too small");
     }
@@ -487,7 +624,8 @@ VisionPrefillSession::VisionPrefillSession(
     : device_(device), parameters_(parameters), workspace_{}, workspace_plan_(cpu_plan),
       prompt_(prompt), plan_(plan), handoff_peak_bytes_(handoff_peak_bytes),
       bridge_staging_(bridge_staging) {
-    cpu_ = std::make_unique<CpuVisionSession>(parameters.model.cpu_vision());
+    cpu_ = std::make_unique<CpuVisionSession>(parameters.model.cpu_vision(),
+                                              parameters.model.cpu_audio());
     const std::size_t column_bytes = static_cast<std::size_t>(cpu_plan.output_hidden) * 2;
     if (bridge_staging_.data == nullptr || bridge_staging_.bytes < column_bytes) {
         throw std::invalid_argument("CPU Vision bridge staging is too small");
@@ -528,20 +666,21 @@ void VisionPrefillSession::validate_plan() const {
             source.modality != control.modality || source.grid.temporal != control.grid.temporal ||
             source.grid.height != control.grid.height || source.grid.width != control.grid.width ||
             source.patch_begin != control.patch_begin ||
-            source.patch_count != control.patch_count) {
+            source.patch_count != control.patch_count || source.row_begin != control.row_begin ||
+            control.row_begin + control.merged_count > control.encoded_count) {
             throw std::invalid_argument("Vision suffix plan does not describe the prepared item");
         }
-        if (control.merged_count > plan_.max_merged_count) {
+        if (control.encoded_count > plan_.max_merged_count) {
             throw std::invalid_argument("Vision suffix item exceeds its request workspace extent");
         }
         const std::size_t output_bytes =
-            checked_mul(checked_mul(control.merged_count,
+            checked_mul(checked_mul(control.encoded_count,
                                     static_cast<std::size_t>(workspace_plan_.output_hidden),
                                     "item handoff elements"),
                         2, "item handoff bytes");
         const std::size_t patch_elements = checked_mul(
             control.patch_count,
-            static_cast<std::size_t>(parameters_.model.config().vision.value().patch_width()),
+            static_cast<std::size_t>(item_features(parameters_.model.config(), control.modality)),
             "item patch elements");
         const auto& payload = prompt_.media_payloads[use.prepared_item_index];
         if (output_bytes > workspace_plan_.handoff_capacity_bytes || !payload ||
@@ -554,7 +693,7 @@ void VisionPrefillSession::validate_plan() const {
     if (plan_.max_merged_count != 0 &&
         std::none_of(plan_.control->items.begin(), plan_.control->items.end(),
                      [&](const qwen3_5::VisionItemControl& item) {
-                         return item.merged_count == plan_.max_merged_count;
+                         return item.encoded_count == plan_.max_merged_count;
                      })) {
         throw std::invalid_argument("Vision request workspace extent has no matching suffix item");
     }
@@ -571,17 +710,9 @@ VisionChunk VisionPrefillSession::prepare_chunk(std::uint32_t begin, std::uint32
         std::min<std::uint64_t>(nominal_end64, prompt_.token_ids.size()));
 
     while (next_use_ < plan_.uses.size() && plan_.uses[next_use_].end <= begin) { ++next_use_; }
-    const VisionUseSpan* active = nullptr;
-    if (next_use_ < plan_.uses.size() && plan_.uses[next_use_].begin < end) {
-        active = &plan_.uses[next_use_];
-        if (next_use_ + 1U < plan_.uses.size() && plan_.uses[next_use_ + 1U].begin < end) {
-            end = plan_.uses[next_use_ + 1U].begin;
-            if (pieces.width != 0 && pieces.end_before(end) > begin) {
-                end = pieces.end_before(end);
-                if (active->begin >= end) { active = nullptr; }
-            }
-        }
-    }
+    end = chunk_end(begin, end, pieces);
+    const VisionUseSpan* active = next_use_ < plan_.uses.size() && plan_.uses[next_use_].begin < end
+                                      ? &plan_.uses[next_use_] : nullptr;
     if (end <= begin) { throw std::logic_error("Vision chunk cap made no forward progress"); }
     prepared_end_ = end;
     if (active == nullptr) {
@@ -592,9 +723,13 @@ VisionChunk VisionPrefillSession::prepare_chunk(std::uint32_t begin, std::uint32
         if (!active_item_ || *active_item_ != active->prepared_item_index) {
             const bool submitted =
                 submitted_item_ && *submitted_item_ == active->prepared_item_index;
-            active_lease_ =
-                submitted ? std::exchange(submitted_lease_, {}) : kept_embeddings(*active);
-            if (active_lease_) {
+            const bool held = !submitted && holds(control);
+            active_lease_   = submitted ? std::exchange(submitted_lease_, {})
+                              : held    ? runtime::VisionEmbeddingLease{}
+                                        : kept_embeddings(*active);
+            if (held) {
+                host_result_ = held_rows_;
+            } else if (active_lease_) {
                 host_result_ = std::as_bytes(active_lease_.span());
             } else {
                 const auto& payload = prompt_.media_payloads[active->prepared_item_index];
@@ -606,6 +741,8 @@ VisionChunk VisionPrefillSession::prepare_chunk(std::uint32_t begin, std::uint32
                                           : cpu_->encode_item(payload, control);
                 keep_embeddings(*active, host_result_);
             }
+            if (!held) { hold(control, host_result_); }
+            host_result_ = own_rows(control, host_result_);
             if (submitted) { submitted_item_.reset(); }
             active_use_end_ = active->end;
             // The following item encodes on CPU threads while this one's chunks prefill.
@@ -615,34 +752,61 @@ VisionChunk VisionPrefillSession::prepare_chunk(std::uint32_t begin, std::uint32
         }
         return VisionChunk{static_cast<std::int32_t>(end - begin), &control, {}, host_result_};
     }
-    Tensor output = VisionContext::bind_output(workspace_, workspace_plan_, control.merged_count);
+    Tensor encoded = VisionContext::bind_output(workspace_, workspace_plan_, control.encoded_count);
+    const Tensor output = encoded.slice(1, static_cast<std::int32_t>(control.row_begin),
+                                        static_cast<std::int32_t>(control.merged_count));
 
     if (!active_item_ || *active_item_ != active->prepared_item_index) {
-        if (const runtime::VisionEmbeddingLease kept = kept_embeddings(*active)) {
-            CUDA_CHECK(cudaMemcpyAsync(output.data, kept.data.get(), output.bytes(),
+        const auto upload = [&](std::span<const std::byte> rows) {
+            CUDA_CHECK(cudaMemcpyAsync(output.data, own_rows(control, rows).data(), output.bytes(),
                                        cudaMemcpyHostToDevice, device_.stream));
+        };
+        if (holds(control)) {
+            upload(held_rows_);
+        } else if (const runtime::VisionEmbeddingLease kept = kept_embeddings(*active)) {
+            hold(control, std::as_bytes(kept.span()));
+            upload(std::as_bytes(kept.span()));
         } else {
             const auto& payload = prompt_.media_payloads[active->prepared_item_index];
             timers_.emplace_back(device_);
             timers_.back().start();
-            context_->encode(VisionItemView{payload->span(), &control}, output, workspace_,
-                             workspace_plan_);
+            encode_resident(*payload, control, encoded);
             timers_.back().record_stop();
-            if (embeddings_.cache != nullptr) {
-                embeddings_.cache->capture(
-                    embedding_key(*active), [&](std::span<std::uint16_t> host) {
-                        CUDA_CHECK(cudaMemcpyAsync(host.data(), output.data, host.size_bytes(),
-                                                   cudaMemcpyDeviceToHost, device_.stream));
-                        CUDA_CHECK(ninfer::wait_for_stream(device_.stream));
-                    });
+            const auto download = [&](std::span<std::byte> host) {
+                CUDA_CHECK(cudaMemcpyAsync(host.data(), encoded.data, host.size_bytes(),
+                                           cudaMemcpyDeviceToHost, device_.stream));
+                CUDA_CHECK(ninfer::wait_for_stream(device_.stream));
+            };
+            if (control.encoded_count != control.merged_count) {
+                std::vector<std::byte> rows(encoded.bytes());
+                download(rows);
+                hold(control, rows);
+                keep_embeddings(*active, rows);
+            } else if (embeddings_.cache != nullptr) {
+                embeddings_.cache->capture(embedding_key(*active),
+                                           [&](std::span<std::uint16_t> host) {
+                                               download(std::as_writable_bytes(host));
+                                           });
             }
         }
         active_item_          = active->prepared_item_index;
-        active_handoff_bytes_ = output.bytes();
+        active_handoff_bytes_ = encoded.bytes();
         handoff_peak_bytes_   = std::max(handoff_peak_bytes_, active_handoff_bytes_);
         encoded_payloads_pending_release_.push_back(active->prepared_item_index);
     }
     return VisionChunk{static_cast<std::int32_t>(end - begin), &control, output, {}};
+}
+
+void VisionPrefillSession::encode_resident(const PreparedMediaPayload& payload,
+                                           const qwen3_5::VisionItemControl& control,
+                                           Tensor& output) {
+    if (control.modality == PromptModality::Audio) {
+        encode_audio(parameters_.model.config().audio.value(), parameters_.audio.value(),
+                     payload.span(), output, workspace_, workspace_plan_, device_.stream);
+        return;
+    }
+    context_.value().encode(VisionItemView{payload.span(), &control}, output, workspace_,
+                            workspace_plan_);
 }
 
 bool VisionPrefillSession::touches_item(std::uint32_t begin,
@@ -684,7 +848,8 @@ void VisionPrefillSession::submit_next_item() {
         return;
     }
     const VisionUseSpan& use = plan_.uses[next_use_];
-    submitted_lease_         = kept_embeddings(use);
+    if (holds(plan_.control->items[use.control_index])) { return; }
+    submitted_lease_ = kept_embeddings(use);
     if (submitted_lease_) {
         submitted_item_ = use.prepared_item_index;
         return;
@@ -700,7 +865,10 @@ void VisionPrefillSession::submit_cpu_item(std::size_t use_index) {
     if (cpu_->pending() || submitted_item_ || use_index >= plan_.uses.size()) { return; }
     const VisionUseSpan& use = plan_.uses[use_index];
     const auto& payload      = prompt_.media_payloads[use.prepared_item_index];
-    if (!payload || (active_item_ && *active_item_ == use.prepared_item_index)) { return; }
+    if (!payload || (active_item_ && *active_item_ == use.prepared_item_index) ||
+        holds(plan_.control->items[use.control_index])) {
+        return;
+    }
     submitted_lease_ = kept_embeddings(use);
     if (!submitted_lease_) { cpu_->submit_item(payload, plan_.control->items[use.control_index]); }
     submitted_item_ = use.prepared_item_index;
@@ -710,7 +878,7 @@ runtime::VisionEmbeddingKey VisionPrefillSession::embedding_key(const VisionUseS
     const auto& payload = prompt_.media_payloads[use.prepared_item_index];
     if (!payload) { return {}; }
     return embeddings_.key(prompt_.vision_items[use.prepared_item_index], *payload, 0,
-                           plan_.control->items[use.control_index].merged_count,
+                           plan_.control->items[use.control_index].encoded_count,
                            static_cast<std::uint64_t>(workspace_plan_.output_hidden));
 }
 
@@ -729,6 +897,30 @@ void VisionPrefillSession::keep_embeddings(const VisionUseSpan& use,
         }
         std::memcpy(host.data(), encoded.data(), host.size_bytes());
     });
+}
+
+bool VisionPrefillSession::holds(const qwen3_5::VisionItemControl& control) const noexcept {
+    return held_patches_ && *held_patches_ == control.patch_begin;
+}
+
+void VisionPrefillSession::hold(const qwen3_5::VisionItemControl& control,
+                                std::span<const std::byte> encoded) {
+    if (control.encoded_count == control.merged_count) { return; }
+    const std::size_t bytes =
+        control.encoded_count * static_cast<std::size_t>(workspace_plan_.output_hidden) * 2;
+    if (encoded.size() < bytes) {
+        throw std::logic_error("an encode gave fewer rows than its items take");
+    }
+    held_rows_.assign(encoded.begin(), encoded.begin() + static_cast<std::ptrdiff_t>(bytes));
+    held_patches_ = control.patch_begin;
+}
+
+std::span<const std::byte>
+VisionPrefillSession::own_rows(const qwen3_5::VisionItemControl& control,
+                               std::span<const std::byte> encoded) const {
+    if (control.encoded_count == control.merged_count) { return encoded; }
+    const std::size_t row = static_cast<std::size_t>(workspace_plan_.output_hidden) * 2;
+    return encoded.subspan(control.row_begin * row, control.merged_count * row);
 }
 
 bool VisionPrefillSession::vision_pending() const {

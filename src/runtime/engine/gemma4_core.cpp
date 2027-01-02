@@ -3,6 +3,7 @@
 #include "artifact/formats.h"
 #include "artifact/reader.h"
 #include "core/device.h"
+#include "core/host_memory.h"
 #include "core/startup.h"
 #include "core/tensor_parallel.h"
 #include "models/expert_profile.h"
@@ -159,7 +160,15 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& options, DeviceContext& 
     StartupPhaseScope inspect(options.startup_observer, StartupPhase::ArtifactInspect);
     const artifact::Reader reader(options.artifact_path, {}, weight_source(options));
     inspect.complete();
-    install_device_route_profile_for(options, device);
+    const bool moe =
+        models::gemma4::parse_text_config(reader.directory().component("text").config).moe;
+    const bool interleaves =
+        interleaves_prompts(options, device, "Gemma 4",
+                            block  ? "a masked-block drafter"
+                            : !moe ? "a dense model, which has no expert cache to lend memory"
+                                   : "");
+    const auto cache_rates = install_device_route_profile_for(
+        options, device, reader.directory(), CacheProbe::Images);
     StartupPhaseScope materialize(options.startup_observer, StartupPhase::TargetPlan);
     if (mtp && !models::gemma4::has_assistant(reader)) {
         throw std::invalid_argument("--spec mtp: the artifact holds no Gemma 4 assistant "
@@ -224,7 +233,8 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& options, DeviceContext& 
                                  .thinking_budget_message  = options.thinking_budget_message});
     };
     auto instance = std::make_unique<Gemma4Instance>(
-        Gemma4Instance{.model    = nullptr,
+        Gemma4Instance{.cache_rates = cache_rates,
+                       .model    = nullptr,
                        .frontend = frontend(options.vision_max_merged_tokens),
                        .executor = nullptr,
                        .capacity = options.max_context});
@@ -236,6 +246,7 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& options, DeviceContext& 
     executor.max_context   = options.max_context + 1;
     executor.sequences     = std::clamp<std::uint32_t>(options.max_concurrency, 1, kMaximumConcurrency);
     executor.cuda_graphs   = resolve_cuda_graphs(options);
+    executor.allow_eager_on_oom = options.cuda_graph_mode == CudaGraphMode::Auto;
     executor.draft_tokens  = mtp || block ? speculative.draft_tokens : 0;
     executor.draft_min_p   = mtp ? floor : 0.0F;
     executor.lookup_tokens = lookups.rows;
@@ -254,7 +265,9 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& options, DeviceContext& 
     executor.expert_route_bias_prompts = hybrid.route_bias_prompts;
     executor.expert_cpu_threads = hybrid.cpu_threads;
     executor.expert_disk        = {hybrid.mirror, hybrid.direct};
+    executor.expert_map         = hybrid.map;
     executor.sampled_drafts     = options.gumbel_sampling;
+    executor.interleave_prompts = interleaves;
     // The rotation past the native window, as every family resolves it (rope_scaling.h): YaRN
     // for the full-attention blocks, the assistant's included; linear position interpolation is
     // refused. Google publishes no extension of this model's 262,144-token window, so YaRN here is
@@ -515,7 +528,8 @@ double Gemma4Instance::forward_units(std::uint32_t slot,
                                      const models::qwen3_5::PreparedPromptData& prompt,
                                      std::uint32_t begin, std::span<const TokenId> chunk,
                                      std::uint32_t logit_rows, std::uint32_t state_at,
-                                     const models::qwen3_5::VisionEmbeddings& kept) {
+                                     const models::qwen3_5::VisionEmbeddings& kept,
+                                     const models::gemma4::Executor::Between* between) {
     const std::size_t end = begin + chunk.size();
     double encoding       = 0.0;
     std::vector<models::gemma4::ChunkMedia> media;
@@ -586,7 +600,7 @@ double Gemma4Instance::forward_units(std::uint32_t slot,
         }
         flush();
     }
-    executor->forward(slot, chunk, logit_rows, media, state_at, kept.cache);
+    executor->forward(slot, chunk, logit_rows, media, state_at, kept.cache, between);
     if (std::any_of(media.begin(), media.end(),
                     [](const auto& item) { return item.embeddings.empty(); })) {
         encoding += executor->last_media_seconds();

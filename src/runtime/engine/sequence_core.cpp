@@ -1,4 +1,6 @@
+#include "ops/common/device_route_scope.h"
 #include "models/dspine/proposal_tree.h"
+#include "runtime/engine/idle_profile.h"
 #include "runtime/engine/mistral5_core.h"
 #include "runtime/engine/muse_glimmer_core.h"
 #include "runtime/engine/deepseek_v41_core.h"
@@ -9,6 +11,7 @@
 #include "runtime/engine/kv_page_pool.h"
 #include "runtime/engine/shared_context.h"
 #include "runtime/engine/prefill_policy.h"
+#include "runtime/engine/sequence_interleave.h"
 
 #include "artifact/formats.h"
 #include "artifact/reader.h"
@@ -17,7 +20,7 @@
 #include "core/device_wait.h"
 #include "core/file_read_error.h"
 #include "core/host_copy.h"
-#include "core/mapped_host_copy.h"
+#include "core/host_pages.h"
 #include "core/pinned_memory.h"
 #include "core/startup.h"
 #include "core/tensor_parallel.h"
@@ -31,6 +34,7 @@
 #include "ninfer/ops/readout_logprobs.h"
 #include "ninfer/ops/sampling.h"
 #include "ninfer/ops/speculative_round.h"
+#include "runtime/contract/context_length.h"
 #include "runtime/contract/mtp_adaptive.h"
 #include "runtime/contract/execution.h"
 #include "runtime/contract/draft_sampling.h"
@@ -64,6 +68,7 @@
 #include <condition_variable>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -186,6 +191,7 @@ struct SequenceCore<Instance>::Request {
     Clock::time_point deadline;
     Clock::time_point submitted;
     std::atomic<bool> cancelled{false};
+    runtime::WaitingPrefix waiting_prefix; // while it is queued (waits_for_turn)
 
     std::mutex mutex;
     std::condition_variable cv;
@@ -221,6 +227,7 @@ struct SequenceCore<Instance>::Request {
     // CacheRetentionHint::Disposable: no request continues where this one ends (a decision read),
     // so the store keeps no image of its end.
     bool disposable = false;
+    std::string session_key;
     bool saw_tool_call = false;
     // Engine::submit_branches: the prompt is the branches' shared prefix, and once it is in, each
     // branch runs from the snapshot at its end and its first token is read. branch_fed counts the
@@ -249,6 +256,7 @@ struct SequenceCore<Instance>::Request {
     // goes to the store for them.
     std::vector<std::uint32_t> shared_at;
     // Last image publication considered before the first prompt step.
+    std::uint64_t solo_since = 0; // Admission clock if the prompt started alone.
     std::uint64_t seen_publication = 0;
     // The checkpoint among them (MessageCheckpoint), 0 for none.
     std::uint32_t checkpoint_at = 0;
@@ -321,6 +329,7 @@ struct SequenceCore<Instance>::Impl {
         // (the rewrite checkpoint's response replay).
         PrefixReusePath anchor_path = PrefixReusePath::PrivateTurnClosure;
         std::uint64_t last_used = 0;
+        prefix_cache::SessionTarget session;
         bool disposable         = false; // its last request's
     };
 
@@ -349,8 +358,6 @@ struct SequenceCore<Instance>::Impl {
     // The cache of encoded images, where the core encodes them (kCarriesImages).
     const models::qwen3_5::VisionEmbeddings encoded_media;
     const bool reuse_prefixes;
-    // Whether the image pages past the start's reserve are pinned while requests run or none does.
-    const bool pin_images_ahead = !serialized_copy_queue();
     // The most drafts a round verifies per row, the drafter's or a context lookup's; 0 without
     // speculation.
     const std::uint32_t drafts;
@@ -377,6 +384,7 @@ struct SequenceCore<Instance>::Impl {
     mutable std::mutex queue_mutex;
     std::condition_variable queue_cv;
     std::deque<std::shared_ptr<Request>> pending;
+    std::uint64_t turnover = 0; // requests that took or left a slot (WaitingPrefix::epoch)
     std::size_t outstanding = 0;
     bool stopping           = false;
     bool failed             = false;
@@ -416,17 +424,19 @@ struct SequenceCore<Instance>::Impl {
     std::filesystem::path cache_file;
     std::string cache_identity;
     PrefixCacheSaveControl cache_save;
-    // An image holds the sliding rings whatever its length (53 MiB in F16), which copy back in a
-    // few milliseconds against about 0.2 ms of prefill per token: the bound is the budget. A
-    // conversation's prefixes are many and keep 1024 tokens or more; a shared prefix, which many
-    // requests reuse, once its image pays (image_pays).
     static constexpr std::size_t kMinStoredTokens = 1024;
-    // Host copies of an image each way, about PCIe 4.0 x16's; and the prefill time per token.
-    static constexpr double kImageCopyBytesPerSecond = 12e9;
-    static constexpr double kPrefillSecondsPerToken  = 2e-4;
     // The fewest tokens of a prompt step cut to the room a shared prompt pass has left.
     static constexpr std::uint32_t kMinSharedPiece = 64;
-    std::uint32_t decode_run                = 0;
+    // --interleave-prompts with several sequences: a prompt step lets the other requests run
+    // between its layers, where the executor pauses (Executor::Between), so that they do not wait
+    // out the whole step.
+    bool interleave_prompts = false;
+    InterleaveState interleave;
+    // Over pipeline stages, where a step does not pause: it takes fewer chunks while other requests
+    // generate, and ends at a chunk once a free slot can take a request (Executor::forward_while).
+    bool yields_between_chunks = false;
+    // Decode rounds since the last prompt step began.
+    std::uint32_t decode_run = 0;
     // Rounds that failed in a row and were recovered from (recover_from_failed_round): as many as
     // the Qwen3.5 core allows.
     RecoveryStreak recoveries{8, std::chrono::seconds(30)};
@@ -485,7 +495,21 @@ struct SequenceCore<Instance>::Impl {
           decode_rounds_per_prefill(
               options.decode_rounds_per_prefill != 0
                   ? options.decode_rounds_per_prefill
-                  : std::max<std::uint32_t>(1, i.executor->options().prefill_chunk / 64)) {
+                  : std::max<std::uint32_t>(1, i.executor->options().prefill_chunk / 64)),
+          interleave_prompts([&i] {
+              if constexpr (requires { i.executor->options().interleave_prompts; }) {
+                  return i.executor->options().interleave_prompts;
+              } else {
+                  return false;
+              }
+          }()),
+          yields_between_chunks([&i] {
+              if constexpr (requires { i.executor->options().yields_between_chunks; }) {
+                  return i.executor->options().yields_between_chunks;
+              } else {
+                  return false;
+              }
+          }()) {
         if (model_drafts > 0 && options.speculative.mtp_policy == MtpDraftPolicy::Adaptive) {
             // Each draft is a step of the drafter's own, so the narrowest width is one.
             mtp_controller.emplace();
@@ -513,16 +537,18 @@ struct SequenceCore<Instance>::Impl {
             const std::uint64_t budget =
                 sized.host_cache_budget_bytes.value_or(cache.host_kv_capacity_bytes);
             auto* executor = i.executor.get();
-            // Where every device copy queues behind the others, the whole budget is pinned before
-            // the first request; elsewhere the pages the first images take, and the rest while
-            // requests run or the worker idles.
+            // Pinned before the first request: the pages the first images take, and more as images
+            // take those. Where pinning holds up other work (Windows, WSL2, old drivers), the
+            // whole budget.
+            const bool grows = HostPages::pins_beside_work();
             const std::uint64_t reserve =
-                pin_images_ahead
+                grows
                     ? Store::start_reserve(budget,
                                            executor->image_bytes(executor->options().max_context))
                     : budget;
             const std::string profile = context_image_profile(
-                Instance::family, i.model->info().artifact_id, kv_cache, executor->image_bytes(0),
+                Instance::family, i.model->info().artifact_id, kv_cache, options.kv_transforms,
+                executor->image_bytes(0),
                 executor->image_bytes(1),
                 i.draft_identity(),
                 cache.host_cache_sharing.value());
@@ -534,9 +560,10 @@ struct SequenceCore<Instance>::Impl {
                 profile,
                 [executor](std::uint32_t position) { return executor->image_bytes(position); },
                 [executor] { CUDA_CHECK(ninfer::wait_for_stream(executor->head_stream())); });
+            store.set_transfer_rates(i.cache_rates);
             lineages.resize(slots.size());
             host_refused = store.pin_reserve();
-            if (pin_images_ahead) {
+            if (grows) {
                 store.pin_behind([this] { device.bind_to_current_thread(); });
             }
             cache_file     = cache.hybrid.persistent_file;
@@ -544,6 +571,7 @@ struct SequenceCore<Instance>::Impl {
             cache_save     = cache.hybrid.persistent_save;
             restore_prefix_cache(store, cache_file, cache_identity, diagnostics);
             stats.host_kv_occupied_bytes = store.host_used();
+            stats.host_cache_pinned_bytes = store.host_held();
         }
         const std::size_t rows = slots.size();
         // A sampling call's columns per row: one, or a verification's drafts and bonus.
@@ -619,7 +647,9 @@ struct SequenceCore<Instance>::Impl {
         }
         sample_workspace = std::make_unique<WorkspaceArena>(workspace);
         load_sampling_kernels();
-        worker = std::thread([this] {
+        worker = std::thread([this, idle = IdleProfile::bound, profiles = ops::DeviceRouteScope::capture()] {
+            IdleBinding binding(idle);
+            ops::DeviceRouteScope routes(profiles);
             const DeviceWaitWatch watched(device, "sequence worker");
             device.bind_to_current_thread();
             loop();
@@ -861,6 +891,7 @@ struct SequenceCore<Instance>::Impl {
             complete(std::exchange(slots[s].request, {}), unavailable);
             ++failed_requests;
         }
+        interleave.reset_after_recovery();
         publish_diagnostic(diagnostics, DiagnosticLevel::Warning,
                            "%s; failed %u running request(s), serving on", what.c_str(),
                            failed_requests);
@@ -881,13 +912,16 @@ struct SequenceCore<Instance>::Impl {
                 const auto ready = [&] {
                     return stopping || !pending.empty() || any_active() || session.tasks.pending();
                 };
-                if (!ready() && pin_images_ahead && store.pins_ahead() &&
-                    !queue_cv.wait_for(lock, Store::kPinAheadGrace, ready)) {
+                if (!ready() && store.wants_restock() &&
+                    !queue_cv.wait_for(lock, Store::kRestockGrace, ready)) {
                     lock.unlock();
-                    store.pin_ahead();
+                    store.restock();
+                    publish_stats();
                     continue;
                 }
+                if (IdleProfile::bound && !ready()) { IdleProfile::bound->park(true); }
                 queue_cv.wait(lock, ready);
+                if (IdleProfile::bound) { IdleProfile::bound->park(false); }
                 if (stopping) {
                     session.tasks.close(lock);
                     auto waiting = std::move(pending);
@@ -910,15 +944,7 @@ struct SequenceCore<Instance>::Impl {
                 // An admitted prompt shows as running while its first step computes, which
                 // can take as long as the whole prompt.
                 if (admit()) {
-                    if (pin_images_ahead && reuse_prefixes && slots.size() > 1) {
-                        store.grow_for(std::ranges::count_if(slots,
-                                                             [](const Slot& slot) {
-                                                                 return slot.request &&
-                                                                        slot.request->reusable;
-                                                             }),
-                                       instance.executor->image_bytes(
-                                           instance.executor->options().max_context));
-                    }
+                    if (reuse_prefixes) { store.prepare_images(slots); }
                     publish_stats();
                 }
                 worked = step();
@@ -934,9 +960,10 @@ struct SequenceCore<Instance>::Impl {
             }
             publish_stats();
             if (!worked) {
-                // No runnable request yet: wait for a mask, a disk read, or another arrival.
+                // Every active request waits for its grammar mask.
                 std::unique_lock lock(queue_mutex);
-                queue_cv.wait_for(lock, std::chrono::milliseconds(1));
+                queue_cv.wait_for(lock, std::chrono::milliseconds(1),
+                                  [&] { return stopping || !pending.empty(); });
             }
         }
     }
@@ -980,33 +1007,14 @@ struct SequenceCore<Instance>::Impl {
         });
         std::lock_guard lock(stats_mutex);
         stats.host_kv_occupied_bytes = store.host_used();
+        stats.host_cache_pinned_bytes = store.host_held();
     }
 
-    // A clean stop: what the sequences hold goes to the store, the store to the prefix cache file,
-    // and what only host pages hold to the disk tier. A failed Engine writes nothing.
     void persist() noexcept {
-        if (failed || !store.enabled() || (cache_file.empty() && !store.has_disk_tier())) {
-            return;
-        }
-        try {
-            store.settle_writes();
-            for (std::uint32_t s = 0; s < slots.size(); ++s) {
-                const Slot& slot = slots[s];
-                if (!slot.disposable && slot.anchor.size() >= 65536 && store.has_disk_tier()) {
-                    const auto identity = state_identity(s, &slot.snapshot);
-                    store_image(s, slot.anchor, slot.anchor_media, &slot.snapshot, slot.anchor_path,
-                                ImageAdmission::Required);
-                    if (store.checkpoint(slot.anchor, slot.anchor_media, identity)) {
-                        store.settle_writes();
-                    }
-                }
-                retire(s);
-            }
-            if (!cache_file.empty()) {
-                save_prefix_cache(store, cache_file, cache_identity, cache_save, diagnostics);
-            }
-            spill_to_disk_tier(store, diagnostics);
-        } catch (...) {}
+        if (failed) { return; }
+        persist_context_cache(store, cache_file, cache_identity, cache_save, diagnostics, [&] {
+            retire_in_use_order(slots, [&](std::uint32_t s) { retire(s); });
+        });
     }
 
     // Ends one request whose logits came out non-finite, or whose sampled or licensed token lies
@@ -1036,6 +1044,7 @@ struct SequenceCore<Instance>::Impl {
         Slot& slot = slots.at(request->slot);
         if (slot.request == request) {
             slot.request = nullptr;
+            ++turnover;
             if (!in_round) { release_failed(request->slot); }
             forget(slot);
         }
@@ -1066,32 +1075,17 @@ struct SequenceCore<Instance>::Impl {
 
     // Where the prompt departs from what a sequence read (`held`, with `held_media`): their
     // common prefix, at most what prefix_reuse() allows, cut back to the start of an image it
-    // would split; 0 when the images before it differ.
+    // would split or the first image whose identity differs.
     static std::uint32_t departure(const std::vector<TokenId>& held,
                                    const std::vector<MediaMark>& held_media,
                                    const Request& prompt) {
-        const auto& tokens = prompt.prompt_tokens;
-        if (held.empty() || tokens.empty()) { return 0; }
-        const std::size_t most =
-            std::min(held.size(), prompt.branches ? tokens.size() : tokens.size() - 1);
-        std::size_t at = std::size_t(
-            std::mismatch(held.begin(), held.begin() + std::ptrdiff_t(most), tokens.begin()).first -
-            held.begin());
-        for (const MediaMark& mark : held_media) {
-            if (mark.begin < at && at < mark.begin + mark.count) { at = mark.begin; }
-        }
-        std::size_t a = 0, b = 0;
-        while (a < held_media.size() && held_media[a].begin < at) { ++a; }
-        while (b < prompt.media.size() && prompt.media[b].begin < at) { ++b; }
-        if (a != b || !std::equal(held_media.begin(), held_media.begin() + std::ptrdiff_t(a),
-                                  prompt.media.begin())) {
-            return 0;
-        }
-        return static_cast<std::uint32_t>(at);
+        return Store::common_prefix(held, held_media, prompt.prompt_tokens, prompt.media,
+                                    prompt.branches != nullptr);
     }
 
     // A sequence that goes back to its first `n` tokens keeps the image spans that begin there.
     static void shorten(Slot& slot, std::size_t n) {
+        slot.session.reset();
         slot.fed.resize(n);
         std::erase_if(slot.media, [n](const MediaMark& mark) { return mark.begin >= n; });
     }
@@ -1107,11 +1101,10 @@ struct SequenceCore<Instance>::Impl {
     }
 
     // The stored image that serves the most of the prompt, and how much.
-    [[nodiscard]] std::pair<std::size_t, std::uint32_t> find_stored(const Request& prompt,
-                                                                  bool include_disk = false) const {
-        return store.best([&](const typename Store::Image& image) {
-            return same_identity(image, prompt) ? prefix_reuse(image.tokens, image.media, prompt) : 0;
-        }, include_disk);
+    [[nodiscard]] std::pair<std::size_t, std::uint32_t>
+    find_stored(const Request& prompt, std::uint64_t publisher = 0) const {
+        return store.best(prompt.prompt_tokens, prompt.media, prompt.branches != nullptr,
+                          [&](const auto& image) { return same_identity(image, prompt); }, publisher);
     }
 
     // The message checkpoint at a prompt step's end when the steps copy or read the experts
@@ -1135,14 +1128,11 @@ struct SequenceCore<Instance>::Impl {
             if ((held.request && !held.request->reusable) || !same_identity(s, r)) { continue; }
             most = std::max(most, departure(held.fed, held.media, r));
         }
-        for (const auto& image : store.images()) {
-            if (!same_identity(image, r)) { continue; }
-            most = std::max(most, departure(image.tokens, image.media, r));
-        }
-        return most;
+        return store.matched(r.prompt_tokens, r.media, r.branches != nullptr, most,
+                             [&](const auto& image) { return same_identity(image, r); });
     }
 
-    // The state before r.departs (on MessageCheckpoint's grain), kept for the next request of the
+    // The state before r.departs, kept for the next request of the
     // conversation, which likely keeps the prefix up to there and departs after it, where no
     // rewind or checkpoint would serve it (#547): placed where the prompt resumes before that
     // departure. A prompt step ends there, so with the experts off the GPU the prompt passes them
@@ -1152,73 +1142,43 @@ struct SequenceCore<Instance>::Impl {
             r.shared_at.erase(std::find(r.shared_at.begin(), r.shared_at.end(), r.departure_at));
             r.departure_at = 0;
         }
-        std::uint32_t at = r.departs / MessageCheckpoint::kGrain * MessageCheckpoint::kGrain;
-        for (const MediaMark& mark : r.media) {
-            if (at > mark.begin && at < mark.begin + mark.count) { at = mark.begin; }
-        }
-        if (at <= from || at < kMinStoredTokens || at >= r.anchor_at || !image_pays(at)) {
+        const auto at = store.predicted_departure(r.departs, from, r.anchor_at, kMinStoredTokens,
+                                                   0, r.media, kept_states(r));
+        if (!at || !store.pays_after_resume(at, from, store.enabled() ? &lineages[r.slot] : nullptr)) {
             return;
-        }
-        for (const std::uint32_t other : kept_states(r)) {
-            if (other + MessageCheckpoint::kSeparation > at &&
-                at + MessageCheckpoint::kSeparation > other) {
-                return;
-            }
         }
         r.departure_at = at;
         r.shared_at.insert(std::upper_bound(r.shared_at.begin(), r.shared_at.end(), at), at);
     }
 
-    // Two prompts that wait at the same time and part inside a message, where neither has a
-    // boundary to share: both get one at the last end of a prompt chunk before their fork, so the
-    // first saves its state there and the other goes on from it (waiting_for) instead of computing
-    // the same tokens again. A chunk ends there in both prompts anyway, so each computes in the
-    // same chunks, and to the same values, as it would alone.
+    // A resident prompt can stop at the fork. An offloaded prompt can
+    // share an existing step without bringing the experts in twice.
     void share_fork(Request& r) {
-        if (!reuse_prefixes || !r.reusable || r.branches || !r.media.empty() || !store.enabled()) {
-            return;
-        }
-        const std::uint32_t chunk = instance.executor->options().prefill_chunk;
+        if (!reuse_prefixes || !r.reusable || !store.enabled()) { return; }
         for (Slot& slot : slots) {
             if (!slot.request || slot.request.get() == &r) { continue; }
             Request& peer = *slot.request;
-            if (peer.decoding || !peer.reusable || peer.branches || !peer.media.empty() ||
+            if (peer.decoding || !peer.reusable ||
                 peer.identity != r.identity) {
                 continue;
             }
             const std::uint32_t fork = departure(peer.prompt_tokens, peer.media, r);
-            const auto last_end      = [&](const Request& q) {
-                return MessageCheckpoint::on_steps(fork, q.shared_at, q.media, chunk, q.prefilled);
-            };
-            const std::uint32_t at = last_end(r);
-            if (at < kMinStoredTokens || at != last_end(peer) || at >= r.anchor_at ||
-                at >= peer.anchor_at || !image_pays(at)) {
+            const auto at = checkpoint_on_steps(fork, r.shared_at, r.media, r.prefilled);
+            if (!at || at != checkpoint_on_steps(fork, peer.shared_at, peer.media, peer.prefilled)) {
                 continue;
             }
-            // A boundary of both past this one serves them better.
-            const bool served = std::ranges::any_of(r.shared_at, [&](std::uint32_t cut) {
-                return at < cut && cut <= fork &&
-                       std::binary_search(peer.shared_at.begin(), peer.shared_at.end(), cut);
-            });
-            if (served) { continue; }
-            for (Request* q : {&r, &peer}) {
-                const auto where = std::upper_bound(q->shared_at.begin(), q->shared_at.end(), at);
-                q->shared_at.insert(where, at);
-            }
+            store.plan_peer(r, peer, at, kMinStoredTokens, 0,
+                            [this](auto cut, auto from) { return store.pays(cut, from, true); });
         }
     }
 
-    // Whether `peer`, whose prompt is running, will store a state that `r` can go on from: the one
-    // at r's next boundary, which `peer` has not reached yet.
+    // Whether `peer`, whose prompt is running, will store a state that `r` can go on from: a common
+    // checkpoint that `peer` has not reached yet.
     [[nodiscard]] bool waiting_for(const Request& r, const Request& peer) const {
         if (!reuse_prefixes || !r.reusable || !peer.reusable || r.identity != peer.identity) {
             return false;
         }
-        const std::uint32_t cut = store.next_frontier(r.shared_at, r.prefilled, r.reused);
-        return cut != 0 && peer.prefilled < cut &&
-               std::binary_search(peer.shared_at.begin(), peer.shared_at.end(), cut) &&
-               std::equal(r.prompt_tokens.begin(), r.prompt_tokens.begin() + cut,
-                          peer.prompt_tokens.begin());
+        return store.waiting_for_prefix(r, peer);
     }
 
     // The states a request keeps besides its checkpoint: the shared prefixes, and the anchor when
@@ -1234,8 +1194,7 @@ struct SequenceCore<Instance>::Impl {
         return kept;
     }
 
-    // The message checkpoint on the prompt steps that run from `from`: placed when the request is
-    // made (from 0) and again where its prompt resumes, whose steps would otherwise end on both
+    // The message checkpoint on the prompt steps that run from `from`: placed at admission and again where its prompt resumes, whose steps would otherwise end on both
     // sides of a checkpoint placed for steps from 0 and add one.
     void place_checkpoint(Request& r, std::uint32_t from) const {
         const std::vector<std::uint32_t> kept = kept_states(r);
@@ -1245,21 +1204,12 @@ struct SequenceCore<Instance>::Impl {
         }
         if (r.message_checkpoint == 0) { return; }
         if (const std::uint32_t at = checkpoint_on_steps(r.message_checkpoint, kept, r.media, from);
-            at > from && at >= kMinStoredTokens && at < r.anchor_at && image_pays(at) &&
+            at > from && at >= kMinStoredTokens && at < r.anchor_at &&
+            store.pays_after_resume(at, from, store.enabled() ? &lineages[r.slot] : nullptr) &&
             !std::binary_search(r.shared_at.begin(), r.shared_at.end(), at)) {
             r.checkpoint_at = at;
             r.shared_at.insert(std::upper_bound(r.shared_at.begin(), r.shared_at.end(), at), at);
         }
-    }
-
-    // Whether a shared prefix or a checkpoint of `tokens` is worth an image: saving it and copying
-    // it back take less time than computing its tokens again. The prompt's chunks end where such
-    // images lie, so the answer depends on the prefix alone, never on what ran before or beside it:
-    // a prompt computes in the same chunks, and to the same values, under any load.
-    [[nodiscard]] bool image_pays(std::uint32_t tokens) const {
-        const double copy =
-            2.0 * double(instance.executor->image_bytes(tokens)) / kImageCopyBytesPerSecond;
-        return double(tokens) * kPrefillSecondsPerToken > copy;
     }
 
     // The store's identity of sequence `s`'s state, or of `at`: the cache identity of the LoRA
@@ -1294,11 +1244,11 @@ struct SequenceCore<Instance>::Impl {
     // the store, unless the store already holds that prefix or it is too short to be worth it.
     void store_image(std::uint32_t s, const std::vector<TokenId>& tokens,
                      const std::vector<MediaMark>& media, const typename Instance::Snapshot* at,
-                     PrefixReusePath path, ImageAdmission admission = ImageAdmission::BestEffort) {
+                     PrefixReusePath path) {
         if (!store.enabled() || (at == nullptr && !resumable(s))) { return; }
         const bool frontier = path == PrefixReusePath::SharedStablePrefix ||
                               path == PrefixReusePath::PrivateLongAnchor;
-        if (frontier ? !image_pays(static_cast<std::uint32_t>(tokens.size()))
+        if (frontier ? !store.pays(static_cast<std::uint32_t>(tokens.size()), 0)
                      : tokens.size() < kMinStoredTokens) {
             return;
         }
@@ -1311,12 +1261,15 @@ struct SequenceCore<Instance>::Impl {
             [&](std::span<std::byte* const> pages, std::size_t page_bytes, std::size_t first) {
                 return executor.save_image(s, at, pages, page_bytes, first);
             },
-            admission, state_identity(s, at));
+            ImageAdmission::BestEffort, state_identity(s, at),
+            tokens.size() == slots[s].fed.size() ? slots[s].session : nullptr,
+            slots[s].request ? slots[s].request->id : 0);
         if (!bytes) { return; }
         std::lock_guard lock(stats_mutex);
         stats.state_d2h_count += 1;
         stats.state_d2h_bytes += *bytes;
         stats.host_kv_occupied_bytes = store.host_used();
+        stats.host_cache_pinned_bytes = store.host_held();
     }
 
     // Keeps what sequence `s` holds before its state goes: the prefix its last prompt's turn
@@ -1336,18 +1289,28 @@ struct SequenceCore<Instance>::Impl {
     // Loads the stored image of `tokens` and `media` computed as `identity` (state_identity) into
     // sequence `s`; false when the store no longer holds it.
     bool restore_stored(std::uint32_t s, const std::vector<TokenId>& tokens,
-                        const std::vector<MediaMark>& media, const ContextImageIdentity& identity) {
+                        const std::vector<MediaMark>& media, const ContextImageIdentity& identity, std::string_view session_key = {}) {
         auto& executor   = *instance.executor;
+        store.trim(lineages[s], instance.executor->take_image_floor(s));
+        std::optional<std::uint64_t> copied;
         const auto bytes = store.load(
             tokens, media, lineages[s],
             [&](const typename Instance::Image& header, std::span<std::byte* const> pages,
-                std::size_t page_bytes) { executor.load_image(s, header, pages, page_bytes); },
-            identity);
+                std::size_t page_bytes, std::size_t first) {
+                if constexpr (std::is_void_v<decltype(executor.load_image(
+                                  s, header, pages, page_bytes, first))>) {
+                    executor.load_image(s, header, pages, page_bytes, first);
+                } else {
+                    copied = executor.load_image(s, header, pages, page_bytes, first);
+                }
+            },
+            identity, session_key);
         if (!bytes) { return false; }
         std::lock_guard lock(stats_mutex);
         stats.state_h2d_count += 1;
-        stats.state_h2d_bytes += *bytes;
+        stats.state_h2d_bytes += copied.value_or(*bytes);
         stats.host_kv_occupied_bytes = store.host_used();
+        stats.host_cache_pinned_bytes = store.host_held();
         return true;
     }
 
@@ -1363,6 +1326,7 @@ struct SequenceCore<Instance>::Impl {
             executor.trim_pages(s, static_cast<std::uint32_t>(tokens.size()));
         }
         Slot& slot  = slots[s];
+        slot.session.reset();
         slot.fed    = tokens;
         slot.media  = media;
         slot.anchor.clear();
@@ -1374,6 +1338,7 @@ struct SequenceCore<Instance>::Impl {
     // Sequence `s` holds nothing.
     void clear_session(std::uint32_t s) {
         instance.executor->reset(s);
+        if (store.enabled()) { lineages[s] = {}; }
         forget(slots[s]);
     }
 
@@ -1384,6 +1349,7 @@ struct SequenceCore<Instance>::Impl {
     }
 
     static void forget(Slot& slot) {
+        slot.session.reset();
         slot.fed.clear();
         slot.anchor.clear();
         slot.media.clear();
@@ -1471,87 +1437,113 @@ struct SequenceCore<Instance>::Impl {
                         prefix_reuse(slot.anchor, slot.anchor_media, prompt));
     }
 
-    // Moves queued requests into free sequences; returns whether a request left the queue.
-    bool admit() {
-        store.finish_prefetch();
-        bool moved = false;
-        const auto chunk = instance.executor->options().prefill_chunk;
-        for (;;) {
-            std::optional<std::uint32_t> best;
-            std::shared_ptr<Request> request;
-            std::vector<std::shared_ptr<Request>> candidates;
-            {
-                std::lock_guard lock(queue_mutex);
-                candidates.assign(pending.begin(), pending.end());
-            }
-            bool reserve_short = false;
-            if constexpr (requires { instance.executor->cache_ranks(); }) {
-                if (!candidates.empty() && instance.executor->cache_ranks() > 1) {
-                    const auto long_prefills = std::ranges::count_if(slots, [&](const Slot& slot) {
-                        const auto& active = slot.request;
-                        return active && !active->decoding &&
-                               is_long_prefill(active->prompt_tokens.size(), active->prefilled, chunk);
-                    });
-                    reserve_short = reserve_short_prefill_lane(slots.size(), long_prefills);
+    // Whether the memory a pause leaves free can take request `r` in sequence `s`: its attention
+    // caches back to its prompt without the expert cache giving more than it may.
+    [[nodiscard]] bool pause_can_hold(const Request& r, std::uint32_t s) const {
+        if constexpr (requires {
+                          instance.executor->can_map(std::size_t(0));
+                          instance.executor->back_bytes(std::uint32_t(0), std::uint32_t(0));
+                      }) {
+            // begin() rejects these before touching the caches.
+            if (r.prompt_tokens.empty() || r.prompt_tokens.size() > max_context) { return true; }
+            const auto end = std::min<std::uint32_t>(
+                context_grant(r), static_cast<std::uint32_t>(r.prompt_tokens.size()));
+            return instance.executor->can_map(instance.executor->back_bytes(s, end));
+        } else {
+            return true;
+        }
+    }
+
+    // What a queued request could start from now.
+    [[nodiscard]] WaitingPrefix waiting_prefix(Request& r) const {
+        const std::uint64_t epoch = turnover + store.publication();
+        if (WaitingPrefix& out = r.waiting_prefix; out.epoch != epoch) {
+            out = {.epoch = epoch};
+            for (const Slot& slot : slots) {
+                if (!slot.request) {
+                    out.kept = std::max(out.kept, reuse(slot, r));
+                } else if (reuse_prefixes && r.reusable && !slot.request->decoding &&
+                           slot.request->reusable && slot.request->identity == r.identity) {
+                    out.shared =
+                        std::max(out.shared, departure(slot.request->prompt_tokens,
+                                                       slot.request->media, r));
                 }
             }
-            for (const auto& queued : candidates) {
-                best.reset();
-                const Request& prompt = *queued;
-                if (Clock::now() > prompt.deadline || prompt.cancelled.load(std::memory_order_acquire)) {
-                    request = queued;
-                    break;
-                }
-                for (std::uint32_t s = 0; s < slots.size(); ++s) {
-                    if (slots[s].request) { continue; }
-                    if (!best) {
-                        best = s;
-                        continue;
-                    }
-                    const auto candidate  = reuse(slots[s], prompt);
-                    const auto current   = reuse(slots[*best], prompt);
-                    if (candidate > current ||
-                        (candidate == current && slots[s].last_used < slots[*best].last_used)) {
-                        best = s;
-                    }
-                }
-                if (!best) { return moved; }
-                const auto resident = reuse(slots[*best], prompt);
-                // Where the sequences share their caches' room, the oldest request waits for its
-                // rows, except when looking for a request that can use the interactive lane.
-                if (!context_fits(prompt, *best)) {
-                    if (reserve_short) { continue; }
-                    return moved;
-                }
-                const auto [image, matched] = reuse_prefixes && prompt.reusable
-                                                  ? find_stored(prompt, true)
-                                                  : std::pair<std::size_t, std::uint32_t>{};
-                if (reserve_short &&
-                    is_long_prefill(prompt.prompt_tokens.size(), std::max(resident, matched), chunk)) {
-                    continue;
-                }
-                if (matched > resident && store.prefetch(image)) { continue; }
-                if (reserve_short && is_long_prefill(prompt.prompt_tokens.size(), resident, chunk) &&
-                    is_long_prefill(prompt.prompt_tokens.size(), find_stored(prompt).second, chunk)) {
-                    // Disk match found, but there were no safe pages to restore it into.
-                    continue;
-                }
-                request = queued;
-                break;
+            if (reuse_prefixes && r.reusable) {
+                out.kept = std::max(out.kept, find_stored(r).second);
             }
-            if (!request) { return moved; }
-            {
-                std::lock_guard lock(queue_mutex);
-                const auto at = std::ranges::find(pending, request);
-                if (at == pending.end()) { return moved; }
-                pending.erase(at);
-            }
-            moved = true;
-            if (request->cancelled.load(std::memory_order_acquire)) {
-                GenerationResult cancelled;
-                cancelled.finish_reason = FinishReason::Cancelled;
-                complete(request, std::move(cancelled));
+        }
+        return r.waiting_prefix;
+    }
+
+    // Whether a queued request lets those behind it take a free slot first.
+    [[nodiscard]] bool waits_for_turn(Request& r, std::span<const std::size_t> running,
+                                      Clock::time_point now) const {
+        const std::uint32_t chunk = instance.executor->options().prefill_chunk;
+        // A step that ends at a chunk for the other requests is not a prompt's last one before it
+        // has no more chunks left than such a step takes.
+        const std::uint32_t step =
+            yields_between_chunks ? kSharedStepChunks * chunk : instance.executor->prompt_step();
+        return may_wait_for_turn(r, now) &&
+               runtime::waits_for_turn(running, r.prompt_tokens.size(), chunk, step,
+                                       [&] { return waiting_prefix(r); });
+    }
+
+    struct Admission {
+        std::size_t queued; // its place in `pending`
+        std::uint32_t slot;
+    };
+
+    // The queued request a free slot can take now, with the free slot whose cached state serves the
+    // most of its prompt, else the least recently used; queue_mutex is held.
+    [[nodiscard]] std::optional<Admission> next_admission(bool pause) {
+        if (std::ranges::all_of(slots, [](const Slot& slot) { return bool(slot.request); })) {
+            return std::nullopt;
+        }
+        const auto now     = Clock::now();
+        const auto running = running_prompts(slots);
+        const auto next    = std::ranges::find_if(
+            pending, [&](const auto& queued) { return !waits_for_turn(*queued, running, now); });
+        if (next == pending.end()) { return std::nullopt; }
+        const Request& prompt = **next;
+        std::optional<std::uint32_t> best;
+        for (std::uint32_t s = 0; s < slots.size(); ++s) {
+            if (slots[s].request) { continue; }
+            if (!best) {
+                best = s;
                 continue;
+            }
+            const auto candidate = reuse(slots[s], prompt);
+            const auto current   = reuse(slots[*best], prompt);
+            if (candidate > current ||
+                (candidate == current && store.colder_slot(slots[s], slots[*best], slots.size()))) {
+                best = s;
+            }
+        }
+        // Where the sequences share their caches' room, the oldest request waits for its rows, which
+        // the running requests give back as they finish, until its deadline.
+        if (now <= prompt.deadline &&
+            ((pause && !pause_can_hold(prompt, *best)) || !context_fits(prompt, *best))) {
+            return std::nullopt;
+        }
+        return Admission{static_cast<std::size_t>(next - pending.begin()), *best};
+    }
+
+    // Moves queued requests into free sequences; returns whether a request left the queue.
+    bool admit(bool pause = false) {
+        bool moved = false;
+        for (;;) {
+            std::uint32_t best = 0;
+            std::shared_ptr<Request> request;
+            {
+                std::lock_guard lock(queue_mutex);
+                const auto next = next_admission(pause);
+                if (!next) { return moved; }
+                best          = next->slot;
+                const auto at = pending.begin() + static_cast<std::ptrdiff_t>(next->queued);
+                request       = std::move(*at);
+                pending.erase(at);
+                moved = true;
             }
             if (Clock::now() > request->deadline) {
                 complete(request, std::make_exception_ptr(
@@ -1560,13 +1552,12 @@ struct SequenceCore<Instance>::Impl {
                 continue;
             }
             try {
-                begin(request, *best);
+                begin(request, best);
             } catch (...) {
                 const std::exception_ptr error = std::current_exception();
-                // The requests that hold a slot end with the round; this one may not hold one yet.
-                if (!request_error(error) && slots[*best].request != request) {
-                    complete(request, error);
-                }
+                // An error of the round ends every request that holds a slot and clears its
+                // sequence: this one's too, however far it came.
+                if (!request_error(error)) { slots[best].request = request; }
                 fail(request, error);
             }
         }
@@ -1581,7 +1572,7 @@ struct SequenceCore<Instance>::Impl {
         if (prompt_n == 0) { throw std::invalid_argument("prepared prompt is empty"); }
         if (prompt_n > max_context) {
             throw RequestError(RequestErrorKind::ContextLengthExceeded,
-                               "prepared prompt exceeds Engine max_context");
+                               prompt_too_long(prompt_n, max_context));
         }
         r.admitted           = Clock::now();
         hold_context(s, context_grant(r));
@@ -1589,6 +1580,7 @@ struct SequenceCore<Instance>::Impl {
         // checkpoint at the end of its last prompt when the prompt continues that, else from the
         // longest prefix the store keeps; what the sequence held goes to the store first.
         std::uint32_t reused = 0;
+        bool from_image = false;
         r.departs            = reuse_prefixes && r.reusable ? furthest_departure(r) : 0;
         if (reuse_prefixes && r.reusable) {
             // The sequence's state serves only a request that runs as it ran.
@@ -1620,7 +1612,7 @@ struct SequenceCore<Instance>::Impl {
                 retire(s);
                 bool restored = false;
                 try {
-                    restored = restore_stored(s, tokens, media, r.identity);
+                    restored = restore_stored(s, tokens, media, r.identity, r.session_key);
                 } catch (const RequestError&) {
                     forget(slot);
                 } // the prompt computes from its start
@@ -1628,6 +1620,7 @@ struct SequenceCore<Instance>::Impl {
                     forget(slot);
                     slot.fed   = std::move(tokens);
                     slot.media = std::move(media);
+                    from_image   = true;
                     reused       = from_store;
                     r.reuse_path = path;
                 }
@@ -1637,6 +1630,7 @@ struct SequenceCore<Instance>::Impl {
                     store_image(s, slot.fed, slot.media, nullptr, PrefixReusePath::PrivateEndpoint);
                 }
                 executor.restore(s, slot.snapshot);
+                slot.session.reset();
                 slot.fed     = slot.anchor;
                 slot.media   = slot.anchor_media;
                 reused       = anchored;
@@ -1645,10 +1639,15 @@ struct SequenceCore<Instance>::Impl {
                 reused       = live;
                 r.reuse_path = PrefixReusePath::PrivateEndpoint;
             }
+            if (store.keep_branch_base(reused, from_store, slot.disposable,
+                                       slot.fed == slot.anchor)) {
+                store_image(s, slot.fed, slot.media, nullptr, r.reuse_path);
+            }
         }
         if (reused == 0) {
             if (reuse_prefixes) { retire(s); }
             executor.reset(s, /*keep_pages=*/executor.paged_kv());
+            if (store.enabled()) { lineages[s] = {}; }
             forget(slot);
         }
         // retire() and restore_stored() have read the former prefix: what the grant does not
@@ -1663,14 +1662,53 @@ struct SequenceCore<Instance>::Impl {
         if constexpr (requires { executor.set_media(s, models::qwen3_5::PreparedPromptAccess::view(r.prompt)); }) {
             executor.set_media(s, models::qwen3_5::PreparedPromptAccess::view(r.prompt));
         }
+        if constexpr (requires {
+                          instance.set_images(
+                              s, models::qwen3_5::PreparedPromptAccess::view(r.prompt));
+                      }) {
+            instance.set_images(s, models::qwen3_5::PreparedPromptAccess::view(r.prompt));
+        }
         slot.request    = request;
-        slot.last_used  = ++use_clock;
+        ++turnover;
+        if (reuse_prefixes && r.reusable) {
+            store.admitted();
+            if (store.enabled() && reused && !from_image && !r.disposable && !r.branches) {
+                store.continued(lineages[s], reused, slot.session, r.session_key, slots.size());
+            }
+        }
+        slot.session.reset();
+        slot.last_used = ++use_clock;
         slot.disposable = r.disposable;
         r.reused = r.prefilled = reused;
         r.seen_publication = store.publication();
+        if (store.enabled() && !reused &&
+            std::none_of(slots.begin(), slots.end(), [&](const Slot& other) {
+                return other.request && &other != &slot;
+            })) {
+            r.solo_since = use_clock;
+        }
+        store.filter_candidates(r.shared_at, reused, store.enabled() ? &lineages[s] : nullptr);
+        if (reuse_prefixes && r.reusable && store.enabled() && !r.branches &&
+            !r.disposable && !r.scores_prompt) {
+            const auto& prepared = models::qwen3_5::PreparedPromptAccess::view(r.prompt);
+            r.departs = store.remember_departure(
+                r.prompt_tokens, prepared.block_hashes, r.media, r.identity,
+                r.departs, reused, r.anchor_at, kMinStoredTokens, 0, kept_states(r),
+                lineages[s], prepared.context_cache.grid);
+        }
         place_departure(r, reused);
-        if (reused > 0 || r.departure_at != 0) { place_checkpoint(r, reused); }
+        place_checkpoint(r, reused);
         share_fork(r);
+        if (reuse_prefixes && r.reusable && !r.branches && !r.disposable && !r.scores_prompt) {
+            const auto step = instance.model->expert_residency() == ExpertResidency::Device
+                                  ? executor.options().prefill_chunk
+                                  : executor.prompt_step();
+            const auto& prepared = models::qwen3_5::PreparedPromptAccess::view(r.prompt);
+            store.plan_branch_steps(reused, r.anchor_at, step, r.shared_at, r.media, 0,
+                                    prepared.tap_hints.hints,
+                                    static_cast<std::uint32_t>(r.prompt_tokens.size()),
+                                    r.message_checkpoint != 0);
+        }
         if (drafts > 0) {
             r.speculative.enabled      = true;
             r.speculative.backend      = backend;
@@ -1738,15 +1776,110 @@ struct SequenceCore<Instance>::Impl {
         }
         if (prefilling && (!decoding || decode_run >= decode_rounds_before(*prefilling))) {
             decode_run = 0;
-            try {
-                shared_prefill_step(prefilling);
-            } catch (...) { fail(prefilling, std::current_exception()); }
+            interleave.begin_prompt_step(InterleaveState::Clock::now());
+            run_prompt_step(
+                interleave, [&] { shared_prefill_step(prefilling); },
+                [&](std::exception_ptr error) { fail(prefilling, std::move(error)); });
             return true;
         }
         if (!decoding) { return false; }
-        decode_run += decode_run != UINT32_MAX;
-        decode_step();
+        decode_round();
         return true;
+    }
+
+    // A decode step that counts towards the next prompt step.
+    void decode_round() {
+        decode_run += decode_run != UINT32_MAX;
+        const auto from = InterleaveState::Clock::now();
+        decode_step();
+        interleave.timed_round(from, InterleaveState::Clock::now());
+    }
+
+    // Whether a prompt step of `n` tokens of the request lets the other requests run between its
+    // layers: only where the executor pauses there (Executor::Between). With another request
+    // active, from Executor::kLendTokens tokens up; alone, only a step wider than the tokens the
+    // executor keeps its memory for anyway (Executor::kept_tokens), which borrows the rest from an
+    // elastic expert cache.
+    [[nodiscard]] bool interleaves(const Request& r, std::uint32_t n) const {
+        const bool others = std::any_of(slots.begin(), slots.end(), [&](const Slot& slot) {
+            return slot.request && slot.request.get() != &r && slot.request->decoding;
+        });
+        return InterleaveTraits<typename Instance::Executor>::interleaves(
+            interleave_prompts, interleave.between, slots.size(), plain_prompt(r),
+            !r.media.empty(), n, others, *instance.executor);
+    }
+
+    // Between two layers of a prompt step of `n` tokens of `reading`, whose sequence is not to be
+    // touched: requests that came meanwhile are admitted, a short prompt advances a step after the
+    // decode rounds that step waits for anywhere, and the decoding requests run a decode round when
+    // one is due (InterleaveState) or that prompt waits for it. `share` of the step's layers ran
+    // since the last pause.
+    void between_layers(const Request& reading, std::uint32_t n, double share) {
+        interleave.paused(
+            share, prefill_delay(decode_rounds_per_prefill,
+                                 instance.executor->options().prefill_chunk, n));
+        BetweenScope leave{interleave.between};
+        const auto pause = InterleaveState::Clock::now();
+        bool waiting     = false;
+        {
+            std::lock_guard lock(queue_mutex);
+            if (stopping) { return; }
+            waiting = !pending.empty();
+        }
+        (void)admit_while_paused(
+            waiting, [&] { return admit(true); },
+            [&] {
+                if (reuse_prefixes) { store.prepare_images(slots); }
+            },
+            [&] { publish_stats(); });
+        std::shared_ptr<Request> prompt;
+        for (const Slot& slot : slots) {
+            const auto& other = slot.request;
+            if (!other || other.get() == &reading || other->decoding || !plain_prompt(*other) ||
+                !other->media.empty() ||
+                other->prompt_tokens.size() - other->prefilled > kBetweenPromptTokens ||
+                !prefills_before(*other, reading) || waiting_for(*other, reading)) {
+                continue;
+            }
+            if (!prompt || prefills_before(*other, *prompt)) { prompt = other; }
+        }
+        const auto ready_to_decode = [&](const Slot& slot) {
+            return slot.request && slot.request->decoding &&
+                   (!slot.request->awaiting_sample || mask_ready(*slot.request));
+        };
+        const bool waits = prompt && decode_run < decode_rounds_before(*prompt) &&
+                           std::any_of(slots.begin(), slots.end(), ready_to_decode);
+        if (prompt && !waits) {
+            bool fits = true;
+            if constexpr (InterleaveTraits<typename Instance::Executor>::kHasHeadroom) {
+                const std::uint32_t n_prompt = prefill_step_tokens(*prompt);
+                std::uint32_t end            = prompt->prefilled + n_prompt;
+                if (prompt->prefilled == prompt->reused) {
+                    end = std::max(end, static_cast<std::uint32_t>(prompt->prompt_tokens.size()));
+                }
+                fits = n_prompt == 0 ||
+                       instance.executor->can_map(instance.executor->back_bytes(prompt->slot, end));
+            }
+            if (fits) {
+                decode_run = 0;
+                run_between_prefill([&] { prefill_step(prompt); },
+                                    [&](std::exception_ptr error) {
+                                        fail(prompt, std::move(error));
+                                    });
+            }
+        }
+        const bool decoding = std::any_of(slots.begin(), slots.end(), ready_to_decode);
+        // Where the lent memory leaves these decoders no room to grow, their round stays due.
+        const auto now = InterleaveState::Clock::now();
+        interleave.ran_others(now - pause);
+        if (decoding && (waits || interleave.has_due_round(now)) &&
+            between_decode_headroom(*instance.executor, slots,
+                                    instance.executor->options().max_context,
+                                    std::max(model_drafts, lookup_drafts), ready_to_decode)) {
+            run_between_decode(interleave, [&] { decode_round(); });
+            interleave.ran_round(InterleaveState::Clock::now());
+        }
+        check_progress();
     }
 
     // The prompt tokens the request's next prefill step computes: with host or disk experts the
@@ -1770,6 +1903,19 @@ struct SequenceCore<Instance>::Impl {
     // The tokens of the prompt step that begins at position `from`.
     [[nodiscard]] std::uint32_t prompt_step_tokens(const Request& r, std::uint32_t from) const {
         std::uint32_t step = instance.executor->prompt_step();
+        // Between the layers of another prompt's step: a step that needs no borrowed memory and
+        // ends quickly, of kept_tokens() tokens at most when the executor says.
+        if (interleave.between) {
+            step = InterleaveTraits<typename Instance::Executor>::between_step_limit(
+                step, *instance.executor);
+        }
+        if (yields_between_chunks &&
+            std::ranges::any_of(slots, [&](const Slot& slot) {
+                return slot.request && slot.request.get() != &r && slot.request->decoding;
+            })) {
+            step = std::min(step,
+                            kSharedStepChunks * instance.executor->options().prefill_chunk);
+        }
         if constexpr (kReadsMedia && !kImagesInSpans) {
             const std::uint32_t chunk = instance.executor->options().prefill_chunk;
             if (step > chunk &&
@@ -1808,12 +1954,31 @@ struct SequenceCore<Instance>::Impl {
     // executor that leaves out what no later step reads before it.
     void forward(Request& r, std::span<const TokenId> chunk, std::uint32_t logit_rows,
                  std::uint32_t state_at) {
+        if constexpr (requires { typename Instance::Executor::Between; }) {
+            // Decided once for the step: the other requests run between its layers.
+            const auto n      = static_cast<std::uint32_t>(chunk.size());
+            const auto others = make_between<typename Instance::Executor::Between>(
+                interleaves(r, n), [&](double share) { between_layers(r, n, share); });
+            if (others) {
+                prompt_call(r, chunk, logit_rows, state_at, &*others);
+                return;
+            }
+        }
+        prompt_call(r, chunk, logit_rows, state_at);
+    }
+
+    // The executor's call for that step, with its `between` when it pauses.
+    template <class... Between>
+    void prompt_call(Request& r, std::span<const TokenId> chunk, std::uint32_t logit_rows,
+                     std::uint32_t state_at, const Between*... between) {
         auto& executor = *instance.executor;
-        if constexpr (kWholeUnits) {
+        using enum PromptCallShape;
+        constexpr PromptCallShape shape = prompt_call_shape<Instance>();
+        if constexpr (shape == WholeUnits) {
             r.vision_seconds += instance.forward_units(
                 r.slot, models::qwen3_5::PreparedPromptAccess::view(r.prompt), r.prefilled, chunk,
-                logit_rows, state_at, encoded_media);
-        } else if constexpr (requires { typename Instance::NextPromptCall; }) {
+                logit_rows, state_at, encoded_media, between...);
+        } else if constexpr (shape == NextPromptCall) {
             const auto end      = r.prefilled + static_cast<std::uint32_t>(chunk.size());
             const auto prompt_n = static_cast<std::uint32_t>(r.prompt_tokens.size());
             typename Instance::NextPromptCall next;
@@ -1824,13 +1989,13 @@ struct SequenceCore<Instance>::Impl {
                 next = {std::span<const TokenId>(r.prompt_tokens).subspan(end, n), next_images};
             }
             executor.forward(r.slot, chunk, logit_rows, chunk_images(r, r.prefilled, end), state_at,
-                             next);
-        } else if constexpr (kCarriesImages) {
+                             next, between...);
+        } else if constexpr (shape == CarriesImages) {
             const auto end = r.prefilled + static_cast<std::uint32_t>(chunk.size());
             executor.forward(r.slot, chunk, logit_rows, chunk_images(r, r.prefilled, end),
-                             state_at);
-        } else if constexpr (requires { executor.forward(r.slot, chunk, logit_rows, state_at); }) {
-            executor.forward(r.slot, chunk, logit_rows, state_at);
+                             state_at, between...);
+        } else if constexpr (shape == StateAt) {
+            executor.forward(r.slot, chunk, logit_rows, state_at, between...);
         } else {
             executor.forward(r.slot, chunk, logit_rows);
         }
@@ -2141,6 +2306,8 @@ struct SequenceCore<Instance>::Impl {
         result.prompt_logprobs = std::move(r.prompt_logprobs);
         const auto now = Clock::now();
         if (r.first_token == Clock::time_point{}) { r.first_token = r.last_token = now; }
+        const bool cancelled_prefill =
+            reason == FinishReason::Cancelled && r.prefill_end == Clock::time_point{};
         if (r.prefill_end == Clock::time_point{}) { r.prefill_end = now; }
         result.tool_calls                      = r.output.take_tool_calls();
         result.tool_call_parse                 = r.output.tool_call_parse_diagnostics();
@@ -2170,7 +2337,25 @@ struct SequenceCore<Instance>::Impl {
             instance.executor->trim_pages(
                 r.slot, static_cast<std::uint32_t>(std::max(held.fed.size(), held.anchor.size())));
         }
+        if (cancelled_prefill) {
+            // Use the same state and media checks as admission. A prefix the
+            // request had already reused does not salvage any new work.
+            bool retained = false;
+            if (reuse_prefixes && r.reusable && r.prefilled > r.reused) {
+                retained = reuse(held, r) > r.reused || find_stored(r, r.id).second > r.reused;
+            }
+            std::lock_guard lock(stats_mutex);
+            record_cancelled_prefill(stats, r.prefill_counted, retained);
+        }
         held.request = nullptr;
+        ++turnover;
+        if (reuse_prefixes && reason != FinishReason::Cancelled && !r.session_key.empty()) {
+            const auto& prepared = models::qwen3_5::PreparedPromptAccess::view(r.prompt);
+            store.publish_session(r.session_key, r.id, held.session,
+                                  !held.fed.empty() && !held.disposable, held.fed,
+                                  prepared.block_hashes, static_cast<std::uint32_t>(r.prompt_tokens.size()),
+                                  prepared.trailing_extra);
+        }
         // The session the sequence keeps, which /slots lists under this slot.
         if (!held.fed.empty()) {
             result.slot           = static_cast<std::int32_t>(r.slot);
@@ -2215,7 +2400,7 @@ struct SequenceCore<Instance>::Impl {
                 auto tokens     = store.images()[image].tokens;
                 auto media      = store.images()[image].media;
                 const auto path = store.images()[image].path;
-                if (restore_stored(r.slot, tokens, media, r.identity)) {
+                if (restore_stored(r.slot, tokens, media, r.identity, r.session_key)) {
                     forget(slot);
                     slot.fed     = std::move(tokens);
                     slot.media   = std::move(media);
@@ -2240,6 +2425,13 @@ struct SequenceCore<Instance>::Impl {
     void prefill_step(const std::shared_ptr<Request>& request) {
         const std::optional<std::uint32_t> n = begin_prefill(request);
         if (n) { feed_prompt(request, *n); }
+    }
+
+    // Whether a prompt step of `r` over pipeline stages goes on with its next chunk.
+    [[nodiscard]] bool prompt_goes_on(const Request& r) {
+        if (r.cancelled.load(std::memory_order_acquire)) { return false; }
+        std::lock_guard lock(queue_mutex);
+        return !stopping && !next_admission(false);
     }
 
     // Runs the request's next `n` prompt tokens alone, then ends the step.
@@ -2269,8 +2461,15 @@ struct SequenceCore<Instance>::Impl {
         if (lengths.empty()) {
             // A chunk before the prompt's end leaves no logits: its last block only writes its
             // keys and values.
-            forward(r, chunk, r.prefilled + n < prompt_n ? 0U : 1U,
-                    prefill_state_at(r, r.prefilled));
+            const std::uint32_t rows = r.prefilled + n < prompt_n ? 0U : 1U;
+            bool whole               = true;
+            if constexpr (requires { typename Instance::Executor::GoesOn; }) {
+                if (yields_between_chunks && n > executor.options().prefill_chunk) {
+                    whole = false;
+                    n = executor.forward_while(r.slot, chunk, rows, [&] { return prompt_goes_on(r); });
+                }
+            }
+            if (whole) { forward(r, chunk, rows, prefill_state_at(r, r.prefilled)); }
             NINFER_CUDA_STAGE("prefill");
         } else if constexpr (kBranchesBesidePrompt) {
             executor.forward_prompt_branches(r.slot, chunk, branch_tokens, lengths);
@@ -2321,7 +2520,8 @@ struct SequenceCore<Instance>::Impl {
     // prompts reads the weights (and copies the missing experts) once instead of once a prompt, and
     // each first token comes after one pass instead of one pass and its decode rounds a prompt. A
     // step that does not end its prompt may take the room left, at least kMinSharedPiece tokens. A
-    // prompt that could start from the prefix a packed prompt is about to store waits for it.
+    // prompt with more than shared_pass_tokens() left reads on its own, where it pauses. A prompt
+    // that could start from the prefix a packed prompt is about to store waits for it.
     void shared_prefill_step(const std::shared_ptr<Request>& lead) {
         auto& executor = *instance.executor;
         if (!plain_prompt(*lead)) {
@@ -2340,8 +2540,18 @@ struct SequenceCore<Instance>::Impl {
                 return true;
             }
         };
-        // A span of several chunks runs alone.
-        if (*lead_n > chunk || !runs_whole(*lead, *lead_n)) {
+        // A span of several chunks runs alone. A step that other prompts join does not pause: one
+        // pass for all of them ends sooner than a pass each. Nor is a prompt whose steps end at its
+        // chunks cut to the room that another one leaves, which would move all its later chunks.
+        const std::uint32_t widest = shared_pass_tokens(
+            interleave_prompts || yields_between_chunks,
+            std::any_of(slots.begin(), slots.end(),
+                        [](const Slot& slot) { return slot.request && slot.request->decoding; }),
+            chunk);
+        const auto left = [](const Request& r) {
+            return static_cast<std::uint32_t>(r.prompt_tokens.size()) - r.prefilled;
+        };
+        if (*lead_n > chunk || left(*lead) > widest || !runs_whole(*lead, *lead_n)) {
             feed_prompt(lead, *lead_n);
             return;
         }
@@ -2375,11 +2585,10 @@ struct SequenceCore<Instance>::Impl {
                 continue;
             }
             if (!n) { continue; }
-            const auto left = static_cast<std::uint32_t>(request->prompt_tokens.size()) -
-                              request->prefilled;
+            if (left(*request) > widest) { continue; }
             if (*n > chunk - total) {
                 // Only a step that does not end its prompt is cut to the room left.
-                if (*n == left) { continue; }
+                if (*n == left(*request)) { continue; }
                 n = chunk - total;
             }
             if (!runs_whole(*request, *n)) { continue; }
@@ -2648,6 +2857,7 @@ struct SequenceCore<Instance>::Impl {
         if constexpr (requires { executor.vision_seconds(r.slot); }) {
             r.vision_seconds = executor.vision_seconds(r.slot);
         }
+        store.observe_prefill(r, rows, executor.options().prefill_chunk, use_clock);
         count_prefill(r, prompt_n - r.reused, r.prefill_end);
         const auto& exec = r.options.execution;
         if (exec.requested_output_tokens == 0) {
@@ -2822,12 +3032,7 @@ struct SequenceCore<Instance>::Impl {
             const auto at = static_cast<std::uint32_t>(slot.fed.size());
             if (at < r.prompt_tokens.size() + kMinStoredTokens) { return; }
             // Only the generated part saves work over the existing prompt anchor.
-            const auto bytes = instance.executor->image_bytes(at);
-            if (bytes > store.host_budget() ||
-                double(at - r.prompt_tokens.size()) * kPrefillSecondsPerToken <=
-                    2.0 * double(bytes) / kImageCopyBytesPerSecond) {
-                return;
-            }
+            if (!store.pays(at, static_cast<std::uint32_t>(r.prompt_tokens.size()))) { return; }
             store_image(r.slot, slot.fed, slot.media, nullptr, PrefixReusePath::PrivateResponseReplay);
         }
     }
@@ -2965,13 +3170,16 @@ struct SequenceCore<Instance>::Impl {
 
     // Context lookup (--lookup-ngram N): when the request's last N tokens, its anchor last, appeared
     // earlier in its sequence, up to `steps` tokens that followed then; verification keeps the
-    // output exact. A copy takes at most `copies` of them. The count proposed, 0 without a match.
-    std::uint32_t lookup(Request& r, std::uint32_t steps, std::uint32_t copies, TokenId* out) {
+    // output exact. A copy takes at most `copies` of them; without one the drafter proposes `model`.
+    // The count proposed, 0 without a match.
+    std::uint32_t lookup(Request& r, std::uint32_t steps, std::uint32_t copies, std::uint32_t model,
+                         TokenId* out) {
         std::vector<TokenId>& ledger = slots[r.slot].fed;
         ledger.push_back(r.feed.front());
         const std::uint32_t found = runtime::lookup_draft(
             ledger, lookup_ngram, std::min(steps, copies), out, slots[r.slot].lookup_cursor,
-            &r.lookup_index, {&instance.frontend.digit_tokens(), steps});
+            &r.lookup_index, {&instance.frontend.digit_tokens(), steps},
+            {&instance.frontend.token_text(), std::min(steps, copies), model});
         ledger.pop_back();
         return found;
     }
@@ -3155,17 +3363,25 @@ struct SequenceCore<Instance>::Impl {
                 std::vector<TokenId> proposal(room);
                 const std::uint32_t copies =
                     decoding == 1 ? std::max(copy_drafts, request->copy_width) : copy_drafts;
-                std::uint32_t found =
-                    room != 0 ? lookup(*request, room, copies, proposal.data()) : 0;
                 const bool drafts_model = draftable(*request, steps);
+                std::uint32_t found =
+                    room != 0 ? lookup(*request, room, copies, drafts_model ? steps : 0,
+                                       proposal.data())
+                              : 0;
                 // In a planned round the drafter takes the rows of a request whose lookups keep
                 // failing or pay no row, for a while (DraftYield::rests).
                 if (planned && found != 0 && drafts_model && request->lookup_yield.rests()) {
                     request->lookup_yield.rest();
                     found = 0;
                 }
-                if (found != 0) {
-                    proposal.resize(found);
+                proposal.resize(found);
+                // A structured answer also drafts the text its grammar dictates; beside a drafter
+                // while it decodes alone (GrammarState::least_beside).
+                if (request->constrained && (model_drafts == 0 || decoding == 1)) {
+                    proposal = request->output.grammar_state()->dictate(
+                        proposal, room, text::GrammarState::least_beside(model_drafts));
+                }
+                if (!proposal.empty()) {
                     proposals.push_back(std::move(proposal));
                     speculative.push_back(request);
                     model_prefix.push_back(0);
@@ -3337,22 +3553,26 @@ struct SequenceCore<Instance>::Impl {
             speculative_round(speculative, proposals, model_prefix, window, tree ? &*tree : nullptr);
         }
         const double step_seconds = seconds(start, Clock::now());
+        // A round at a prompt step's pause first waits for the layer that is still running, which
+        // says nothing about the drafts: nothing learns from its time.
+        const bool timed = !interleave.between;
         // The controller times rounds of the drafter's proposals alone: a step that ran nothing
         // else and looked nothing up.
-        if (planned && !speculative.empty() && alone.empty() && batch.empty() && deferred.empty()) {
+        if (timed && planned && !speculative.empty() && alone.empty() && batch.empty() &&
+            deferred.empty()) {
             std::size_t rows = proposals.size();
             for (const auto& proposal : proposals) { rows += proposal.size(); }
             shared_plan.observe(proposals.size(), drafting.size(), window, draft_seconds,
                                 static_cast<std::uint32_t>(rows), step_seconds - draft_seconds);
         }
-        if (mtp_controller && !planned && !drafting.empty() && alone.empty() && batch.empty() &&
-            deferred.empty() &&
+        if (timed && mtp_controller && !planned && !drafting.empty() && alone.empty() &&
+            batch.empty() && deferred.empty() &&
             std::equal(model_prefix.begin(), model_prefix.end(), proposals.begin(),
                        [](auto prefix, const auto& row) { return prefix == row.size(); })) {
             mtp_controller->observe_execution(static_cast<std::uint32_t>(speculative.size()), window,
                                               step_seconds);
         }
-        if (batch_gated) {
+        if (timed && batch_gated) {
             std::size_t tokens = 0;
             for (const auto& [request, before] : gated_from) {
                 tokens += request->generated.size() > before ? request->generated.size() - before : 0;
@@ -4033,6 +4253,10 @@ SequenceCore<Instance>::SequenceCore(Instance& instance, DeviceContext& device,
     if (options.max_concurrency == 0 || options.pending_timeout_ms == 0) {
         throw std::invalid_argument("Engine core bounds are invalid");
     }
+    if (impl_->interleave_prompts) {
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                           "long prompts pause between layers for other requests");
+    }
 }
 
 template<class Instance>
@@ -4173,6 +4397,9 @@ SequenceCore<Instance>::make_request(GroupMember& member, std::optional<std::uin
         request->reusable   = options.execution.allow_prefix_reuse && identity.reusable &&
                               !request->scores_prompt;
         request->disposable = data.tap_hints.disposable;
+        if (request->reusable && !request->disposable && !options.execution.branches) {
+            request->session_key = data.context_cache.live_session();
+        }
         request->lora_scales = data.lora_scales;
         request->lora_key    = data.lora_key;
         request->identity    = data.lora_key;
@@ -4226,7 +4453,7 @@ SequenceCore<Instance>::make_request(GroupMember& member, std::optional<std::uin
                                      evidence, SharedCandidateEvidence::DefaultAutomatic));
             const std::uint32_t frontier = opportunity.frontier;
             if (opportunity.kind == PromptCacheMarkerKind::SharedStablePrefix && structural &&
-                frontier > 0 && frontier < request->anchor_at && impl_->image_pays(frontier)) {
+                frontier > 0 && frontier < request->anchor_at) {
                 request->shared_at.push_back(frontier);
             }
         }
@@ -4238,9 +4465,10 @@ SequenceCore<Instance>::make_request(GroupMember& member, std::optional<std::uin
         // long system message, a checkpoint and a prompt step more). The moved anchor is a kept
         // state like the shared ones.
         request->closed_at          = closed_at;
-        request->message_checkpoint = MessageCheckpoint::at(
-            data.tap_hints.hints, closed_at, Impl::kept_states(*request), request->media);
-        impl_->place_checkpoint(*request, 0);
+        if (impl_->store.automatic_message_checkpoint()) {
+            request->message_checkpoint = MessageCheckpoint::at(
+                data.tap_hints.hints, closed_at, Impl::kept_states(*request), request->media);
+        }
     }
     request->prompt_summary  = prompt_summary;
     request->prepare_seconds = prepare_seconds;

@@ -734,7 +734,8 @@ router, the shared expert, the drafters and Vision, as one device does (Inkling 
 its depth mixes and controllers; it has no shared expert, and its pairs' expert scales travel with
 the weights). It also runs the head, except that Gemma 4, Flint, DeepSeek-V4.1-Flash and Inkling 2
 divide the rows of a GGUF head over the ranks for calls of up to eight tokens where every other card
-has room for its rows (`models::DividedHead`). Inkling 2's decode text over two RTX 3090s equals one card's byte for byte, and its
+has room for its rows (`models::DividedHead`), and that Mistral 5 Nano divides the rows of its largest
+matrices ([below](#mistral-5s-divided-rows)). Inkling 2's decode text over two RTX 3090s equals one card's byte for byte, and its
 DSpark rounds draft there by default ([measurements](https://iamwavecut.github.io/ninfer-all/docs/inkling-results.html#measurements)).
 
 - **A MoE call** (`ExpertParallelExchange`, `core/expert_parallel.h`). Rank 0 routes the call, then
@@ -755,8 +756,13 @@ DSpark rounds draft there by default ([measurements](https://iamwavecut.github.i
   Hy4-Flash's graphs receive the replies on rank 0's stream too. The
   exchange is a pair of StageLinks
   per peer (pinned host memory between cards, a copy inside the card between two ranks of one),
-  legal eagerly and inside the decode graphs, whose capture the peers' streams join. Two or more
-  ranks on other cards than rank 0's read one pinned copy of the input (`share_expert_input`); the
+  legal eagerly and inside the decode graphs, whose capture the peers' streams join. Inside a graph
+  whose ranks each have a card, an input or a reply of up to 64 KiB (256 KiB between cards with
+  peer access) goes without copies or fences instead: each four bytes travel in one 8-byte store beside the call's epoch, into the other card's
+  memory where the sender reaches it, else into mapped host memory, and the receiver polls them
+  (`WordLink`, `core/word_link.h`). A peer's stream then joins the capture at its first call and
+  leaves it at the end (`join_at_capture_end`, `core/decode_graph.h`). Two or more ranks on other
+  cards than rank 0's read one pinned copy of an input that is copied (`share_expert_input`); the
   replies keep their links. The pinned buffers come from the socket of rank 0's card
   (`GpuSocketScope`), also where the cards sit on different sockets and the threads stay free.
 - **Numerics.** Each pair's contribution is computed and rounded exactly as on one device and integer
@@ -807,6 +813,29 @@ DSpark rounds draft there by default ([measurements](https://iamwavecut.github.i
   a row depends only on its pair, so every call equals one device's bit for bit at any width. Rank 0
   keeps at least the first expert; a split that leaves it none is refused.
 
+#### Mistral 5's divided rows
+
+With `--tensor-parallel` the ranks also divide the rows of Mistral 5's largest matrices: the output
+head, the draft head in ggml blocks, and the query, key, value and gate projections of each gated
+delta product layer, and an MLP matrix of 48 MiB or more. Every other rank holds a range of each
+matrix's rows, sized by its copy bandwidth, beside the whole matrix on rank 0. In a call of up to 16
+tokens that a decode graph records rank 0 sends the product's input, multiplies its own rows
+meanwhile, and puts the rows that come back into the product's places (`Core::divided`,
+`kernels::place`). Each output row is a product of its own, whichever rows the kernel runs beside
+it, so the result is one device's bit for bit; nothing is summed across devices. A wider call
+multiplies on rank 0, and so does a call without a graph (three or more requests, or two of unequal
+widths): there the exchange is copies between launches, and dividing took 2 to 7% from the speed of
+two to sixteen requests. Matrices read together that hold less than 48 MiB stay whole, because their
+exchange takes longer than the reads it saves. The rows need room: with less than their size and 1
+GiB free on another rank, every matrix stays whole. They take their memory before the experts'
+caches are sized. A range of a matrix in ggml blocks is whole tiles of 128 rows: past eight tokens
+another row count takes another kernel, whose products round differently.
+
+Another rank runs its rows on the stream of its experts, one chain of calls in one order. With experts
+on the devices, rank 0's experts run on a side stream beside the layer's mixer, and that stream sends
+their input before the mixer's rows wait for a reply (`Core::forked_send`). Two chains that poll on one
+device could otherwise share a work queue and keep each other waiting.
+
 Measured on 2x RTX 3090 (Vast, PCIe 4.0 x16, no peer access, so the mapped host transport;
 2026-10-26; `scripts/pods/serve_ab.py`, greedy, four short prompts of 256 tokens and a prompt of
 about 7,000 tokens, one pass per configuration). Every MoE call crosses the bus twice, so on this
@@ -846,6 +875,25 @@ pair the exchange costs more decode time than the divided experts save:
   drafts. Fewer experts on rank 0, which also runs the attention and the dense MLP, did not pay:
   with 35% to 45% of them Gemma 4 decoded 0.1% to 1.1% slower than with half and Flint 0.3% to
   1.6% slower, so the shares stay those of the cards' bandwidth and room.
+- **Words in place of copies** (2x RTX A5000, 230 W, Vast, PCIe 4.0 x16, peer access, 2027-01-02, a
+  CUDA 13.4 build). One call of a captured graph, an input there and a reply back, in microseconds;
+  a start with the words kept in host memory stands for cards that do not reach each other:
+
+  | Input, reply | Copies | Words into the other card | Words through host memory |
+  |---|---:|---:|---:|
+  | 2 KiB, 2 KiB | 15.4 | 5.9 | 7.9 |
+  | 2 KiB, 64 KiB | 35.1 | 10.4 | 14.2 |
+  | 2 KiB, 256 KiB | 48.5 | 28.6 | 32.4 |
+  | 2 KiB, 512 KiB | 60.8 | 53.2 | 56.8 |
+  | 32 KiB, 32 KiB | 33.7 | 10.1 | 23.9 |
+  | 64 KiB, 64 KiB | 38.8 | 15.2 | 42.7 |
+  | 256 KiB, 256 KiB | 73.6 | 51.9 | 157.3 |
+  | 512 KiB, 512 KiB | 98.1 | 101.0 | 303.5 |
+
+  Gemma 4 26B-A4B QAT, six greedy answers of 400 tokens, two runs with its MTP drafts and one
+  without: 284.5-285.0 tok/s against 270.0-271.6 with copies (+5%) and 196.9 against 173.8 (+13%),
+  with the same answers. Mistral 5 Nano with experts in RAM gains 2.6% and 4.5% from the words alone
+  and 23-25% and 30% with its [divided rows](#mistral-5s-divided-rows).
 - **Hot placement** (2x RTX 5060 Ti 16 GB, Vast, PCIe 4.0 x8, 180 W, no peer access,
   2026-11-30, a CUDA 13.4.3 build; `serve_ab.py`, `--max-concurrency 1 --spec none`, greedy, 256
   tokens after a short code prompt, a short prose prompt and a document of 10,855 tokens, 10,595 for

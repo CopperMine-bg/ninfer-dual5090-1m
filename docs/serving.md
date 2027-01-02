@@ -1,10 +1,6 @@
 # HTTP serving
 
-With pipeline stages and multiple slots, the shared sequence engine keeps the last slot
-available when every other slot is processing a prompt with more than four prefill chunks
-remaining. A short prompt or a continuation with a reusable prefix can use that slot. A
-long prompt becomes eligible again as soon as another lane finishes prefill or has no
-more than four chunks remaining. The configured slot count and context limits stay the same.
+You can configure and start the local server from the [desktop launcher](https://iamwavecut.github.io/ninfer-all/docs/desktop.html).
 
 Start `ninfer-serve` with a [launch recipe](https://iamwavecut.github.io/ninfer-all/docs/recipes.html) for your model.
 The default address is `http://127.0.0.1:8080`. [Check readiness](https://iamwavecut.github.io/ninfer-all/docs/server-endpoints.html#startup-readiness) before sending a request.
@@ -17,6 +13,8 @@ ninfer-serve --config configs/bonsai2.5-27b-mtp.ini
 
 [Send a first request](https://iamwavecut.github.io/ninfer-all/#quick-start) · [Troubleshoot startup](https://iamwavecut.github.io/ninfer-all/docs/troubleshooting.html)
 
+By default, the server [checks each GPU](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html#startup-measurements) and measures missing kernel choices for the model before it accepts requests. Use `--device-profile calibrate` for a full calibration or `--device-profile off` to keep the compiled routes.
+
 ## Interfaces and server settings
 
 | Reference | Use this page to |
@@ -26,7 +24,7 @@ ninfer-serve --config configs/bonsai2.5-27b-mtp.ini
 | [Structured output](https://iamwavecut.github.io/ninfer-all/docs/structured-output.html) | Constrain JSON, match a schema or exclude words and scripts. |
 | [Server endpoints](https://iamwavecut.github.io/ninfer-all/docs/server-endpoints.html) | Check readiness, inspect slots, monitor usage or suspend a model. |
 | [OpenAI Chat Completions API](https://iamwavecut.github.io/ninfer-all/docs/chat-completions.html) | Send messages, use tools and control reasoning or token probabilities. |
-| [Images and video](https://iamwavecut.github.io/ninfer-all/docs/media.html) | Submit media, allow remote URLs and control image reuse. |
+| [Images, video and sound](https://iamwavecut.github.io/ninfer-all/docs/media.html) | Submit media, transcribe recordings, allow remote URLs and control image reuse. |
 | [Text completion and reranking](https://iamwavecut.github.io/ninfer-all/docs/completion.html) | Send a raw prompt, count tokens or rank documents. |
 | [Typed decision API](https://iamwavecut.github.io/ninfer-all/docs/decisions.html) | Read probabilities for up to 255 choices per question, rotate and calibrate choices and limit the share that starts a reasoning pass. |
 | [OpenAI Responses API](https://iamwavecut.github.io/ninfer-all/docs/responses.html) | Create a response, stream events and continue a conversation. |
@@ -72,19 +70,17 @@ With `C=2` and two extra Device checkpoint slots, the process owns two active St
 plus a global pool of two Device-resident checkpoints. Eight pinned Host State slots and 8 GiB of
 pinned Host KV retain inactive continuations under Device pressure. Active request capacity is two.
 
-`--host-state-slots` and `--host-kv-mib` are independent allocations, so their sum — not
-`--host-kv-mib` alone — is the Host RAM the process pins: a Host StateImage costs one
+In this catalog example, add the two allocations to get the total pinned RAM. A Host StateImage costs one
 `memory.host_state_image_bytes` regardless of the prefix depth it resumes. `--host-cache-mib N`
 replaces both with a single ceiling: the engine sizes the Host state pool from the checkpoint
 inventory the capture path creates, `(2 + max-long-anchors-per-continuation) * private
-continuations + shared prefixes` images, then, with `--auto-long-anchors` and a nonzero anchor
+continuations + shared prefixes` images, then, with a nonzero anchor
 count, spends the remaining state headroom under the half-budget cap on **more long anchors per
 continuation** — up to the count whose re-prefill gap still outweighs one StateImage — re-sizes the
 pool for the grown count, gives Host KV the remaining bytes, and refuses to start if that state
 footprint would exceed half the budget. A budget therefore never lowers the configured anchor
 count, and the count it resolves is the one the frontend grid, the ResourceManager and the Program
-all use; without automatic anchoring only client markers and the engine's endpoint and branch
-anchors create anchors, so the count stays as configured. Both unit costs and the derived split are reported in the `server_start` memory
+all use. Both unit costs and the derived split are reported in the `server_start` memory
 ledger.
 
 Other artifacts use the same command shape with their own path. For 35B-A3B DFlash, replace the MTP

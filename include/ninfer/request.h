@@ -50,6 +50,8 @@ struct ModelSamplingDefaults {
     // Applies from the token after a thinking request closes its reasoning block, when the
     // request or the server asks for post-thinking sampling.
     SamplingPreset post_thinking;
+    // Whether the chat template opens a reasoning block when nothing names a mode.
+    bool thinks_by_default = true;
 
     [[nodiscard]] constexpr const SamplingPreset& for_mode(SamplingMode mode) const noexcept {
         return mode == SamplingMode::Thinking ? thinking : non_thinking;
@@ -281,6 +283,7 @@ struct RequestOptions {
 enum class MediaKind : std::uint8_t {
     Image,
     Video,
+    Audio,
 };
 
 enum class ImageResizePolicy : std::uint8_t {
@@ -304,6 +307,8 @@ struct OwnedMedia {
     std::string source_name;
     ImageResizePolicy image_resize_policy = ImageResizePolicy::Downsize;
     ImageDetail image_detail              = ImageDetail::Auto;
+    // A video's sound track goes into the prompt behind its frames, where the Engine reads sound.
+    bool use_audio_in_video = true;
 };
 
 struct ToolCall {
@@ -453,6 +458,13 @@ struct LoraScale {
     float scale      = 0.0F;
 };
 
+// Which tools' arguments a strict grammar holds to their schema.
+enum class StrictTools : std::uint8_t {
+    Declared, // those whose definition says `strict: true`
+    Unset,    // and those whose definition does not say
+    All,      // and those that say `strict: false`
+};
+
 struct PromptOptions {
     PromptContinuationMode continuation = PromptContinuationMode::NewAssistantTurn;
     std::optional<bool> enable_thinking;
@@ -464,6 +476,10 @@ struct PromptOptions {
     // OpenAI-shaped function definitions in declaration order. `function.strict` configures the
     // output contract and is not rendered into the prompt.
     std::vector<std::string> tool_jsons;
+    // Beyond Declared, a definition that does not say `strict: true` is strict where its schema has
+    // a grammar and the model's call markup can hold one. An open value of its schema (an object
+    // without properties, an array without items) stays open.
+    StrictTools strict_tools = StrictTools::Declared;
     // Function the caller selected. Its call opener is appended to the generation prompt, so the
     // answer can only continue inside that call. Requires a new assistant turn with thinking off.
     std::string forced_tool_name;
@@ -634,7 +650,8 @@ struct PromptPreparationStats {
     std::size_t media_items              = 0;
     std::size_t media_bytes              = 0;
     std::uint64_t raw_patches            = 0;
-    std::uint64_t vision_tokens          = 0;
+    std::uint64_t vision_tokens          = 0; // media tokens, the sounds' included
+    std::uint64_t audio_tokens           = 0; // the sounds' share of them
     std::size_t patch_bytes              = 0;
     std::size_t media_cache_hits         = 0;
     std::size_t media_cache_misses       = 0;

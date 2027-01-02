@@ -9,6 +9,8 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 namespace ninfer {
 
@@ -56,6 +58,35 @@ struct SharedVideoMemory {
     }
     return adapters.empty() || budget <= used ? 0 : (budget - used) / adapters.size();
 }
+
+// Keeps a block of ordinary host pages in physical memory while it lives, so they are never paged
+// out: on Linux under RLIMIT_MEMLOCK, raised to its hard limit; on Windows within a process working
+// set whose minimum rises by the block's size. Windows holds physical memory back for that minimum
+// whether pages use it or not, so the minimum falls again with the lock: a model that a router
+// unloaded would otherwise keep its locked block's memory from every later pin (#1722).
+// The owner frees the pages before the lock goes, which unlocks them.
+class HostMemoryLock {
+public:
+    HostMemoryLock() = default;
+    // locked() is false where the host refuses, and error() says why; the pages stay usable.
+    HostMemoryLock(void* data, std::size_t bytes) noexcept;
+    ~HostMemoryLock();
+    HostMemoryLock(HostMemoryLock&& other) noexcept
+        : bytes_(std::exchange(other.bytes_, 0)), error_(other.error_) {}
+    HostMemoryLock& operator=(HostMemoryLock&& other) noexcept {
+        std::swap(bytes_, other.bytes_);
+        std::swap(error_, other.error_);
+        return *this;
+    }
+
+    [[nodiscard]] bool locked() const noexcept { return bytes_ != 0; }
+    // The system's code for a refusal: errno, or GetLastError() on Windows.
+    [[nodiscard]] unsigned long error() const noexcept { return error_; }
+
+private:
+    std::size_t bytes_   = 0;
+    unsigned long error_ = 0;
+};
 
 struct DeviceContext;
 
@@ -109,6 +140,10 @@ budgeted_free_bytes(std::uint64_t cuda_free, const std::optional<LocalVideoMemor
         cuda_free + held, LocalVideoMemory{local->usage_bytes - std::min(local->usage_bytes, held),
                                            local->budget_bytes});
 }
+
+// Each rank's free device memory now, shared evenly by the ranks one card holds: CUDA's figure, or
+// under WDDM what this process has left of the card's local budget where that is less.
+[[nodiscard]] std::vector<std::uint64_t> rank_free_bytes(const DeviceContext& context);
 
 // The tightest memory limit (not the remainder) any cgroup level above the process sets.
 [[nodiscard]] std::optional<std::uint64_t>

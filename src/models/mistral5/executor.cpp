@@ -31,6 +31,8 @@
 #include "ninfer/ops/kv_cache_seal.h"
 #include "ninfer/ops/linear.h"
 #include "ninfer/ops/softmax_attention.h"
+#include "ops/common/bf16_lt.h"
+#include "ops/common/cublas_call.h"
 #include "ops/common/device_route_lookup.h"
 #include "ops/common/device_tier.h"
 #include "ops/linear/gguf/ggml_bridge.h"
@@ -48,6 +50,7 @@
 #include <stdexcept>
 #include <string_view>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
 #include <variant>
 
@@ -68,7 +71,10 @@ void check_blas(cublasStatus_t status) {
 struct Blas {
     cublasHandle_t handle{};
 
-    Blas() { check_blas(cublasCreate(&handle)); }
+    Blas() {
+        check_blas(cublasCreate(&handle));
+        check_blas(cublasSetMathMode(handle, ops::detail::kFullSums));
+    }
 
     Blas(Blas&& other) noexcept : handle(std::exchange(other.handle, nullptr)) {}
 
@@ -266,8 +272,7 @@ struct Core : Products {
     static constexpr std::size_t kGraphReserve  = std::size_t(320) << 20;
     static constexpr std::size_t kKernelReserve = std::size_t(256) << 20;
     [[nodiscard]] std::size_t launch_reserve() const {
-        return pipeline_launch_reserve(options.cuda_graphs ? kGraphReserve : kKernelReserve,
-                                       pipeline);
+        return options.cuda_graphs ? kGraphReserve : kKernelReserve;
     }
     std::uint64_t kv_fixed = 0; // the bytes that do not grow
     std::atomic<std::uint64_t> kv_backed{0};
@@ -305,6 +310,7 @@ struct Core : Products {
     int index_rows = 0;
     std::unique_ptr<CpuExperts> cpu_experts; // outlives `delivery`, whose service calls it
     std::unique_ptr<ExpertDelivery> delivery;
+    bool replay_needs_driver = false;
     // Expert parallelism: device r serves experts [ranges[r].first, ranges[r].second) of every MoE
     // layer, from a delivery and cache of its own or, with the experts on the devices, from its
     // piece of the banks (Model::pieces). Rank 0 routes a call, sends its latent inputs and routes
@@ -322,6 +328,10 @@ struct Core : Products {
         // cache (lend_peers(), give_back_peers()), `lent` while it runs.
         bool elastic = false; // its expert cache gives memory back (peer_elastic())
         GrowableRegion lent;
+        // The call whose input it has, until peer_experts() takes it.
+        ExpertDelivery::Call call;
+        const std::byte* input = nullptr;
+        std::size_t slot       = 0;
         int* lent_local       = nullptr;
         B* lent_intermediate  = nullptr;
         void* lent_workspace  = nullptr;
@@ -348,6 +358,26 @@ struct Core : Products {
     };
 
     std::vector<Holder> holders; // by rank, empty where the first device holds every matrix
+
+    // Divided rows: each other device holds a range of the rows of the largest matrices and
+    // multiplies it in a call of up to projection_tokens tokens, while the first device multiplies
+    // its own range (divided()). A row is one product on any device, so a call keeps its bits. The
+    // first device also keeps the whole matrices, for wider calls.
+    struct Division {
+        std::vector<int> ends;      // by rank, a range's end
+        std::vector<Matrix> pieces; // by rank, the first a view of the whole matrix
+        std::vector<ninfer::Weight> blocks; // what pieces[r].blocks names
+        std::vector<DeviceBuffer> storage;
+
+        [[nodiscard]] int first(std::size_t r) const { return r ? ends[r - 1] : 0; }
+        [[nodiscard]] int rows(std::size_t r) const { return ends[r] - first(r); }
+    };
+
+    std::unordered_map<const void*, Division> divisions; // by Matrix::data
+    std::unique_ptr<ExpertParallelExchange> rows_exchange;
+    std::vector<std::optional<Products>> rows_products; // by rank, without the first
+    DeviceBuffer own_rows; // the first device's range of matrices in ggml blocks, before place()
+    Matrix draft_head;     // the artifact's draft head in ggml blocks
     DeviceBuffer place;       // a hot placement's position of every expert of every MoE layer
     // Per-slot and ordered pair graphs, adapted from Kim OpenSourcer's E2 and B2
     // (2026 Nano graph recipe contributors, #1170). Bound graph storage independently
@@ -390,7 +420,7 @@ struct Core : Products {
             if (!event) { CUDA_CHECK(cudaEventCreateWithFlags(&event, cudaEventDisableTiming)); }
         }
         ~Mark() { (void)cudaEventDestroy(event); }
-    } forked, joined;
+    } forked, sent, joined;
 
     ExpertDelivery::Call call; // of the MoE layer that runs
     DeviceBuffer draft_ids, draft_probs, draft_state, image_input;
@@ -433,6 +463,38 @@ struct Core : Products {
     bool borrows                               = false;
     float* span_rows                           = nullptr;
     B* prompt_scratch                          = nullptr;
+    // A paused call's tokens, uploaded once more before its head: the work between its layers
+    // overwrote them.
+    const Tokens* restore_tokens = nullptr;
+    // Between the layers of a prompt call (Executor::Between): `lends` while a call that is to be
+    // interrupted runs, which then borrows its memory whatever its width; `pause` what run()
+    // leaves to call after a layer, at the pace of the device.
+    const Executor::Between* lends = nullptr;
+    // A step over two pipeline stages that may end at a chunk (Executor::forward_while): `late` marks
+    // where the first stage enters the last quarter of a chunk's layers.
+    const Executor::GoesOn* goes_on = nullptr;
+    struct StageMark {
+        cudaEvent_t event{};
+        ~StageMark() {
+            if (event) { cudaEventDestroy(event); }
+        }
+        cudaEvent_t get() {
+            if (!event) {
+                CUDA_CHECK(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
+            }
+            return event;
+        }
+    } late;
+
+    // Whether that step goes on with its next chunk, asked once the first stage is nearly through
+    // the chunk before it.
+    [[nodiscard]] bool next_chunk() {
+        if (!goes_on) { return true; }
+        CUDA_CHECK(ninfer::wait_for_event(late.get()));
+        return (*goes_on)();
+    }
+    const std::function<void(double)>* pause = nullptr;
+    LayerPace pace;
     // One verification is live until commit. Its sequences use disjoint ranges, in input
     // order, for all but their last states (which are already in recurrence).
     DeviceBuffer verification_trail;
@@ -628,6 +690,7 @@ struct Core : Products {
                 std::make_shared<const Lora>(pipeline_view(*options.lora, global_model, rank));
         }
         forked.create();
+        sent.create();
         joined.create();
         sealed_kv    = options.kv_form == KvForm::Index;
         context_rows = options.max_context;
@@ -828,7 +891,16 @@ struct Core : Products {
         if (model.banks.empty() && n >= 64) { // fork_experts() needs room in `scratch`
             CUDA_CHECK(cudaStreamCreateWithFlags(&side.stream, cudaStreamNonBlocking));
         }
-        if (!global_model.blocks.empty()) {
+        if (device.size() > 1 && global_model.stages.stages() == 1 && model.mtp && model.mtp->head &&
+            model.mtp->head->layout == QuantLayout::GgufBlocks) {
+            const ninfer::Weight& head = *model.mtp->head;
+            const auto shape           = gguf_block_shape(head.qtype);
+            draft_head.data            = head.qdata;
+            draft_head.values          = std::int64_t(vocab) * hidden;
+            draft_head.blocks          = &head;
+            draft_head.row_bytes       = std::int64_t(hidden) / shape.elements * shape.bytes;
+        }
+        if (!global_model.blocks.empty() || draft_head) {
             const std::size_t space = block_workspace(std::numeric_limits<int>::max());
             block_space             = std::make_unique<WorkspaceArena>(space);
             memory.workspace_bytes += space;
@@ -877,13 +949,20 @@ struct Core : Products {
         }
         if (options.expert_parallel) {
             make_holders();
+            if (options.cuda_graphs) { divide_rows(); }
             plan_ranges();
         }
         if (!model.banks.empty()) { list_stq_banks(); }
         // Two cards exchange a prompt a chunk at a time (run_overlapped()), so their spans borrow
         // nothing from the expert cache.
-        span_tokens = pipeline ? n : plan_span();
-        borrows     = !pipeline && growing && (span_tokens > n || kept_tokens < n);
+        span_tokens = pipeline ? n : plan_span(options.interleave_prompts);
+        if (options.interleave_prompts && !options.pauses_may_narrow &&
+            plan_span(false) > span_tokens) {
+            throw DeviceMemoryExhausted("Mistral 5: the memory for the pauses of a prompt step "
+                                        "would narrow it");
+        }
+        borrows     = !pipeline && growing &&
+                  (span_tokens > n || kept_tokens < n || options.interleave_prompts);
         if (pipeline) { reserve(stage_input, span_tokens * span_row); }
         if (model.coded) {
             const std::int64_t band =
@@ -906,6 +985,9 @@ struct Core : Products {
                 if (!holders.empty() && holders[r].products) {
                     holders[r].products->use_stream(peer.stream);
                 }
+                // One stream a device: two would each poll for an input, and a poll that holds the
+                // queue they may share keeps the other's work behind it.
+                if (rows_exchange) { rows_products[r]->stream = peer.stream; }
                 // Beside an elastic cache, kept_tokens' pairs; a wider chunk borrows its own.
                 peer.elastic           = peer_elastic(r);
                 const std::size_t kept = peer.elastic ? std::size_t(kept_tokens) : n;
@@ -929,9 +1011,12 @@ struct Core : Products {
             // One transfer bank stays whatever the rows need (ExpertDelivery::make_room).
             const std::uint64_t bank = transfer_slot() * held;
             const auto borrowing     = [&](std::uint32_t tokens) -> std::uint64_t {
-                return borrowed_bytes(tokens) + 2 * bank;
+                return borrowed_bytes(tokens, options.interleave_prompts) + 2 * bank;
             };
-            const std::uint64_t lent = growing && kept_tokens < n ? borrowing(std::uint32_t(n)) : 0;
+            const std::uint64_t lent =
+                growing && (kept_tokens < n || options.interleave_prompts)
+                    ? borrowing(std::uint32_t(n))
+                    : 0;
             // Contexts that share their room leave that of a two-chunk span where one fits whole.
             const std::uint64_t context = context_bytes(options.max_context);
             const std::uint64_t pair =
@@ -980,11 +1065,15 @@ struct Core : Products {
                                                    memory.workspace_bytes);
             transport.elastic = growing;
             transport.disk          = options.disk;
+            transport.map           = options.expert_map;
             transport.device_waits  = options.cuda_graphs;
             // A graph that also takes rows to the matrices another device holds must not wait for
             // copies of the copy engine: over two RTX 4090 a decode round of Nano's after a prompt
             // of 57,000 tokens once waited for them forever.
-            transport.copy_kernel = copy_kernel_default(options.cuda_graphs, !holders.empty());
+            transport.copy_kernel = copy_kernel_default(
+                options.cuda_graphs, constrained_expert_copies(device.rank(rank).compute_capability()),
+                !holders.empty() || rows_exchange);
+            replay_needs_driver   = !*transport.copy_kernel;
             const float dma_share   = options.expert_dma_share.value_or(0.F);
             if (!(dma_share >= 0 && dma_share <= 1) || options.expert_cpu_threads > 256) {
                 throw std::invalid_argument(
@@ -1037,7 +1126,8 @@ struct Core : Products {
                 // here, and the cache gives memory back only to a prompt chunk's pair buffers.
                 peer.elastic         = peers[r].elastic;
                 peer.keep_free_bytes = launch_reserve();
-                peer.residents             = expert_residents(m.storage_stats().device_bytes(r));
+                peer.residents =
+                    expert_residents(m.storage_stats().device_bytes(r) + divided_bytes(r));
                 // The delivery serves the calls on the rank's own stream.
                 RankContext rank   = device.rank(r);
                 rank.stream        = peers[r].stream;
@@ -1081,8 +1171,13 @@ struct Core : Products {
             peer.intermediate = {};
             peer.workspace    = {};
             if (!holders.empty()) { holders[r] = {}; }
+            if (rows_exchange) {
+                for (auto& [data, division] : divisions) { division.storage[r] = {}; }
+                rows_products[r].reset();
+            }
             (void)cudaStreamDestroy(peer.stream);
         }
+        rows_exchange.reset();
         exchange.reset();
     }
 
@@ -1231,6 +1326,27 @@ struct Core : Products {
         count_backed();
     }
 
+    // The KV granules back(s, end) would map, counted without mapping anything.
+    std::size_t back_bytes(std::uint32_t slot, std::uint32_t end) const {
+        const Sequence& s = sequences.at(slot);
+        if (pages || !growing) { return 0; }
+        if (end > options.max_context) { return SIZE_MAX; }
+        const auto positions =
+            std::min<std::uint32_t>(options.max_context, (end + 255) / 256 * 256);
+        if (positions <= s.kv.backed) { return 0; }
+        std::size_t need = 0;
+        for (int i = 0; i < model.attention; ++i) {
+            layer_rows(i, positions, [&](std::size_t at, std::size_t bytes) {
+                need += s.kv.region.unmapped_bytes(at, bytes);
+            });
+        }
+        return need;
+    }
+
+    // Whether the device has room now for `bytes` of attention caches beside any memory a call
+    // may hold borrowed, keeping the launch reserve free.
+    bool can_map(std::size_t bytes) const { return loan_fits(bytes, launch_reserve()); }
+
     // A reset sequence's rows go back to the device, and the expert cache takes what is free beyond
     // its headroom.
     void release(Sequence& s) {
@@ -1260,7 +1376,7 @@ struct Core : Products {
         image_floors.lower(slot, 0);
         sequence.held_at.reset();
         sequence.hold_wanted.reset();
-        CUDA_CHECK(cudaMemsetAsync(sequence.recurrence.p, 0, sequence.recurrence.bytes, stream));
+        clear_state(sequence.recurrence.p, sequence.recurrence.bytes, stream);
         if (next) { next->reset_sequence(slot, keep_pages); }
     }
 
@@ -1417,8 +1533,10 @@ struct Core : Products {
         models::WeightSpans spans;
         for (const Rows& m : matrices) {
             if (m.weights.rank) { continue; }
-            spans.add(m.weights.data, kernels::matrix_bytes(m.weights, m.rows, m.cols));
-            if (m.weights.scales) { spans.add(m.weights.scales, std::int64_t(m.rows) * m.cols / 32); }
+            const Division* division = divided_by(m.weights);
+            const int rows           = division ? division->rows(0) : m.rows;
+            spans.add(m.weights.data, kernels::matrix_bytes(m.weights, rows, m.cols));
+            if (m.weights.scales) { spans.add(m.weights.scales, std::int64_t(rows) * m.cols / 32); }
         }
         ahead->launch(spans, stream);
     }
@@ -1427,7 +1545,7 @@ struct Core : Products {
 
     // The most chunks (kSpanChunks, 4 or 2, within the context) whose residual rows fit the device
     // beside two whole-layer banks and save more copies than they cost (core/prompt_span.h).
-    std::uint32_t plan_span() const {
+    std::uint32_t plan_span(bool pauses) const {
         const std::uint32_t chunk = options.prefill_chunk;
         if (chunk < 64) { return chunk; }
         if (model.banks.empty()) { return coded_span(); }
@@ -1436,7 +1554,8 @@ struct Core : Products {
         CUDA_CHECK(cudaMemGetInfo(&free, &total));
         // A wide chunk borrows its workspace with its rows (borrowed_bytes()).
         const std::uint64_t borrowed =
-            growing ? borrowed_bytes(chunk) + kKvHeadroom : chunk * std::uint64_t(span_row);
+            growing ? borrowed_bytes(chunk, pauses) + kKvHeadroom
+                    : chunk * std::uint64_t(span_row);
         const std::uint64_t fixed = launch_reserve() + borrowed + 2 * transfer_slot() * held +
                                     options.expert_cache_bytes.value_or(0);
         if (free <= fixed) { return chunk; }
@@ -1462,9 +1581,10 @@ struct Core : Products {
 
     // What a prompt call of `n` tokens borrows: its residual rows and, for a chunk wider than
     // kept_tokens, the chunk's workspace after them.
-    std::size_t borrowed_bytes(std::uint32_t n) const {
+    std::size_t borrowed_bytes(std::uint32_t n, bool with_scratch = false) const {
         const std::uint32_t chunk = std::min(n, options.prefill_chunk);
-        return std::size_t(n) * span_row + (chunk > kept_tokens ? scratch_bytes(chunk) : 0);
+        return std::size_t(n) * span_row +
+               (chunk > kept_tokens || lends || with_scratch ? scratch_bytes(chunk) : 0);
     }
 
     // A prompt call's borrowed memory, the first device's and every other device's, given back
@@ -1475,8 +1595,10 @@ struct Core : Products {
         Core& core;
         GrowableRegion& borrowed;
         ~Loan() {
+            core.pause          = nullptr;
             core.span_rows      = nullptr;
             core.prompt_scratch = nullptr;
+            core.restore_tokens = nullptr;
             try {
                 core.give_back(borrowed);
             } catch (...) {} // a failed wait, under the error that ends the call
@@ -1690,7 +1812,8 @@ struct Core : Products {
     }
 
     std::size_t block_workspace(int tokens, int rank = 0) const {
-        std::size_t most = block_bytes(std::array{&model.head}, tokens, rank);
+        std::size_t most = std::max(block_bytes(std::array{&model.head}, tokens, rank),
+                                    block_bytes(std::array{&draft_head}, tokens, rank));
         const auto layer = [&](const Layer& l) {
             most =
                 std::max(most, block_bytes(std::array{&l.q, &l.k, &l.v, &l.out, &l.decay, &l.beta,
@@ -1782,6 +1905,10 @@ struct Core : Products {
         if (!tensor_cores) {
             kernels::linear_fp32(w, x, out, stride, rows, cols, n, fp32,
                                  static_cast<float*>(products32.p), blas.handle, stream);
+            return;
+        }
+        if (ops::detail::bf16_lt::try_projection(x, w, out, n, rows, cols, stride,
+                                                 fp32 ? CUDA_R_32F : CUDA_R_16BF, stream)) {
             return;
         }
         const float alpha = 1.f, beta = 0.f;
@@ -2036,7 +2163,7 @@ struct Core : Products {
             return out;
         };
         const auto run_projections = [&] {
-            linears(std::span(std::as_const(matrices)).first(count), x, hidden, n);
+            products(std::span(std::as_const(matrices)).first(count), x, hidden, n);
         };
         if (l.kind == 'M') {
             kernels::Delta d{project(l.q, gdp_q),
@@ -2133,33 +2260,18 @@ struct Core : Products {
     }
 
     // What the CPU needs of the STQ experts of rank r's delivery, by bank.
-    std::vector<CpuExperts::StqBank> cpu_stq(std::size_t r) const {
-        std::vector<CpuExperts::StqBank> out(model.stq.size());
-        // The banks of one input basis share its tables in host memory.
-        std::vector<std::pair<RpbhInput, std::shared_ptr<const ops::StqCpuBasis>>> held;
-        const auto host = [&](const RpbhInput& basis, int k) {
-            auto found = std::ranges::find(held, basis, [](const auto& b) { return b.first; });
-            if (found == held.end()) {
-                held.emplace_back(basis, std::make_shared<ops::StqCpuBasis>(basis, k));
-                found = held.end() - 1;
-            }
-            return found->second;
-        };
+    std::vector<StqCpuExperts> cpu_stq(std::size_t r) const {
+        std::vector<StqCpuExperts> out(model.stq.size());
+        StqCpuBases bases;
         const auto [first, last] = served(r);
         for (std::size_t b = 0; b < out.size(); ++b) {
             if (model.stq[b].up_basis.empty()) { continue; }
-            const RpbhInput &up = model.stq[b].up_basis[r], &down = model.stq[b].down_basis[r];
-            const auto &w1 = model.banks[b].gate_up_formats, &w2 = model.banks[b].down_formats;
-            if (!ops::stq_cpu_supported(w1.front(), latent, up) ||
-                !ops::stq_cpu_supported(w2.front(), width, down)) {
-                continue;
-            }
-            out[b].up_basis   = host(up, latent);
-            out[b].down_basis = host(down, width);
-            for (std::uint32_t e = first; e < last; ++e) {
-                out[b].up.push_back({w1[e], ops::stq_expert_factor(w1[e], latent, up)});
-                out[b].down.push_back({w2[e], ops::stq_expert_factor(w2[e], width, down)});
-            }
+            const auto own = [&](const std::vector<QType>& formats) {
+                return std::span(formats).subspan(first, last - first);
+            };
+            out[b] = bases.experts(own(model.banks[b].gate_up_formats),
+                                   own(model.banks[b].down_formats), model.stq[b].up_basis[r],
+                                   model.stq[b].down_basis[r], latent, width);
         }
         return out;
     }
@@ -2333,6 +2445,7 @@ struct Core : Products {
                                        ? std::span(&input, 1)
                                        : std::span<const ExpertDelivery::Input>());
         }
+        if (!divides_mixer(l, n) && !divides_feed_forward(l, n)) { peer_experts(l, n); }
     }
 
     // Before a graph launch (ExpertDelivery::settle).
@@ -2341,6 +2454,20 @@ struct Core : Products {
         for (auto& peer : peers) {
             if (peer.delivery) { peer.delivery->settle(); }
         }
+    }
+
+    void drain_replay() {
+        if (replay_needs_driver) { CUDA_CHECK(ninfer::wait_for_stream(stream)); }
+    }
+
+    // A replay can wait for the service to submit copies. A first kernel launch in the next
+    // piece can wait for that replay while loading a module and block the service's CUDA calls.
+    // Prompt bookkeeping and branch restores can also submit work. The last call of a decode
+    // or verification batch stays asynchronous, as do graphs that copy their own misses.
+    void replay(DecodeGraphExecutable& graph, bool more_work) {
+        settle_experts();
+        graph.launch(stream);
+        if (more_work) { drain_replay(); }
     }
 
     // kernels::expert_products of the experts that device rank r holds, or their STQ rows'.
@@ -2402,8 +2529,8 @@ struct Core : Products {
     }
 
     // Rank 0's half of a call's exchange (routed_experts() collects it): the call's latent rows
-    // and routes go to every other device, which computes the rows of its experts' pairs on its
-    // own stream and replies with them.
+    // and routes go to every other device, which asks for its missing experts and, in
+    // peer_experts(), computes the rows of its experts' pairs on its own stream and replies.
     void send_experts(const Layer& l, const B* down, const int* ids, int n) {
         const std::size_t pairs = std::size_t(n) * routes, rows = n * latent * sizeof(B);
         auto* in                = static_cast<std::byte*>(pack.p);
@@ -2412,6 +2539,10 @@ struct Core : Products {
                                    stream));
         const std::size_t bytes = input_bytes(n);
         const std::size_t slot  = exchange->send(pack.p, bytes, stream);
+        if (forking) {
+            CUDA_CHECK(cudaEventRecord(sent.event, stream));
+            forked_send = true;
+        }
         for (std::size_t r = 1; r < peers.size(); ++r) {
             RankBinding bind(device, r);
             Peer& peer  = peers[r];
@@ -2434,27 +2565,42 @@ struct Core : Products {
             // A narrow call's input reaches the CPU's share of its misses, whose rows join the
             // part before the reply (the other devices' pairs' rows there are not read).
             const ExpertDelivery::Input in{input, CpuExperts::input_bytes(latent, n)};
-            const auto c = peer.delivery->begin(l.bank, mine, std::uint32_t(pairs), peer.stream,
-                                                peer.cpu && staged(n)
-                                                    ? std::span(&in, 1)
-                                                    : std::span<const ExpertDelivery::Input>());
-            held_products(l, r, *peer.delivery, c, int(last - first), mine,
-                          reinterpret_cast<const B*>(input), peer.products(),
-                          static_cast<B*>(exchange->part(r)), peer.grouping(), n, peer.stream);
+            peer.call  = peer.delivery->begin(l.bank, mine, std::uint32_t(pairs), peer.stream,
+                                              peer.cpu && staged(n)
+                                                  ? std::span(&in, 1)
+                                                  : std::span<const ExpertDelivery::Input>());
+            peer.input = input;
+            peer.slot  = slot;
+        }
+    }
+
+    // The other devices' half, for host and disk experts. Where the layer's own products divide
+    // their rows, each device multiplies those first: the first device waits for them before it
+    // does for the experts.
+    void peer_experts(const Layer& l, int n) {
+        for (std::size_t r = 1; r < peers.size(); ++r) {
+            Peer& peer = peers[r];
+            if (!peer.input) { continue; }
+            RankBinding bind(device, r);
+            const auto& c       = peer.call;
+            const auto* const x = reinterpret_cast<const B*>(std::exchange(peer.input, nullptr));
+            auto* const rows    = static_cast<B*>(exchange->part(r));
+            held_products(l, r, *peer.delivery, c, int(ranges[r].second - ranges[r].first),
+                          peer.ids(), x, peer.products(), rows, peer.grouping(), n, peer.stream);
             if (c.cpu) {
-                kernels::take_rows<G>(c.products, static_cast<B*>(exchange->part(r)), c.cached_ids,
-                                      c.missing_ids, c.cpu, n, routes, peer.stream);
+                kernels::take_rows<G>(c.products, rows, c.cached_ids, c.missing_ids, c.cpu, n,
+                                      routes, peer.stream);
             }
-            exchange->reply(r, pairs * latent * sizeof(B), slot, peer.stream);
+            exchange->reply(r, std::size_t(n) * routes * latent * sizeof(B), peer.slot, peer.stream);
         }
     }
 
     void feed_forward(const Layer& l, const B* x, B* y, B* tmp, int n) {
         const int dim       = l.kind == '-' ? G::mlp : width;
         const auto multiply = [&](const B* in, B* middle, B* out) {
-            linear(l.up, in, middle, dim, hidden, n);
+            product(l.up, in, middle, dim, hidden, n);
             kernels::activate(middle, n * dim, stream);
-            linear(l.down, middle, out, hidden, dim, n);
+            product(l.down, middle, out, hidden, dim, n);
             return out;
         };
         if (l.up.rank) {
@@ -2473,8 +2619,273 @@ struct Core : Products {
                 return middle;
             });
         } else {
-            linear(model.head, x, out, vocab, hidden, n);
+            product(model.head, x, out, vocab, hidden, n);
         }
+    }
+
+    [[nodiscard]] const Division* divided_by(const Matrix& w) const {
+        if (divisions.empty()) { return nullptr; }
+        const auto at = divisions.find(w.data);
+        return at == divisions.end() ? nullptr : &at->second;
+    }
+
+    // Whether a call of n tokens divides the rows of `w`: one that a decode graph records, where the
+    // devices hand over words. Outside a graph the exchange is copies between launches, which take
+    // longer than the rows they save (2 to 7% of the speed of two to sixteen requests).
+    [[nodiscard]] bool divides(const Matrix& w, int n) const {
+        return n <= kernels::projection_tokens && divided_by(w) && rows_exchange->records(stream);
+    }
+
+    // linears() and linear(), the rows of divided matrices over the devices.
+    void products(std::span<const kernels::Projection> parts, const B* x, int cols, int n) {
+        const bool some = std::ranges::any_of(
+            parts, [&](const kernels::Projection& p) { return divides(p.weights, n); });
+        if (some) {
+            divided(parts, x, cols, n);
+        } else {
+            linears(parts, x, cols, n);
+        }
+    }
+
+    void product(const Matrix& w, const B* x, B* out, int rows, int cols, int n) {
+        if (divides(w, n)) {
+            const kernels::Projection one{w, out, rows, false};
+            divided(std::span(&one, 1), x, cols, n);
+        } else {
+            linear(w, x, out, rows, cols, n);
+        }
+    }
+
+    // The input goes to every other device, which multiplies its ranges of the divided matrices
+    // and sends the products back; the first device meanwhile multiplies its own ranges and the
+    // matrices of `parts` that are whole, then puts what arrived into the products' places.
+    void divided(std::span<const kernels::Projection> parts, const B* x, int cols, int n) {
+        using List              = std::array<kernels::Projection, kernels::projection_parts>;
+        const std::size_t bytes = std::size_t(n) * cols * sizeof(B);
+        const std::size_t slot  = rows_exchange->send(x, bytes, stream);
+        for (std::size_t r = 1; r < device.size(); ++r) {
+            RankBinding bind(device, r);
+            Products& theirs = *rows_products[r];
+            const auto* in =
+                static_cast<const B*>(rows_exchange->receive(r, bytes, slot, theirs.stream));
+            auto* const begin = static_cast<B*>(rows_exchange->part(r));
+            B* out            = begin;
+            List list;
+            int count = 0;
+            for (const auto& p : parts) {
+                const Division* d = divided_by(p.weights);
+                if (!d || d->rows(r) == 0) { continue; }
+                list[count++] = {d->pieces[r], out, d->rows(r), false};
+                out += std::int64_t(n) * d->rows(r);
+            }
+            {
+                struct Turn {
+                    Products &mine, &theirs;
+
+                    Turn(Products& a, Products& b) : mine(a), theirs(b) { std::swap(mine, theirs); }
+                    ~Turn() { std::swap(mine, theirs); }
+                } turn(*this, theirs);
+                linears(std::span(std::as_const(list)).first(count), in, cols, n);
+            }
+            rows_exchange->reply(r, std::size_t(out - begin) * sizeof(B), slot, theirs.stream);
+        }
+        List list;
+        int count = 0;
+        std::vector<kernels::Placement> places;
+        auto* own = static_cast<B*>(own_rows.p);
+        for (const auto& p : parts) {
+            const Division* d = divided_by(p.weights);
+            if (!d) {
+                list[count++] = p;
+                continue;
+            }
+            const int rows = d->rows(0);
+            auto* const to = static_cast<B*>(p.out);
+            if (p.weights.blocks && n > 1) { // gguf_project() leaves no space between the tokens
+                list[count++] = {d->pieces[0], own, rows, false};
+                places.push_back({own, to, rows, p.rows});
+                own += std::int64_t(n) * rows;
+            } else {
+                list[count++] = {d->pieces[0], to, rows, false, p.rows};
+            }
+        }
+        linears(std::span(std::as_const(list)).first(count), x, cols, n);
+        // The other devices compute the forked experts of this layer before these rows, so their
+        // input leaves before this stream waits: the two may share one of the device's queues.
+        if (forked_send) { CUDA_CHECK(cudaStreamWaitEvent(stream, sent.event, 0)); }
+        const auto arrived = rows_exchange->collect(stream);
+        for (std::size_t r = 1; r < device.size(); ++r) {
+            const auto* from = static_cast<const B*>(arrived[r - 1]);
+            for (const auto& p : parts) {
+                const Division* d = divided_by(p.weights);
+                if (!d || d->rows(r) == 0) { continue; }
+                places.push_back(
+                    {from, static_cast<B*>(p.out) + d->first(r), d->rows(r), p.rows});
+                from += std::int64_t(n) * d->rows(r);
+            }
+        }
+        kernels::place(places, n, stream);
+    }
+
+    // Matrices of one call below this many bytes take less time to read than their exchange.
+    static constexpr std::int64_t kDividedBytes = std::int64_t(48) << 20;
+    // What the other devices keep free beside their rows before the experts' caches take the rest.
+    static constexpr std::size_t kDividedRoom = std::size_t(1) << 30;
+    // A range's rows are whole groups of 32 or, in ggml blocks, whole tiles of the kernel that
+    // multiplies more than eight columns, as the whole matrix's are: any other count takes another
+    // kernel there, whose products round differently.
+    static constexpr std::uint64_t kDividedRows = 32, kDividedBlockRows = 128;
+
+    void divide_rows() {
+        struct Group {
+            std::vector<std::pair<const Matrix*, int>> matrices; // and its rows
+            int cols = hidden;
+        };
+        const auto stored = [](const Matrix& w, std::int64_t rows, int cols) {
+            return kernels::matrix_bytes(w, rows, cols) + (w.scales ? rows * cols / 32 : 0);
+        };
+        std::vector<Group> groups;
+        const auto consider = [&](Group group) {
+            std::int64_t bytes = 0;
+            for (const auto& [w, rows] : group.matrices) {
+                const bool divides =
+                    *w && !w->rank &&
+                    (!w->blocks || (!is_stq(w->blocks->qtype) && !w->blocks->input_columns &&
+                                    rows % kDividedBlockRows == 0));
+                if (!divides) { return; }
+                bytes += stored(*w, rows, group.cols);
+            }
+            if (bytes >= kDividedBytes) { groups.push_back(std::move(group)); }
+        };
+        const auto layer = [&](const Layer& l) {
+            if (l.kind == 'M') {
+                consider({{{&l.q, gdp_q}, {&l.k, gdp_k}, {&l.v, gdp_v}, {&l.gate, gdp_out}}});
+            }
+            if (l.up) {
+                const int dim = l.kind == '-' ? G::mlp : width;
+                consider({{{&l.up, dim}}});
+                consider({{{&l.down, hidden}}, dim});
+            }
+        };
+        consider({{{&model.head, vocab}}});
+        consider({{{&draft_head, vocab}}});
+        for (const Layer& l : model.layers) { layer(l); }
+        if (model.mtp) { layer(model.mtp->layer); }
+        if (groups.empty()) { return; }
+        const auto speed        = rank_copy_bandwidth(device);
+        const auto free         = rank_free_bytes(device);
+        constexpr int n         = kernels::projection_tokens;
+        std::size_t input = 0, part = 0, own = 0;
+        std::vector<std::uint64_t> need(device.size());
+        std::vector<std::vector<std::uint64_t>> shares;
+        for (const Group& group : groups) {
+            std::vector<std::size_t> values(device.size());
+            for (const auto& [w, rows] : group.matrices) {
+                const auto unit  = w->blocks ? kDividedBlockRows : kDividedRows;
+                const auto& ends = shares.emplace_back(split_shares(
+                    std::uint64_t(rows), unit_positions(std::uint64_t(rows), unit), speed));
+                for (std::size_t r = 0; r < device.size(); ++r) {
+                    const auto count = std::int64_t(ends[r + 1] - ends[r]);
+                    values[r] += std::size_t(count);
+                    need[r] += std::uint64_t(stored(*w, count, group.cols));
+                }
+            }
+            input = std::max(input, std::size_t(n) * group.cols * sizeof(B));
+            own   = std::max(own, n * values[0] * sizeof(B));
+            part  = std::max(part, n * *std::max_element(values.begin() + 1, values.end()) * sizeof(B));
+        }
+        for (std::size_t r = 1; r < device.size(); ++r) {
+            if (free[r] < need[r] + kDividedRoom) { return; }
+        }
+        rows_products.resize(device.size());
+        for (std::size_t r = 1; r < device.size(); ++r) {
+            RankBinding bind(device, r);
+            Products& p = rows_products[r].emplace(device.rank(r).stream, device.rank(r));
+            if (const auto space = block_workspace(n)) {
+                p.block_space = std::make_unique<WorkspaceArena>(space);
+            }
+        }
+        auto share = shares.begin();
+        for (const Group& group : groups) {
+            for (const auto& [w, rows] : group.matrices) {
+                divide(*w, group.cols, *share++);
+            }
+        }
+        rows_exchange = std::make_unique<ExpertParallelExchange>(
+            device, input, part, false, !model.banks.empty());
+        if (std::ranges::any_of(divisions, [](const auto& d) {
+                return d.second.pieces.front().blocks != nullptr;
+            })) {
+            own_rows = DeviceBuffer(own);
+            memory.workspace_bytes += own;
+        }
+    }
+
+    // Gives every other device its rows [ends[r], ends[r + 1]) of `w`.
+    void divide(const Matrix& w, int cols, const std::vector<std::uint64_t>& ends) {
+        Division& d = divisions[w.data];
+        d.blocks.resize(device.size());
+        d.storage.resize(device.size());
+        for (std::size_t r = 0; r < device.size(); ++r) {
+            const auto first = std::int64_t(ends[r]), rows = std::int64_t(ends[r + 1]) - first;
+            const auto bytes = std::size_t(kernels::matrix_bytes(w, rows, cols)),
+                       extra = w.scales ? std::size_t(rows) * cols / 32 : 0;
+            const auto* data =
+                static_cast<const std::byte*>(w.data) + kernels::matrix_bytes(w, first, cols);
+            const auto* scales = static_cast<const std::byte*>(w.scales) + first * cols / 32;
+            if (r > 0 && rows > 0) {
+                // The kernels of ggml blocks read words past the last row (Model's row tail).
+                const std::size_t tail = w.blocks ? 512 : 0;
+                RankBinding bind(device, r);
+                d.storage[r] = DeviceBuffer(bytes + extra + tail);
+                if (tail) {
+                    auto* const end = static_cast<std::byte*>(d.storage[r].p) + bytes;
+                    CUDA_CHECK(cudaMemset(end, 0, tail));
+                }
+                auto* const to = static_cast<std::byte*>(d.storage[r].p);
+                const auto copy = [&](std::byte* out, const std::byte* in, std::size_t count) {
+                    CUDA_CHECK(ninfer::copy_between_devices_and_wait(
+                        out, device.rank(r).device, in, device.rank(0).device, count));
+                };
+                copy(to, data, bytes);
+                if (extra) { copy(to + bytes, scales, extra); }
+                data = to, scales = to + bytes;
+            }
+            Matrix piece = w;
+            piece.data   = data;
+            piece.values = rows * cols;
+            if (w.scales) { piece.scales = scales; }
+            if (w.blocks) {
+                ninfer::Weight& block = d.blocks[r];
+                block                 = *w.blocks;
+                block.qdata = block.payload = data;
+                block.payload_bytes         = bytes;
+                block.n = block.shape[1] = block.padded_shape[1] = std::int32_t(rows);
+                piece.blocks                                     = &block;
+            }
+            d.ends.push_back(int(ends[r + 1]));
+            d.pieces.push_back(piece);
+        }
+    }
+
+    // Device bytes of `rank`'s rows and of their products' workspace.
+    std::size_t divided_bytes(std::size_t rank) const {
+        std::size_t bytes = 0;
+        for (const auto& [data, division] : divisions) { bytes += division.storage[rank].bytes; }
+        if (rank < rows_products.size() && rows_products[rank] && rows_products[rank]->block_space) {
+            bytes += rows_products[rank]->block_space->capacity();
+        }
+        return bytes;
+    }
+
+    // Whether the calls of a layer wait for another device's rows, which then precede the layer's
+    // experts there (peer_experts()).
+    [[nodiscard]] bool divides_mixer(const Layer& l, int n) const {
+        return !model.banks.empty() && l.kind == 'M' && divides(l.q, n);
+    }
+
+    [[nodiscard]] bool divides_feed_forward(const Layer& l, int n) const {
+        return !model.banks.empty() && l.up && (divides(l.up, n) || divides(l.down, n));
     }
 
     // A product of n rows by matrices that device `rank` holds: the rows of `x` go there,
@@ -2576,6 +2987,7 @@ struct Core : Products {
 
     // The routed experts after route(): `sum` takes their latent sum.
     void routed_experts(const Layer& l, const B* down, B* sum, B* routed, B* tmp, int n) {
+        peer_experts(l, n);
         const auto* share = static_cast<const float*>(weights.p);
         const auto* ids   = static_cast<const int*>(indices.p);
         B* products       = tmp + n * routes * width;
@@ -2626,8 +3038,10 @@ struct Core : Products {
         CUDA_CHECK(cudaStreamWaitEvent(side.stream, forked.event, 0));
         std::swap(stream, side.stream);
         std::swap(block_space, side.block_space);
+        forking = true;
         route(l, routed, down, n);
         routed_experts(l, down, sum, routed, tmp, n);
+        forking = false;
         std::swap(block_space, side.block_space);
         std::swap(stream, side.stream);
     }
@@ -2635,10 +3049,14 @@ struct Core : Products {
     void join_experts() {
         CUDA_CHECK(cudaEventRecord(joined.event, side.stream));
         CUDA_CHECK(cudaStreamWaitEvent(stream, joined.event, 0));
+        forked_send = false;
     }
 
     // Their projections must not take cuBLAS, whose handle runs on one stream.
     bool forks(int n) const { return side.stream && n <= kernels::projection_tokens; }
+
+    bool forking     = false; // inside fork_experts()
+    bool forked_send = false; // until join_experts(): their input left the device at `sent`
 
     // Where the kernels read the embeddings of the tokens `ids`: the numbers and the table of their
     // rows, or, with a table in ggml blocks or STQ rows, no numbers and its n rows decoded into
@@ -2749,7 +3167,9 @@ struct Core : Products {
         }
         kernels::residual_norm<G>(sum, y, routed, d.norm, nullptr, state, n, stream);
         Tensor head(logits.p, DType::BF16, {vocab, n});
-        if (d.head) {
+        if (d.head && divides(draft_head, n)) {
+            product(draft_head, state, static_cast<B*>(logits.p), vocab, hidden, n);
+        } else if (d.head) {
             auto scope = head_space->scope();
             ops::linear(Tensor(state, DType::BF16, {hidden, n}), *d.head, head,
                         ops::LinearPolicy::AllowA8, *head_space, stream);
@@ -2857,7 +3277,8 @@ struct Core : Products {
     // `n` tokens that end at position `limit`; the last `rows` of them leave logits from `first`.
     // Images arrive one chunk at a time (inject()).
     bool run(Parts parts, int n, int limit, int rows, int first, const float* input = nullptr,
-             bool embed = true, bool head = true, bool layers = true, bool image_ready = false) {
+             bool embed = true, bool head = true, bool layers = true, bool image_ready = false,
+             double share_scale = 1.0) {
         const int chunk = std::min(n, int(options.prefill_chunk));
         const float* selected =
             input ? input : (span_rows ? span_rows : static_cast<float*>(streams.p));
@@ -2936,6 +3357,7 @@ struct Core : Products {
             }
             if (l.kind != '-') {
                 mixer(l, parts, x, y, tmp, n, at, limit);
+                if (l.bank >= 0 && !divides_feed_forward(l, n)) { peer_experts(l, n); }
                 pending = {&l.mixer, y, nullptr, edited(l, 0)};
                 if (l.bank >= 0) { connect(residual, {ffn_input}, n); }
             }
@@ -2955,8 +3377,17 @@ struct Core : Products {
         keeps_decoded  = model.coded && n > chunk;
         integer_layers = options.fast_prefill && prompting && q8_weights.p;
         fast_experts   = options.fast_prefill && prompting;
+        // The rows, the workspace and a carried write are borrowed memory no other call touches.
+        const bool pauses  = pause && span_rows && prompt_scratch && !image;
+        const std::size_t layers_run = stage_end - stage_begin;
+        const double share = layers_run > 1 ? share_scale / double(layers_run - 1) : 0.0;
+        std::size_t passed = 0;
         if (layers) {
+            const std::size_t late_layer = stage_end - std::max<std::size_t>(layers_run / 4, 1);
             for (std::size_t layer_index = stage_begin; layer_index < stage_end; ++layer_index) {
+                if (goes_on && layer_index == late_layer) {
+                    CUDA_CHECK(cudaEventRecord(late.get(), stream));
+                }
                 const Layer& l = model.layers[layer_index];
                 decoded.clear();
                 decoded_end = 0;
@@ -2967,11 +3398,25 @@ struct Core : Products {
                     layer(l, residual + std::int64_t(row) * 3 * hidden, at + row / chunk, m,
                           limit - n + row + m);
                 }
+                if (pauses && ++passed < layers_run) {
+                    pace.passed(stream);
+                    (*pause)(passed == layers_run - 1
+                                 ? share_scale - share * double(passed - 1)
+                                 : share);
+                }
             }
         }
         keeps_decoded  = false;
         integer_layers = false;
         fast_experts   = false;
+        if (pauses && restore_tokens) {
+            if (model.mtp) {
+                CUDA_CHECK(cudaMemcpyAsync(tokens.p, restore_tokens->data(),
+                                           restore_tokens->size_bytes(), cudaMemcpyHostToDevice,
+                                           stream));
+            }
+            restore_tokens = nullptr;
+        }
         if (head) {
             for (int row = 0; row < n; row += chunk) {
                 const int m = std::min(chunk, n - row), kept = row + m == n ? rows : 0;
@@ -3270,14 +3715,19 @@ struct Core : Products {
     // A prompt step: where its calls share their misses, one of more than kSharedTokens and up to
     // kSharedPrompt tokens as two calls.
     void prompt(std::uint32_t slot, Tokens input, std::uint32_t rows, std::uint32_t first = 0) {
-        const auto& seq = sequences.at(slot);
-        const auto call = std::size_t(kSharedTokens);
-        if (input.size() > call && input.size() <= kSharedPrompt && rows <= call &&
-            seq.next_image == seq.items.size() && shares_misses()) {
+        if (ends_shared(sequences.at(slot), input.size(), rows)) {
+            const auto call = std::size_t(kSharedTokens);
             step(slot, input.first(input.size() - call), 0);
             input = input.last(call);
         }
         step(slot, input, rows, first);
+    }
+
+    // Whether the last kSharedTokens of `n` prompt tokens are a call of their own.
+    [[nodiscard]] bool ends_shared(const Sequence& seq, std::size_t n, std::uint32_t rows) const {
+        return n > std::size_t(kSharedTokens) && n <= kSharedPrompt &&
+               rows <= std::uint32_t(kSharedTokens) && seq.next_image == seq.items.size() &&
+               shares_misses();
     }
 
     // The tokens a prompt step may take: a span on one card, chunks whose stages overlap on two.
@@ -3293,8 +3743,16 @@ struct Core : Products {
         auto& child = next->sequences.at(slot);
         ScopedPipelinePrompt child_prompt(next->prompting, prompting);
         const std::uint32_t chunk = options.prefill_chunk, from = seq.position;
-        const std::uint32_t total  = std::uint32_t(input.size());
-        const std::uint32_t chunks = (total + chunk - 1) / chunk;
+        std::uint32_t total  = std::uint32_t(input.size());
+        std::uint32_t chunks = (total + chunk - 1) / chunk;
+        // The last chunk ends as prompt() would end it as a step of its own.
+        const std::uint32_t shared_from =
+            ends_shared(seq, total - (chunks - 1) * chunk, rows) ? total - kSharedTokens : total;
+        if (shared_from != total) { ++chunks; }
+        const auto begin = [&](std::uint32_t c) { return std::min(c * chunk, shared_from); };
+        const auto end   = [&](std::uint32_t c) {
+            return begin(c) == shared_from ? total : std::min(begin(c) + chunk, shared_from);
+        };
         back(seq, from + total);
         {
             RankBinding bind(device, next->rank);
@@ -3303,10 +3761,10 @@ struct Core : Products {
         RankBinding bind(device, rank);
         // Rank zero's inputs of chunk c, which its layers and its last part both read.
         const auto place = [&](std::uint32_t c) {
-            const std::uint32_t n = std::min(chunk, total - c * chunk);
-            const int at          = int(from + c * chunk);
+            const std::uint32_t n = end(c) - begin(c);
+            const int at          = int(from + begin(c));
             seq.position          = std::uint32_t(at);
-            CUDA_CHECK(cudaMemcpyAsync(tokens.p, input.data() + c * chunk, n * sizeof(int),
+            CUDA_CHECK(cudaMemcpyAsync(tokens.p, input.data() + begin(c), n * sizeof(int),
                                        cudaMemcpyHostToDevice, stream));
             CUDA_CHECK(
                 cudaMemcpyAsync(position.p, &at, sizeof(at), cudaMemcpyHostToDevice, stream));
@@ -3320,6 +3778,12 @@ struct Core : Products {
                 static_cast<float*>(stage_input.p), false, true, false, false);
         };
         for (std::uint32_t c = 0; c < chunks; ++c) {
+            if (c != 0 && !next_chunk()) {
+                total  = begin(c);
+                chunks = c;
+                rows   = 0;
+                break;
+            }
             const int n = place(c), at = int(seq.position);
             const std::array part{Part{&seq, 0, n, {}}};
             const std::size_t bytes = std::size_t(n) * span_row;
@@ -3348,14 +3812,23 @@ struct Core : Products {
     }
 
     void step(std::uint32_t slot, Tokens input, std::uint32_t rows, std::uint32_t first = 0,
-              bool verifies = false) {
+              bool verifies = false, bool more_work = true, double share_scale = 1.0) {
         auto& seq = sequences.at(slot);
+        // A recursive piece of fewer than kLendTokens tokens runs without pausing or borrowing
+        // memory, the kept workspace holding it.
+        struct TailLends {
+            const Executor::Between*& current;
+            const Executor::Between* saved;
+            ~TailLends() { current = saved; }
+        } tail_lends{lends, lends};
+        if (lends && input.size() < Executor::kLendTokens) { lends = nullptr; }
         // An image's rows arrive a chunk at a time, and the pages a chunk seals follow it.
         if (input.size() > options.prefill_chunk && input.size() <= prompt_tokens() &&
             (seq.next_image < seq.items.size() || (next && sealed_kv))) {
             for (; input.size() > options.prefill_chunk;
                  input = input.subspan(options.prefill_chunk)) {
                 step(slot, input.first(options.prefill_chunk), 0);
+                if (!next_chunk()) { return; }
             }
         }
         if (input.empty() || input.size() > prompt_tokens() ||
@@ -3375,24 +3848,30 @@ struct Core : Products {
         back(seq, seq.position + std::uint32_t(input.size()));
         GrowableRegion borrowed;
         Loan loan{*this, borrowed};
-        if (borrows && input.size() > kept_tokens) {
-            borrowed = borrow_span(*delivery, borrowed_bytes(std::uint32_t(input.size())),
-                                   launch_reserve());
+        if (lends || (borrows && input.size() > kept_tokens)) {
+            // While a pause will lend these rows to the other requests' work, the memory for their
+            // attention caches stays free beside them where the cache can lend that too.
+            const std::size_t bytes = borrowed_bytes(std::uint32_t(input.size()));
+            borrowed = lends ? borrow_paused_span(*delivery, bytes, launch_reserve(), kKvHeadroom)
+                             : borrow_span(*delivery, bytes, launch_reserve());
+            if (!borrowed && input.size() > options.prefill_chunk) {
+                // The cache cannot lend a span's rows now: its halves (whole chunks) as spans whose
+                // rows it may lend, down to chunk by chunk, which compute the same bits.
+                const std::size_t half = half_span(input.size(), options.prefill_chunk);
+                const double whole     = double(input.size());
+                step(slot, input.first(half), 0, 0, false, true,
+                     share_scale * double(half) / whole);
+                step(slot, input.subspan(half), rows, first, verifies, more_work,
+                     share_scale * double(input.size() - half) / whole);
+                return;
+            }
             if (borrowed && !lend_peers(std::uint32_t(input.size()))) {
                 give_back(borrowed);
                 throw DeviceMemoryExhausted("Mistral 5: no device memory left on another device "
                                             "for the experts of a prompt chunk; lower "
                                             "--prefill-chunk");
             }
-            if (!borrowed && input.size() > options.prefill_chunk) {
-                // The cache cannot lend a span's rows now: its halves (whole chunks) as spans whose
-                // rows it may lend, down to chunk by chunk, which compute the same bits.
-                const std::size_t half = half_span(input.size(), options.prefill_chunk);
-                step(slot, input.first(half), 0);
-                step(slot, input.subspan(half), rows, first, verifies);
-                return;
-            }
-            if (!borrowed && kept_tokens < options.prefill_chunk) {
+            if (!borrowed && input.size() > kept_tokens && kept_tokens < options.prefill_chunk) {
                 throw DeviceMemoryExhausted("Mistral 5: no device memory left for the workspace "
                                             "of a prompt chunk; lower --prefill-chunk");
             }
@@ -3422,23 +3901,60 @@ struct Core : Products {
             } else {
                 auto& family = seq.steered ? graphs[slot].steered : graphs[slot].plain;
                 if (std::size_t(n) <= family.size() && family[n - 1].ready()) {
-                    settle_experts();
-                    family[n - 1].launch(stream);
+                    replay(family[n - 1], more_work);
                     graphed = true;
                 }
             }
         }
         if (!graphed) {
             span_rows = static_cast<float*>(borrowed.data());
-            if (borrowed && std::min(n, int(options.prefill_chunk)) > int(kept_tokens)) {
+            if (borrowed &&
+                (lends || std::min(n, int(options.prefill_chunk)) > int(kept_tokens))) {
                 prompt_scratch = reinterpret_cast<B*>(static_cast<std::byte*>(borrowed.data()) +
                                                       std::size_t(n) * span_row);
+            }
+            std::function<void(double)> interrupt;
+            if (lends && borrowed) {
+                // The other call is one like any outside a prompt: it finds none of this one's
+                // memory or modes, and this one its own again, with the inputs the two share.
+                interrupt = [&, between = lends](double share) {
+                    // A run() the other work starts must not see this call's tokens to restore.
+                    restore_tokens = nullptr;
+                    const auto rows_of_call = std::exchange(span_rows, nullptr);
+                    const auto scratch_of   = std::exchange(prompt_scratch, nullptr);
+                    const auto pause_of     = std::exchange(pause, nullptr);
+                    const auto lends_of     = std::exchange(lends, nullptr);
+                    const std::array modes{std::exchange(prompting, false),
+                                           std::exchange(reads_ahead, false),
+                                           std::exchange(keeps_decoded, false),
+                                           std::exchange(integer_layers, false),
+                                           std::exchange(fast_experts, false)};
+                    (*between)(share);
+                    // The other request's last replay may still wait for its experts, and this
+                    // step's next layer launches kernels on the same stream.
+                    drain_replay();
+                    span_rows      = rows_of_call;
+                    prompt_scratch = scratch_of;
+                    pause          = pause_of;
+                    lends          = lends_of;
+                    prompting      = modes[0];
+                    reads_ahead    = modes[1];
+                    keeps_decoded  = modes[2];
+                    integer_layers = modes[3];
+                    fast_experts   = modes[4];
+                    restore_tokens = &input;
+                    CUDA_CHECK(cudaMemcpyAsync(position.p, at.data(), sizeof(at),
+                                               cudaMemcpyHostToDevice, stream));
+                };
+                pause = &interrupt;
             }
             if (next) {
                 run_pipeline(call, n, int(seq.position) + n, int(rows), int(first));
             } else {
-                run(call, n, int(seq.position) + n, int(rows), int(first));
+                run(call, n, int(seq.position) + n, int(rows), int(first), nullptr, true, true,
+                    true, false, share_scale);
             }
+            pause          = nullptr;
             span_rows      = nullptr;
             prompt_scratch = nullptr;
         }
@@ -3471,7 +3987,7 @@ struct Core : Products {
             if (count < 2) { // the sequence alone, with its checks and graphs
                 i = first + 1;
                 step(slots[first], input.subspan(row, widths[first]), widths[first],
-                     std::uint32_t(row), verifies);
+                     std::uint32_t(row), verifies, i < slots.size());
                 row += widths[first];
                 continue;
             }
@@ -3512,8 +4028,7 @@ struct Core : Products {
                 run_pipeline_graph(*pipeline_pair, Parts(parts).first(count), n, limit, n,
                                    int(row));
             } else if (pair && pair->ready()) {
-                settle_experts();
-                pair->launch(stream);
+                replay(*pair, i < slots.size());
             } else {
                 if (next) {
                     run_pipeline(Parts(parts).first(count), n, limit, n, int(row));
@@ -3980,10 +4495,12 @@ Memory Executor::rank_memory(std::size_t rank) const {
         } else {
             const auto& peer = p.peers.at(rank);
             out.workspace_bytes = peer.local.bytes + peer.intermediate.bytes +
-                                  peer.workspace.bytes + p.holder_bytes(rank);
+                                  peer.workspace.bytes + p.holder_bytes(rank) +
+                                  p.divided_bytes(rank);
             if (peer.delivery) { out.experts = peer.delivery->memory(); }
         }
         if (p.exchange) { out.workspace_bytes += p.exchange->device_bytes(rank); }
+        if (p.rows_exchange) { out.workspace_bytes += p.rows_exchange->device_bytes(rank); }
         return out;
     });
 }
@@ -4370,11 +4887,47 @@ std::array<std::uint64_t, 2> Executor::lora_key(std::uint32_t slot) const {
     return (*impl_)([&](auto& p) { return p.sequences.at(slot).lora; });
 }
 
-void Executor::forward(std::uint32_t slot, Tokens input, std::uint32_t rows, std::uint32_t) {
+void Executor::forward(std::uint32_t slot, Tokens input, std::uint32_t rows, std::uint32_t,
+                       const Between* between) {
     (*impl_)([&](auto& p) {
         ScopedPipelinePrompt prompt_scope(p.prompting, true);
+        struct Lends {
+            decltype(p)& core;
+            ~Lends() { core.lends = nullptr; }
+        } reset{p};
+        p.lends = p.growing && !p.pipeline && !p.sealed_kv && between &&
+                          input.size() >= kLendTokens
+                      ? between
+                      : nullptr;
         p.prompt(slot, input, rows);
     });
+}
+
+std::uint32_t Executor::forward_while(std::uint32_t slot, Tokens input, std::uint32_t rows,
+                                      const GoesOn& goes_on) {
+    return (*impl_)([&](auto& p) {
+        ScopedPipelinePrompt prompt_scope(p.prompting, true);
+        struct Asks {
+            decltype(p)& core;
+            ~Asks() { core.goes_on = nullptr; }
+        } reset{p};
+        p.goes_on                = p.next ? &goes_on : nullptr;
+        const std::uint32_t from = p.sequences.at(slot).position;
+        p.prompt(slot, input, rows);
+        return p.sequences.at(slot).position - from;
+    });
+}
+
+std::uint32_t Executor::kept_tokens() const {
+    return (*impl_)([](auto& p) { return p.kept_tokens; });
+}
+
+std::size_t Executor::back_bytes(std::uint32_t slot, std::uint32_t end) const {
+    return (*impl_)([&](auto& p) { return p.back_bytes(slot, end); });
+}
+
+bool Executor::can_map(std::size_t bytes) const {
+    return (*impl_)([&](auto& p) { return p.can_map(bytes); });
 }
 
 void Executor::score(std::uint32_t slot, Tokens input, std::size_t first, const LogitRows& take) {
@@ -4516,10 +5069,10 @@ Snapshot Executor::save_image(std::uint32_t slot, const Snapshot* at,
 }
 
 void Executor::load_image(std::uint32_t slot, const Snapshot& at, std::span<std::byte* const> pages,
-                          std::size_t page_bytes) {
+                          std::size_t page_bytes, std::size_t first_page) {
     (*impl_)([&](auto& p) {
         p.back_sequence(slot, at.position);
-        copy_image(p, slot, at.position, false, pages, page_bytes, true);
+        copy_image(p, slot, at.position, false, pages, page_bytes, true, first_page);
         p.finish_load(slot, at);
     });
 }

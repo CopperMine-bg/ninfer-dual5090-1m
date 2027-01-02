@@ -37,6 +37,7 @@ struct LoadPlan::Impl {
     FrontendResources resources;
     InstanceInfo info;
     std::shared_ptr<const CpuVisionWeights> cpu_vision;
+    std::shared_ptr<const whisper::CpuWeights> cpu_audio;
 };
 
 LoadPlan::LoadPlan(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
@@ -134,18 +135,18 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options,
     StagePlan stages = loading::plan_stage_plan(text.stored_layers(), options);
     if (text.loop) { check_loop_stages(*text.loop, stages); }
     out->weights.text = loading::bind_text(bindings, text, options, std::move(stages));
-    if (options.overlay_vision() && !out->config.vision) {
-        throw std::invalid_argument("--vision-residency overlay requires a Vision artifact");
-    }
-    if (options.cpu_vision() && !out->config.vision) {
-        throw std::invalid_argument("--vision-residency cpu requires a Vision artifact");
-    }
-    if (options.cpu_vision()) {
+    const artifact::Residency tower_residency =
+        options.overlay_vision() ? artifact::Residency::Pinned : artifact::Residency::Device;
+    if (out->config.vision && options.cpu_vision()) {
         out->cpu_vision = loading::load_cpu_vision(binder, *out->config.vision, text);
     } else if (out->config.vision) {
-        out->weights.vision = loading::bind_vision(
-            bindings, *out->config.vision, text.hidden_size,
-            options.overlay_vision() ? artifact::Residency::Pinned : artifact::Residency::Device);
+        out->weights.vision = loading::bind_vision(bindings, *out->config.vision, text.hidden_size,
+                                                   tower_residency);
+    }
+    if (out->config.audio && options.cpu_vision()) {
+        out->cpu_audio = loading::load_cpu_audio(binder, *out->config.audio);
+    } else if (out->config.audio) {
+        out->weights.audio = loading::bind_audio(bindings, *out->config.audio, tower_residency);
     }
     std::pair<std::size_t, std::size_t> mtp_parameters{bindings.weights.size(),
                                                        bindings.weights.size()};
@@ -284,11 +285,16 @@ std::uint64_t head_stage_bytes(const artifact::Reader& reader, loading::Bindings
         }
         return bytes;
     };
-    if (config.vision && options.vision && !options.host_staged_vision()) {
-        // A resident Vision tower runs where the embedding is.
+    if (options.media() && !options.host_staged_vision()) {
+        // Resident towers run where the embedding is.
         const std::size_t first = bindings.weights.size();
-        (void)loading::bind_vision(bindings, *config.vision, text.hidden_size,
-                                   artifact::Residency::Device);
+        if (config.vision) {
+            (void)loading::bind_vision(bindings, *config.vision, text.hidden_size,
+                                       artifact::Residency::Device);
+        }
+        if (config.audio) {
+            (void)loading::bind_audio(bindings, *config.audio, artifact::Residency::Device);
+        }
         out += bound_since(first);
     }
     if (config.mtp) {
@@ -913,10 +919,16 @@ std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
             data->activation_tally.nvfp4_a4_kept, data->activation_tally.nvfp4_a4_demoted);
     }
 #endif
-    std::optional<VisionOverlayLayout> vision_overlay;
+    std::optional<VisionOverlayLayout> vision_overlay, audio_overlay;
     if (data->options.overlay_vision()) {
-        vision_overlay =
-            loading::vision_overlay_layout(*data->weights.vision, bound, backing.pinned_block());
+        if (data->weights.vision) {
+            vision_overlay = loading::vision_overlay_layout(*data->weights.vision, bound,
+                                                            backing.pinned_block());
+        }
+        if (data->weights.audio) {
+            audio_overlay = loading::audio_overlay_layout(*data->weights.audio, bound,
+                                                          backing.pinned_block());
+        }
     }
     AuxiliaryReplicas replicas(bound, device);
     // The Uses of a layer's first STQ expert name the bases of all its experts.
@@ -932,8 +944,9 @@ std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
     auto model            = std::unique_ptr<Model>(
         new Model(std::move(data->config), data->options, std::move(data->weights),
                   std::move(bound), std::move(replicas), std::move(data->resources),
-                  std::move(data->info), std::move(backing), std::move(vision_overlay),
-                  std::move(data->cpu_vision), std::move(experts)));
+                  std::move(data->info), std::move(backing),
+                  {std::move(vision_overlay), std::move(data->cpu_vision)},
+                  {std::move(audio_overlay), std::move(data->cpu_audio)}, std::move(experts)));
     if (dspine) {
         // On the head's device, where the drafts' embedding, head and round state are.
         model->dspine_ = dspine::load_model(

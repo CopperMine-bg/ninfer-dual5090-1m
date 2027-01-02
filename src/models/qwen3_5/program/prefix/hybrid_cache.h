@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/device.h"
+#include "core/host_page_feeder.h"
 #include "core/host_pages.h"
 #include "core/startup.h"
 #include "models/qwen3_5/program/prefix/hybrid_host_layout.h"
@@ -8,6 +9,7 @@
 #include "models/qwen3_5/program/storage/state_store.h"
 #include "models/qwen3_5/state/state_image.h"
 #include "ninfer/types_fwd.h"
+#include "runtime/prefix_cache/branch_history.h"
 #include "runtime/prefix_cache/prefix_index.h"
 #include "runtime/prefix_cache/tap_planner.h"
 
@@ -15,6 +17,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <deque>
 #include <filesystem>
 #include <memory>
@@ -38,6 +41,14 @@ namespace ninfer::models::qwen3_5::detail {
 // - Host writes run on the transfer stream after every rank's queued work. Host restores run
 //   on a dedicated restore stream so they overlap write-through traffic and compute.
 
+// A snapshot inside the first block hangs from the root, whose key carries no block extra, so the
+// adapter key cannot tell its prompts apart: only prompts without adapter scales keep or resume
+// from one.
+inline bool root_snapshot_allowed(const std::array<std::uint64_t, 2>& lora_key,
+                           std::uint32_t anchor_blocks) noexcept {
+    return anchor_blocks != 0 || lora_key == std::array<std::uint64_t, 2>{};
+}
+
 struct HybridBlockPages {
     LogicalKVPageHandle text;
     std::optional<LogicalKVPageHandle> backend;
@@ -56,12 +67,12 @@ struct HybridCacheCounters {
     std::uint64_t host_image_writes   = 0;
     std::uint64_t host_block_writes   = 0;
     std::uint64_t host_copies_refused = 0; // to or from the Host tier, for want of memory
+    std::uint64_t host_pin_waits      = 0; // a copy waited for the Host tier to grow
     std::uint64_t host_image_restores = 0;
     std::uint64_t host_block_restores = 0; // prefetched blocks included
     std::uint64_t prefetched_blocks   = 0;
     std::uint64_t host_tail_restores  = 0;
-    std::uint64_t host_write_bytes    = 0;
-    std::uint64_t host_restore_bytes  = 0;
+    std::uint64_t host_tail_writes    = 0;
     std::uint64_t evicted_blocks      = 0;
 };
 
@@ -98,8 +109,10 @@ public:
                       LogicalKVPageStore* backend_pages, StateImageStore& states,
                       qwen3_5::StateImageDevicePool& state_pool, const HybridHostLayout& host,
                       std::vector<HybridRestoreLayer> layers,
-                      StartupPhaseScope* pin_progress = nullptr);
+                      const StartupObserver& observer = {});
     ~HybridPrefixCache() override;
+
+    std::function<void(runtime::prefix_cache::SnapshotRef)> on_remove;
 
     HybridPrefixCache(const HybridPrefixCache&)            = delete;
     HybridPrefixCache& operator=(const HybridPrefixCache&) = delete;
@@ -114,13 +127,29 @@ public:
         return taps_;
     }
 
+    runtime::prefix_cache::BranchHistory branches;
+
     [[nodiscard]] HybridCacheCounters& counters() noexcept { return counters_; }
 
     [[nodiscard]] const HybridCacheCounters& counters() const noexcept { return counters_; }
 
     [[nodiscard]] bool host_tier() const noexcept { return !host_chunks_.empty(); }
+    [[nodiscard]] bool host_import() const noexcept {
+        return host_tier() && config_.host_blocks && config_.host_image_limit != 0U;
+    }
+
+    // Host memory the tier holds so far.
+    [[nodiscard]] std::uint64_t pinned_bytes() const noexcept {
+        return std::uint64_t{pinned_slabs_} * host_layout_.slab_bytes;
+    }
+
+    // Asks for the Host memory of `slabs` more slabs than are in use, without waiting for it.
+    void prepare_host_slabs(std::uint64_t slabs);
+    // Whether the next `count` slabs have memory, or the host has none for more; asks for it.
+    [[nodiscard]] bool host_slabs_ready(std::uint32_t count);
 
     [[nodiscard]] const HybridHostLayout& host_layout() const noexcept { return host_layout_; }
+    [[nodiscard]] std::byte* slab(std::uint32_t id) const noexcept;
 
     // Replaces the admission/eviction machine model (the Engine's calibrated context costs).
     void set_cost(const runtime::prefix_cache::CacheCostModel& cost);
@@ -149,7 +178,17 @@ public:
     void attach_image(runtime::prefix_cache::SnapshotRef snapshot, StateImageHandle image);
     [[nodiscard]] StateImageHandle image(runtime::prefix_cache::SnapshotRef snapshot) const;
 
+    // A worker with no spare state images can lend an idle lane's endpoint to the
+    // index and take it back at activation. A transient tap only borrows a read.
+    void take_idle_image(runtime::prefix_cache::SnapshotRef snapshot);
+    bool write_live_image(runtime::prefix_cache::SnapshotRef snapshot, StateImageHandle source,
+                          runtime::prefix_cache::SnapshotRef keep, RankStreams producers,
+                          cudaStream_t transfer);
+    bool reclaim_idle_image(RankStreams producers, cudaStream_t transfer);
+
     // ---- Host write-through (§9.3) --------------------------------------------------------------
+    [[nodiscard]] std::optional<std::uint32_t>
+    acquire_slot(RankStreams producers, cudaStream_t transfer, double claim);
     // Copies a Device-resident snapshot (image and tail) to Host slabs, evicting nothing worth
     // more than it and never `keep` (the lane's newest superseded tap, §9.3). Returns false when
     // there is no Host tier, no slabs could be freed or the driver refused the copy
@@ -259,11 +298,13 @@ public:
     void release_device_block(std::uint32_t device_id) noexcept override;
     void release_snapshot(runtime::prefix_cache::SnapshotRef snapshot) noexcept override;
     void drop_snapshot_device_image(runtime::prefix_cache::SnapshotRef snapshot) noexcept override;
+    std::uint32_t back_host_slabs(std::uint32_t end) override;
 
 private:
     struct PendingWrite {
         std::vector<runtime::prefix_cache::NodeRef> nodes;
         std::optional<runtime::prefix_cache::SnapshotRef> snapshot;
+        bool tail        = false;
         cudaEvent_t done = nullptr;
     };
 
@@ -319,7 +360,6 @@ private:
                 std::uint32_t backend_columns);
     void release(const HybridBlockPages& pages) noexcept;
     void adopt_destination(const HybridBlockPages& pages, std::uint32_t columns);
-    [[nodiscard]] std::byte* slab(std::uint32_t id) const noexcept;
     void add_copies(PageCopies& copies, const HybridBlockPages& pages, std::uint32_t slab_id);
     void enqueue_to_host(const PageCopies& copies, cudaStream_t stream) const;
     void enqueue_from_host(const PageCopies& copies, cudaStream_t stream) const;
@@ -338,16 +378,31 @@ private:
     StateImageStore* states_                   = nullptr;
     qwen3_5::StateImageDevicePool* state_pool_ = nullptr;
     HybridHostLayout host_layout_;
-    // The Host slab pool is pinned in chunks of whole slabs: one very large pinned allocation
-    // can fail or stall on Windows (WDDM) where several smaller ones succeed. A slab never
-    // crosses chunks, and every copy record carries its chunk as its group, so a strided copy
-    // run never spans two chunks (two records of different chunks would otherwise form a run).
+    [[nodiscard]] std::size_t chunk_bytes(std::size_t chunk) const noexcept;
+    // Asks the feeder for the chunks that hold the slabs below `end` and are not under way.
+    void ask_host_slabs(std::uint32_t end);
+    // Takes the chunks the feeder pinned, waiting for `bytes` of them.
+    void adopt_host_chunks(std::size_t bytes = 0);
+
+    // The Host slab pool, in chunks of whole slabs. A slab never crosses chunks, and every copy
+    // record carries its chunk as its group, so a strided copy run never spans two chunks (two
+    // records of different chunks would otherwise form a run). On native Linux the pool pins a
+    // reserve at startup and `feeder_` pins the next chunks before copies need them. Where the
+    // driver queues every device copy behind the others (serialized_copy_queue), startup pins the
+    // whole budget: pinned memory there counts against shared GPU memory, which the engine
+    // divides at startup.
     std::vector<std::unique_ptr<HostPages>> host_chunks_;
     std::uint32_t slabs_per_chunk_ = 0;
+    std::uint32_t pinned_slabs_    = 0; // the slabs below it have memory
+    std::uint32_t asked_slabs_     = 0; // those the feeder has pinned or will
+    std::uint32_t reserve_slabs_   = 0; // kept pinned beyond those in use
+    std::unique_ptr<HostPageFeeder> feeder_;
     cudaStream_t restore_stream_   = nullptr;
     std::vector<std::optional<HybridBlockPages>> blocks_;
     std::vector<std::uint32_t> free_blocks_;
     std::vector<StateImageHandle> images_;
+    runtime::prefix_cache::SnapshotRef returning_image_;
+    runtime::prefix_cache::SnapshotRef transient_image_;
     std::deque<PendingWrite> pending_;
     // Restore order within one forward pass, and the text KV planes each attention layer owns.
     std::vector<HybridRestoreLayer> layers_;

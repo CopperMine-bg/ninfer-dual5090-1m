@@ -23,8 +23,9 @@ namespace ninfer::serve {
 struct RequestLifetime {
     RequestLifetime(std::shared_ptr<RequestCapacity> owner,
                     std::chrono::steady_clock::time_point begin,
-                    std::chrono::steady_clock::time_point limit)
-        : capacity(std::move(owner)), started(begin), deadline(limit) {}
+                    std::chrono::steady_clock::time_point limit,
+                    std::shared_ptr<RequestActivity> ingress)
+        : capacity(std::move(owner)), started(begin), deadline(limit), activity(std::move(ingress)) {}
 
     ~RequestLifetime() {
         capacity->release(
@@ -34,6 +35,7 @@ struct RequestLifetime {
     std::shared_ptr<RequestCapacity> capacity;
     std::chrono::steady_clock::time_point started;
     std::chrono::steady_clock::time_point deadline;
+    std::shared_ptr<RequestActivity> activity;
 };
 
 ApiError request_error_to_api_error(const ninfer::RequestError& exception) {
@@ -207,7 +209,9 @@ ninfer::OwnedMedia acquire_media(const ContentPart& part, Clock::time_point dead
     remaining_bytes -= source_bytes.size();
     ninfer::OwnedMedia media;
     media.kind =
-        part.kind == ContentKind::Image ? ninfer::MediaKind::Image : ninfer::MediaKind::Video;
+        part.kind == ContentKind::Image   ? ninfer::MediaKind::Image
+        : part.kind == ContentKind::Audio ? ninfer::MediaKind::Audio
+                                          : ninfer::MediaKind::Video;
     media.media_type = part.source.media_type;
     switch (part.source.kind) {
     case ninfer::product::media_acquire::SourceKind::Path:
@@ -224,7 +228,26 @@ ninfer::OwnedMedia acquire_media(const ContentPart& part, Clock::time_point dead
     media.bytes               = std::move(source_bytes);
     media.image_resize_policy = part.image_resize_policy;
     media.image_detail        = part.image_detail;
+    media.use_audio_in_video  = part.use_audio_in_video;
     return media;
+}
+
+// Refuses media whose tower the server did not load.
+void require_towers(const GenerationRequest& request, const ServeOptions& options) {
+    for (const ChatTurn& turn : request.messages) {
+        for (const ContentPart& part : turn.content) {
+            if (part.kind == ContentKind::Audio && !options.enable_audio) {
+                throw_invalid_input(
+                    std::invalid_argument("audio input is disabled for this server (--audio)"),
+                    "audio_disabled");
+            }
+            if ((part.kind == ContentKind::Image || part.kind == ContentKind::Video) &&
+                !options.enable_vision) {
+                throw_invalid_input(std::invalid_argument("Vision is disabled for this server"),
+                                    "vision_disabled");
+            }
+        }
+    }
 }
 
 void trim_cache_markers(std::vector<ninfer::PromptCacheMarker>& markers, std::uint32_t maximum) {
@@ -300,15 +323,18 @@ ninfer::EngineOptions make_engine_options(const ServeOptions& options) {
     engine_options.pending_timeout_ms       = options.pending_timeout_ms;
     engine_options.prefill_chunk            = options.prefill_chunk;
     engine_options.decode_rounds_per_prefill = options.decode_rounds_per_prefill;
+    engine_options.interleave_prompts        = options.interleave_prompts;
     engine_options.peer_prefill_span_chunks  = options.peer_prefill_span_chunks;
     engine_options.prefill_stall_budget_ms   = options.prefill_stall_budget_ms;
     engine_options.prefill_stall_round_budget = options.prefill_stall_round_budget;
     engine_options.fast_prefill_kernel      = options.fast_prefill_kernel;
+    engine_options.kv_transforms = options.kv_transforms;
     engine_options.kv_cache                 = options.kv_cache;
     engine_options.kv_cache_automatic       = options.kv_cache_automatic;
     engine_options.loop_kv                  = options.loop_kv;
     engine_options.loop_depth               = options.loop_depth;
     engine_options.enable_vision            = options.enable_vision;
+    engine_options.enable_audio             = options.enable_audio;
     engine_options.grafts                   = options.grafts;
     options.steering.apply(engine_options);
     options.prompt_routes.apply(engine_options);
@@ -417,13 +443,11 @@ GenerationService::GenerationService(
     // --max-concurrency auto: the count the Engine resolved.
     options_.max_concurrency = engine_->options().max_concurrency;
     refuse_family_options();
-    // A request that says nothing about thinking gets its template's default. Qwen's templates
-    // think unless told not to; Gemma 4's chat template keeps thinking off unless enable_thinking
-    // asks for it, so without --no-thinking or a request flag a Gemma 4 server answers directly.
-    // Flint's template has no switch: thinking on, the default, leaves reasoning to the model, and
-    // thinking off closes an empty reasoning block, after which it answers at once. DeepSeek-V4.1's
-    // template thinks unless told not to, as Qwen's do.
-    if (!options_.enable_thinking && engine_->load_summary().architecture == "Gemma4ForCausalLM") {
+    // A request that says nothing about thinking gets its template's default. Qwen's and
+    // DeepSeek-V4.1's templates think unless told not to; Gemma 4's and MiniCPM-o 5.5's keep thinking
+    // off unless enable_thinking asks for it. Flint's has no switch: thinking on leaves reasoning to
+    // the model, and thinking off closes an empty reasoning block, after which it answers at once.
+    if (!options_.enable_thinking && !engine_->sampling_defaults().thinks_by_default) {
         options_.enable_thinking = false;
     }
     request_capacity_ = std::make_shared<RequestCapacity>(
@@ -445,12 +469,6 @@ void GenerationService::refuse_family_options() const {
         architecture == "Qwen4ForCausalLM" || architecture == "Mistral5ForCausalLM" ||
         architecture == "MuseGlimmerForCausalLM";
     const bool own_cache_file = own_cache && options_.hybrid_cache_flag == "--prefix-cache-file";
-    if (!own_cache && !options_.catalog_cache_flag.empty()) {
-        throw std::invalid_argument(options_.hybrid_cache_flag +
-                                    " configures the hybrid prefix cache, and " +
-                                    options_.catalog_cache_flag +
-                                    " selects the checkpoint catalog");
-    }
     if (!options_.hybrid_cache_flag.empty() && !own_cache_file &&
         engine_->options().context_cache.mode != ninfer::ContextCacheMode::Hybrid) {
         throw std::invalid_argument(options_.hybrid_cache_flag +
@@ -477,6 +495,7 @@ GenerationService::acquire_lifetime(const std::shared_ptr<RequestCapacity>& capa
                                     DeadlinePolicy deadline_policy,
                                     const char* full_message) const {
     const auto started = Clock::now();
+    auto ingress = engine_->begin_ingress();
     if (!capacity->acquire()) {
         ApiError error = request_error_to_api_error(
             ninfer::RequestError(RequestErrorKind::Overloaded, full_message));
@@ -488,7 +507,7 @@ GenerationService::acquire_lifetime(const std::shared_ptr<RequestCapacity>& capa
             ? Clock::time_point::max()
             : started + std::chrono::milliseconds(options_.pending_timeout_ms);
     try {
-        return std::make_shared<RequestLifetime>(capacity, started, deadline);
+        return std::make_shared<RequestLifetime>(capacity, started, deadline, std::move(ingress));
     } catch (...) {
         capacity->release(0);
         throw;
@@ -710,10 +729,7 @@ StagedRequest GenerationService::stage_impl(const GenerationRequest& incoming,
     prepared.requested_preserve_thinking = semantics.requested_preserve_thinking;
     prepared.parallel_tool_calls         = request.parallel_tool_calls;
     const bool request_has_media         = request.media_item_count() != 0;
-    if (request_has_media && !options_.enable_vision) {
-        const std::invalid_argument error("Vision is disabled for this server");
-        throw_invalid_input(error, "vision_disabled");
-    }
+    require_towers(request, options_);
     prepared.lifetime = acquire_request_lifetime(deadline_policy);
 
     try {
@@ -844,10 +860,7 @@ StagedRequest GenerationService::stage_impl(const GenerationRequest& incoming,
 int GenerationService::count_prompt_tokens(const GenerationRequest& request,
                                            std::function<bool()> is_cancelled) const {
     const bool request_has_media = request.media_item_count() != 0;
-    if (request_has_media && !options_.enable_vision) {
-        const std::invalid_argument error("Vision is disabled for this server");
-        throw_invalid_input(error, "vision_disabled");
-    }
+    require_towers(request, options_);
     const std::shared_ptr<RequestLifetime> lifetime = acquire_lifetime(
         count_capacity_, DeadlinePolicy::ClientPendingTimeout, "token count queue is full");
     const Clock::time_point deadline        = lifetime->deadline;
@@ -879,10 +892,7 @@ int GenerationService::count_prompt_tokens(const GenerationRequest& request,
 std::string GenerationService::render_prompt(const GenerationRequest& request,
                                              std::function<bool()> is_cancelled) const {
     const bool request_has_media = request.media_item_count() != 0;
-    if (request_has_media && !options_.enable_vision) {
-        const std::invalid_argument error("Vision is disabled for this server");
-        throw_invalid_input(error, "vision_disabled");
-    }
+    require_towers(request, options_);
     const std::shared_ptr<RequestLifetime> lifetime = acquire_lifetime(
         count_capacity_, DeadlinePolicy::ClientPendingTimeout, "token count queue is full");
     const Clock::time_point deadline        = lifetime->deadline;
@@ -968,6 +978,7 @@ GenerationOutcome GenerationService::run(PreparedRequest& prepared, const Stream
     outcome.prompt_logprobs     = std::move(result.prompt_logprobs);
     outcome.branches            = std::move(result.branches);
     outcome.prompt_tokens       = static_cast<int>(result.prompt.prompt_tokens);
+    outcome.audio_tokens        = static_cast<int>(prepared.preparation.audio_tokens);
     outcome.completion_tokens   = static_cast<int>(outcome.tokens.size());
     outcome.reasoning_tokens    = static_cast<int>(result.reasoning_tokens);
     outcome.thinking            = result.thinking;

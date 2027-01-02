@@ -114,6 +114,10 @@ def test_drifted_split_pattern_is_normalized_to_standard(tmp_path):
         stored["pre_tokenizer"]["pretokenizers"][0]["pattern"]["Regex"]
         == STD_QWEN_SPLIT_PATTERN
     )
+    # A release whose tokenizer splits so keeps its pattern.
+    references, payloads, _, _ = load_resources(tmp_path, vocab_size=4, qwen2_split=True)
+    stored = json.loads(payloads[references["text"]["tokenizer.json"]])
+    assert stored["pre_tokenizer"]["pretokenizers"][0]["pattern"]["Regex"] == drifted
 
 
 @pytest.mark.parametrize(

@@ -459,6 +459,58 @@ void projections(int n, int cols, int form) {
     }
 }
 
+// Ranges of two matrices' rows multiplied apart, the first ones straight into the rows of the whole
+// call and the others as another device sends them, are the whole matrices' products bit for bit.
+void divided_rows(int n, int cols, int form) {
+    const std::array rows{512, 96}, own{320, 32};
+    Array<B> x(std::size_t(n) * cols), sent(std::size_t(n) * (512 - 320 + 96 - 32));
+    x.random();
+    std::vector<std::unique_ptr<Array<B>>> weights, whole, divided;
+    std::vector<Coded> coded;
+    std::vector<Mxfp8> rows8;
+    std::vector<k::Projection> all, first, rest;
+    std::vector<k::Placement> places;
+    coded.reserve(rows.size());
+    rows8.reserve(rows.size());
+    B* at = sent.p();
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        weights.push_back(std::make_unique<Array<B>>(std::size_t(rows[i]) * cols));
+        whole.push_back(std::make_unique<Array<B>>(std::size_t(n) * rows[i]));
+        divided.push_back(std::make_unique<Array<B>>(std::size_t(n) * rows[i]));
+        weights.back()->random(.1f);
+        Matrix matrix{weights.back()->p()};
+        if (form == 1) {
+            coded.emplace_back(*weights.back());
+            matrix = {coded.back().device->p, true};
+        } else if (form == 2) {
+            rows8.emplace_back(*weights.back(), 112, 5);
+            matrix = rows8.back().matrix();
+        }
+        Matrix lower = matrix;
+        lower.data   = static_cast<const std::byte*>(matrix.data) + k::matrix_bytes(matrix, own[i], cols);
+        if (matrix.scales) {
+            lower.scales = static_cast<const std::byte*>(matrix.scales) + own[i] * cols / 32;
+        }
+        const int others = rows[i] - own[i];
+        all.push_back({matrix, whole.back()->p(), rows[i]});
+        first.push_back({matrix, divided.back()->p(), own[i], false, rows[i]});
+        rest.push_back({lower, at, others});
+        places.push_back({at, divided.back()->p() + own[i], others, rows[i]});
+        at += std::int64_t(n) * others;
+    }
+    k::project(all.data(), int(all.size()), x.p(), cols, n, nullptr);
+    k::project(first.data(), int(first.size()), x.p(), cols, n, nullptr);
+    k::project(rest.data(), int(rest.size()), x.p(), cols, n, nullptr);
+    k::place(places, n, nullptr);
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        whole[i]->load();
+        divided[i]->load();
+        expect(std::memcmp(whole[i]->host.data(), divided[i]->host.data(), whole[i]->device.bytes) ==
+                   0,
+               "divided rows differ from the whole matrix's");
+    }
+}
+
 // Nano ranks by sigmoid(logit) + bias, Flash by logit + bias; `routes` experts a token.
 template <class G>
 void routing(int routes) {
@@ -1828,7 +1880,10 @@ int main() {
              {std::pair{1, 3072}, std::pair{2, 12544}, std::pair{3, 768}, std::pair{6, 7168},
               std::pair{7, 3072}, std::pair{8, 256}, std::pair{8, 2816}, std::pair{7, 5632},
               std::pair{9, 3072}, std::pair{12, 3328}, std::pair{16, 1536}, std::pair{16, 7168}}) {
-            for (int form : {0, 1, 2}) { projections(n, cols, form); }
+            for (int form : {0, 1, 2}) {
+                projections(n, cols, form);
+                divided_rows(n, cols, form);
+            }
         }
         decoded(1001, 3072);
         decoded(64, 12288);

@@ -15,6 +15,7 @@
 #include "core/tensor.h"
 #include "models/expert_profile.h"
 #include "models/hy4_flash/engram.h"
+#include "models/hy4_flash/image_positions.h"
 #include "models/hy4_flash/model.h"
 #include "models/qwen4_exp/ngram_table.h"
 #include "models/score_rows.h"
@@ -24,6 +25,8 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -46,6 +49,7 @@ struct ExecutorOptions {
     std::uint32_t prefill_chunk = 2048;
     std::uint32_t sequences     = 1;
     bool cuda_graphs            = true;
+    bool allow_eager_on_oom = false;
     // Drafts a round of the draft model and of a context lookup at most: a verification takes the
     // wider of the two per sequence.
     std::uint32_t draft_tokens  = 0;
@@ -69,10 +73,24 @@ struct ExecutorOptions {
     float expert_route_bias          = 0.0F;
     bool expert_route_bias_prompts   = false;
     ExpertDiskReads expert_disk{};
+    // --expert-map (ExpertDeliveryOptions::map).
+    std::filesystem::path expert_map;
     std::optional<qwen4_exp::NgramTableLayout> engram_table;
     QType engram_format = QType::GGUF_Q4_0;
     std::vector<std::uint32_t> engram_step_tables; // EngramTableSource::step_tables
     qwen4_exp::NgramReadOptions engram_read;
+    // The most prompt positions of an image (0: the vision tower is not used).
+    std::uint32_t image_cells = 0;
+    // Text prompt steps of kLendTokens tokens or more may pause between their blocks
+    // (Executor::Between).
+    bool interleave_prompts = false;
+};
+
+// Rows of a prompt call whose embeddings come from an image: the call's rows from `row` on (BF16
+// [rows][hidden] in host memory, a slice of the rows encode_image() wrote).
+struct ImageRows {
+    std::uint32_t row = 0;
+    std::span<const std::uint16_t> embeddings;
 };
 
 struct PromptPiece {
@@ -92,6 +110,8 @@ struct ExecutorMemory {
     std::uint32_t kv_pages          = 0;
     std::uint64_t kv_page_bytes     = 0;
     std::uint32_t kv_page_positions = 0;
+    // What an image's rows and the rotary positions take of the workspace.
+    std::uint64_t vision_bytes = 0;
     ExpertDeliveryMemory experts;
 };
 
@@ -146,8 +166,36 @@ public:
     // plus one, by device. Empty otherwise.
     [[nodiscard]] std::vector<std::uint32_t> expert_ends() const;
 
+    // `images` (in row order, apart) replace their rows' embeddings. Every row runs through every
+    // block, so `state_at`, the next position whose state is kept, changes nothing here.
+    //
+    // `between`, when non-null, is called after each block of a plain-text prompt step (except the
+    // last) with the share of the step's blocks that block completes. It may run other sequences'
+    // work, of kept_tokens() tokens a call at most; not `sequence`'s. The step keeps its rows in
+    // memory the expert cache lends it; one it lends none to runs without pausing.
+    using Between = std::function<void(double share)>;
+    // The fewest tokens of a prompt step that pauses between its blocks.
+    static constexpr std::uint32_t kLendTokens = 512;
+    // The prompt tokens whose state stays reserved while the sequences decode.
+    [[nodiscard]] std::uint32_t kept_tokens() const;
+    // Hy4-Flash keeps its KV caches in fixed buffers (no growing caches), so no KV bytes need
+    // mapping at pause boundaries.
+    [[nodiscard]] std::size_t back_bytes(std::uint32_t sequence, std::uint32_t end) const;
+    [[nodiscard]] bool can_map(std::size_t bytes) const;
     void forward(std::uint32_t sequence, std::span<const std::int32_t> tokens,
-                 std::uint32_t logit_rows);
+                 std::uint32_t logit_rows, std::span<const ImageRows> images = {},
+                 std::uint32_t state_at = 0, const Between* between = nullptr);
+
+    // Whether encode_image() can run (ExecutorOptions::image_cells).
+    [[nodiscard]] bool vision() const noexcept;
+    // An image's patches (BF16 [grid_h * grid_w][patch features], whole cells) to its prompt rows,
+    // BF16 [rows][hidden]; returns the number of rows. Touches no sequence.
+    std::uint32_t encode_image(std::span<const std::uint16_t> patches, int grid_w, int grid_h,
+                               std::span<std::uint16_t> rows);
+    // Where the sequence's prompt holds images, by which its tokens' rotary positions go from here
+    // on. For the whole prompt, before the first of its calls, whatever state it resumes from;
+    // reset() forgets it.
+    void set_images(std::uint32_t sequence, std::vector<ImageSpan> spans);
     // Runs `tokens`, of any count the sequence has room for, at its next positions, in chunks of up
     // to kMaxLogitRows, and hands `take` the logits of the rows from `first_row` on, in order.
     void score(std::uint32_t sequence, std::span<const std::int32_t> tokens, std::size_t first_row,
@@ -216,7 +264,7 @@ public:
     [[nodiscard]] std::uint64_t image_stable_bytes(std::uint32_t position) const;
     std::uint32_t take_image_floor(std::uint32_t sequence);
     void load_image(std::uint32_t sequence, const SequenceImage& image,
-                    std::span<std::byte* const> pages, std::size_t page_bytes);
+                    std::span<std::byte* const> pages, std::size_t page_bytes, std::size_t first_page = 0);
 
     [[nodiscard]] cudaStream_t head_stream() const noexcept;
 

@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -219,9 +220,10 @@ constexpr std::array<std::array<int, 3>, 4> quadrant_colors = {{
 // palette moves one value of the fixtures by one; the other lossless formats decode exactly.
 constexpr int lossy_tolerance = 12;
 
-std::vector<std::uint8_t> read_fixture(std::string_view name) {
+std::vector<std::uint8_t> read_fixture(std::string_view name,
+                                       std::string_view folder = "tests/fixtures/media") {
     const std::string path =
-        std::string(NINFER_SOURCE_DIR) + "/tests/fixtures/media/" + std::string(name);
+        std::string(NINFER_SOURCE_DIR) + "/" + std::string(folder) + "/" + std::string(name);
     std::ifstream input(path, std::ios::binary);
     if (!input) { throw std::runtime_error("cannot read media fixture " + path); }
     return {std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
@@ -239,11 +241,12 @@ void expect_invalid_media(const std::function<void()>& decode, std::string_view 
 }
 
 // Every listed container and video codec, two of them beside an audio track that no decoder
-// reads, yields the six solid frames of the clip.
+// reads and one with the color matrix of HD video, yields the six solid frames of the clip.
 void test_listed_video_formats() {
     namespace decode = ninfer::media::decode;
-    for (const std::string_view name : {"h264-aac.mp4", "hevc.mov", "mpeg4.mp4", "av1-opus.webm",
-                                        "vp8.webm", "vp9.mkv", "animation.gif"}) {
+    for (const std::string_view name :
+         {"h264-aac.mp4", "h264-bt709.mp4", "hevc.mov", "mpeg4.mp4", "av1-opus.webm", "vp8.webm",
+          "vp9.mkv", "animation.gif"}) {
         const std::vector<std::uint8_t> bytes = read_fixture(name);
         const decode::VideoInfo info =
             decode::inspect_video(bytes, {}, 6.0, 1, 64, decode::FrameSpacing::Floor);
@@ -262,6 +265,40 @@ void test_listed_video_formats() {
                 expect_pixel(video.frames[frame], x, y, clip_colors[frame], tolerance,
                              std::string(name) + " frame " + std::to_string(frame));
             }
+        }
+    }
+}
+
+// FrameSpacing::Seconds takes the frames FFmpeg's fps filter keeps (`-vf fps=N` of this clip of 40
+// frames at 8 fps, each output frame found among the clip's own), and of a clip longer than the
+// limit that many of the frames `fps=10` keeps, from the first to the last.
+void test_second_spacing() {
+    namespace decode = ninfer::media::decode;
+    struct Case {
+        double fps;
+        int limit;
+        std::vector<int> indices;
+        std::vector<double> times;
+    };
+    const std::vector<Case> cases = {
+        {1.0, 64, {3, 11, 19, 27, 35}, {0, 1, 2, 3, 4}},
+        {2.0, 64, {1, 5, 9, 13, 17, 21, 25, 29, 33, 37}, {0, .5, 1, 1.5, 2, 2.5, 3, 3.5, 4, 4.5}},
+        {0.5, 64, {7, 23, 39}, {0, 2, 4}},
+        {1.0, 3, {0, 19, 39}, {0, 2.4, 4.9}},
+    };
+    const auto bytes = read_fixture("temporal_events.mp4", "examples/cli/media");
+    for (const Case& test : cases) {
+        const decode::Video video = decode::decode_video(bytes, {}, test.fps, 1, test.limit,
+                                                         decode::FrameSpacing::Seconds);
+        bool same = video.indices == test.indices && video.times.size() == test.times.size() &&
+                    video.frames.size() == test.indices.size();
+        for (std::size_t i = 0; same && i < test.times.size(); ++i) {
+            same = std::abs(video.times[i] - test.times[i]) < 1e-9;
+        }
+        if (!same) {
+            throw std::runtime_error("frames at " + std::to_string(test.fps) + " a second, at most " +
+                                     std::to_string(test.limit) + ": " +
+                                     std::to_string(video.indices.size()) + " frames");
         }
     }
 }
@@ -291,6 +328,38 @@ void test_listed_image_formats() {
         expect_pixel(lossy, quadrant % 2 == 0 ? 16 : 48, quadrant < 2 ? 12 : 36,
                      quadrant_colors[static_cast<std::size_t>(quadrant)], lossy_tolerance,
                      "lossy WebP");
+    }
+}
+
+// A video without chroma stores black as 16 and white as 235, as one with chroma does.
+void test_gray_video() {
+    namespace decode          = ninfer::media::decode;
+    const decode::Video video = decode::decode_video(read_fixture("hevc-gray.mov"), {}, 6.0, 1, 1);
+    if (video.frames.empty()) { throw std::runtime_error("hevc-gray.mov: no frame"); }
+    expect_pixel(video.frames.front(), 8, 24, {0, 0, 0}, 0, "hevc-gray.mov");
+    expect_pixel(video.frames.front(), 56, 24, {255, 255, 255}, 0, "hevc-gray.mov");
+}
+
+// A 4:2:0 JPEG of an odd size has one chroma sample for four pixels, the last of a row or column for
+// fewer. The colors between the samples are Pillow 12's, whose libjpeg interpolates them.
+void test_chroma_interpolation() {
+    namespace decode          = ninfer::media::decode;
+    const decode::Image image = decode::decode_image(read_fixture("stripes.jpg"), {});
+    if (image.width != 31 || image.height != 23) {
+        throw std::runtime_error("stripes.jpg: decoded dimensions mismatch");
+    }
+    struct Sample {
+        int x, y;
+        std::array<int, 3> color;
+    };
+    constexpr std::array<Sample, 12> samples = {{
+        {0, 0, {224, 30, 20}},     {3, 0, {91, 17, 132}},     {30, 0, {122, 51, 171}},
+        {15, 5, {117, 12, 94}},    {29, 5, {45, 27, 197}},    {2, 10, {138, 52, 87}},
+        {29, 10, {70, 24, 184}},   {0, 11, {148, 127, 36}},   {30, 11, {158, 99, 183}},
+        {14, 16, {69, 162, 71}},   {3, 22, {132, 96, 134}},   {29, 22, {189, 55, 188}},
+    }};
+    for (const Sample& sample : samples) {
+        expect_pixel(image, sample.x, sample.y, sample.color, 3, "stripes.jpg");
     }
 }
 
@@ -815,9 +884,12 @@ int main() {
         test_library_log_routing();
 #ifndef _WIN32
         test_listed_video_formats();
+        test_second_spacing();
         test_trimmed_video();
         test_display_matrix();
         test_listed_image_formats();
+        test_gray_video();
+        test_chroma_interpolation();
         test_listed_netpbm_formats();
         test_transparent_pictures();
         test_exif_orientation(read_fixture("pixels.png"));

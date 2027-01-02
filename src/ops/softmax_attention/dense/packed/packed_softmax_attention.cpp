@@ -143,4 +143,27 @@ void packed_softmax_attention(const Tensor& q, const Tensor& k, const Tensor& v,
     detail::packed_attention_uniform_launch(q, k, v, segment_length, out, stream);
 }
 
+void block_causal_softmax_attention(const Tensor& q, const Tensor& k, const Tensor& v,
+                                    AttentionHeadGeometry geometry, float scale, std::int32_t block,
+                                    std::int32_t first_query, Tensor& out, cudaStream_t stream) {
+    constexpr const char* op = "block_causal_softmax_attention";
+    require_profile(geometry, scale, op);
+    if (geometry.head_dim != 64) {
+        throw std::invalid_argument(std::string(op) + ": the head dimension must be 64");
+    }
+    const std::int32_t queries = q.ne[2], keys = k.ne[2];
+    if (queries <= 0 || keys <= 0 || block <= 0 || first_query < 0 || queries > keys ||
+        first_query > keys - queries || keys > std::numeric_limits<std::int32_t>::max() - block) {
+        throw std::invalid_argument(std::string(op) + ": the queries must lie among the keys");
+    }
+    require_qkv(q, geometry, queries, op, "q");
+    require_qkv(k, geometry, keys, op, "k");
+    require_qkv(v, geometry, keys, op, "v");
+    require_qkv(out, geometry, queries, op, "out");
+    if (!out.is_contiguous()) {
+        throw std::invalid_argument(std::string(op) + ": out must be contiguous");
+    }
+    detail::block_causal_attention_launch(q, k, v, block, first_query, out, stream);
+}
+
 } // namespace ninfer::ops

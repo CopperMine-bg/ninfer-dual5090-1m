@@ -47,6 +47,10 @@ std::string prefill_signature(const Model& model) {
         facts["vision"] = {
             v.depth,      v.hidden_size,         v.intermediate_size,  v.num_heads,
             v.patch_size, v.temporal_patch_size, v.spatial_merge_size, v.num_position_embeddings};
+        if (v.window_merger) {
+            facts["vision"].push_back(v.window_merger->after_layer);
+            facts["vision"].push_back(v.window_merger->intermediate_size);
+        }
     }
     if (!model.expert_sources().layers.empty()) {
         facts["expert_execution"] = {"native-streamed-grouped", model.options().expert_residency};

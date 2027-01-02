@@ -87,14 +87,11 @@ std::uint32_t page_count(std::uint32_t capacity) {
     return 1U + (capacity - 1U) / static_cast<std::uint32_t>(kPagedKVPageSize);
 }
 
-// The Main KV pages a plan may hold. The Legacy cache retains context in continuations whose pages
-// fit the C active lanes' windows, so C * L pages bound it. The hybrid cache keeps every Device
-// page no active lease holds as cached blocks, so only the token capacity representation (pages *
-// page size in int32) bounds it and automatic sizing spends the free VRAM on cache.
+// Without reuse only the active windows need pages. Otherwise all spare pages can hold blocks.
 std::uint64_t maximum_main_page_groups(std::uint32_t concurrency, std::uint32_t logical_pages,
                                        const ContextCacheOptions& cache) {
     std::uint64_t maximum = static_cast<std::uint64_t>(concurrency) * logical_pages;
-    if (cache.enabled && cache.mode == ContextCacheMode::Hybrid) {
+    if (cache.enabled) {
         maximum = std::max<std::uint64_t>(
             maximum, static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max()) /
                          static_cast<std::uint64_t>(kPagedKVPageSize));
@@ -537,7 +534,10 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
     return out;
 }
 
-WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan, std::uint32_t prefill_chunk) {
+WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan, std::uint32_t prefill_chunk,
+                                   const std::vector<int>& rank_devices) {
+    std::optional<DeviceBinding> primary;
+    if (rank_devices.size() > 1) { primary.emplace(rank_devices.front()); }
     const auto& parameters   = *plan.parameters;
     const auto& config       = parameters.model.config().text;
     const DType logits_dtype = execution::target_logits_dtype(parameters.text.output_head);
@@ -607,11 +607,11 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan, std::uint32_t p
     const auto finish = [](const WorkspaceLayoutBuilder& layout) { return layout.peak_bytes(1); };
 
     const auto text_common_root = [&](WorkspaceLayoutBuilder& layout, std::int32_t tokens) {
-        (void)workspace::text_prefill_roots(layout, config, tokens, plan.features.vision ? 3 : 0,
-                                            plan.features.vision ? tokens : 0,
+        (void)workspace::text_prefill_roots(layout, config, tokens, plan.features.media() ? 3 : 0,
+                                            plan.features.media() ? tokens : 0,
                                             plan.features.host_staged_vision());
         // The pieces' own media positions (TextContext::prompt_pieces).
-        if (plan.features.vision && piece < tokens) { matrix(layout, DType::I32, tokens, 3); }
+        if (plan.features.media() && piece < tokens) { matrix(layout, DType::I32, tokens, 3); }
     };
     const auto linear_scratch = [&](WorkspaceLayoutBuilder& layout,
                                     const execution::LinearParameters& p, int first, int last) {
@@ -634,7 +634,10 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan, std::uint32_t p
         auto scope = layout.scope();
         matrix(layout, DType::BF16, dimension(config.hidden_size), last);
         matrix(layout, dtype, static_cast<std::int32_t>(widest), last);
-        for (const auto& share : head.shares) { linear_scratch(layout, share, first, last); }
+        for (std::size_t rank = 0; rank < head.shares.size(); ++rank) {
+            DeviceBinding binding(rank_devices.at(rank));
+            linear_scratch(layout, head.shares[rank], first, last);
+        }
     };
     const auto add_scratch = [&](WorkspaceLayoutBuilder& layout,
                                  const execution::LinearParameters& p, int first, int last,
@@ -843,15 +846,27 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan, std::uint32_t p
                 (void)layout.alloc(DType::FP32, {columns});
             }
         }
-        for (std::size_t layer = 0; layer < parameters.text.layers.size(); ++layer) {
-            plan_block(parameters.text.layers[layer], holds_attention(0),
-                       shares.empty() ? config : shares[0],
-                       loop != nullptr ? &loop->visits[layer] : nullptr);
-            // Every rank's scratch has rank 0's size, so it holds the largest share's needs.
-            for (std::size_t rank = 1; rank <= parameters.text.rank_layers.size(); ++rank) {
+        // All ranks reserve the same peak. A secondary GPU may choose more splits
+        // than the primary for the same geometry. Visit each stage or rank on its
+        // own device and change the binding only at stage boundaries.
+        {
+            std::optional<DeviceBinding> binding;
+            std::size_t active_rank = 0;
+            for (std::size_t layer = 0; layer < parameters.text.layers.size(); ++layer) {
+                const auto& block = parameters.text.layers[layer];
+                if (shares.empty() && block.rank != active_rank) {
+                    binding.emplace(rank_devices.at(block.rank));
+                    active_rank = block.rank;
+                }
+                plan_block(block, holds_attention(0), shares.empty() ? config : shares[0],
+                           loop != nullptr ? &loop->visits[layer] : nullptr);
+            }
+        }
+        for (std::size_t rank = 1; rank <= parameters.text.rank_layers.size(); ++rank) {
+            DeviceBinding binding(rank_devices.at(rank));
+            for (std::size_t layer = 0; layer < parameters.text.layers.size(); ++layer) {
                 plan_block(parameters.text.rank_layers[rank - 1][layer], holds_attention(rank),
-                           shares[rank],
-                           loop != nullptr ? &loop->visit(rank, layer) : nullptr);
+                           shares[rank], loop != nullptr ? &loop->visit(rank, layer) : nullptr);
             }
         }
         // A prompt chunk projects only its last column through the head; a verify round projects
@@ -866,23 +881,27 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan, std::uint32_t p
             }
         }
     };
+    // Every rank gets the same capacity. Resolve each partial projection with the
+    // profile of the device that owns its rows.
+    const auto divided_mtp_ffn_bytes = [&](int first, int last) {
+        std::size_t share = execution::ffn_workspace_bytes(parameters.mtp->ffn, first, last, false,
+                                                           false, false, true);
+        for (std::size_t rank = 1; rank <= parameters.mtp->rank_ffn.size(); ++rank) {
+            DeviceBinding binding(rank_devices.at(rank));
+            share = std::max(share, execution::ffn_workspace_bytes(
+                parameters.mtp->rank_ffn[rank - 1], first, last, false, false, false, true));
+        }
+        return share;
+    };
     const auto mtp_post_mixer = [&](WorkspaceLayoutBuilder& layout, int first, int last) {
         linear_scratch(layout, parameters.mtp->output, first, last);
         if (parameters.mtp->rank_ffn.empty()) {
             scratch(layout, execution::ffn_workspace_bytes(parameters.mtp->ffn, first, last, true));
             return;
         }
-        // A divided FFN: each rank's sum, then its share's partial projection. Every rank's
-        // scratch has rank 0's size, so this holds the largest share's needs.
-        auto scope        = layout.scope();
-        std::size_t share = execution::ffn_workspace_bytes(parameters.mtp->ffn, first, last, false,
-                                                           false, false, true);
-        for (const auto& rank_ffn : parameters.mtp->rank_ffn) {
-            share = std::max(share, execution::ffn_workspace_bytes(rank_ffn, first, last, false,
-                                                                   false, false, true));
-        }
+        auto scope = layout.scope();
         matrix(layout, DType::BF16, dimension(config.hidden_size), last);
-        scratch(layout, share);
+        scratch(layout, divided_mtp_ffn_bytes(first, last));
     };
     // A proposal's logits and the head's scratch; with --gumbel-sampling also the sampler's, after
     // a subset head's logits are spread over the vocabulary beside the sampled rows' draws
@@ -945,6 +964,7 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan, std::uint32_t p
             auto step = layout.scope();
             matrix(layout, DType::BF16, dimension(config.hidden_size), tokens);
             for (std::size_t rank = 0; rank < parameters.mtp->rank_attention.size(); ++rank) {
+                DeviceBinding binding(rank_devices.at(rank));
                 auto share = layout.scope();
                 const execution::AttentionParameters& p = parameters.mtp->rank_attention[rank];
                 attend(layout, mtp_shares.at(rank), p);
@@ -959,13 +979,7 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan, std::uint32_t p
                     execution::ffn_workspace_bytes(parameters.mtp->ffn, columns, columns, true));
             return;
         }
-        std::size_t share = execution::ffn_workspace_bytes(parameters.mtp->ffn, columns, columns,
-                                                           false, false, false, true);
-        for (const auto& rank_ffn : parameters.mtp->rank_ffn) {
-            share = std::max(share, execution::ffn_workspace_bytes(rank_ffn, columns, columns,
-                                                                   false, false, false, true));
-        }
-        scratch(layout, share);
+        scratch(layout, divided_mtp_ffn_bytes(columns, columns));
     };
     // A divided decode attention: a rank's projections, normalized q and k, windowed table and
     // attention, as mtp_full_core's below for its heads.
@@ -1174,11 +1188,11 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan, std::uint32_t p
         target_body(mtp_prefill, 1, piece, qwen3_5::TextPhase::Prefill, GdnWorkspacePath::Prefill,
                     1, 1, piece, prefill_envelope);
         matrix(mtp_prefill, DType::I32, 1, chunk);
-        if (plan.features.vision) {
+        if (plan.features.media()) {
             matrix(mtp_prefill, DType::BF16, dimension(config.hidden_size), chunk);
             (void)workspace::visual_scatter_indices(mtp_prefill, chunk);
         }
-        mtp_prefill_chunk(mtp_prefill, 1, piece, plan.features.vision);
+        mtp_prefill_chunk(mtp_prefill, 1, piece, plan.features.media());
         for (std::int32_t i = 1; i < drafts; ++i) {
             matrix(mtp_prefill, DType::BF16, dimension(config.hidden_size), 1);
             mtp_full_call(mtp_prefill, 1, text_envelope, true);
@@ -1585,8 +1599,9 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan, std::uint32_t p
         }
     }
     out.capacity = out.general_capacity;
-    if (plan.features.vision) {
-        const std::uint32_t merged = vision_item_token_bound(plan.capacity, plan.features);
+    if (plan.features.media()) {
+        const std::uint32_t merged = media_item_token_bound(
+            parameters.model.config(), plan.capacity, plan.features);
         if (plan.features.host_staged_vision()) {
             out.vision_resident = false;
             out.vision =
@@ -1603,9 +1618,8 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan, std::uint32_t p
                                                               out.vision_bridge_bytes,
                                                               "bridge column extent"));
         } else {
-            out.vision = execution::VisionContext::plan_workspace(
-                *parameters.model.config().vision, *parameters.vision, merged,
-                out.general_capacity);
+            out.vision =
+                execution::plan_media_workspace(parameters, merged, out.general_capacity);
             out.capacity = std::max(out.capacity, out.vision->capacity_bytes);
         }
     }
@@ -1856,6 +1870,7 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
     impl->features            = inputs.features;
     impl->expert_cache_bytes  = inputs.expert_cache_bytes;
     impl->use_cuda_graph      = inputs.use_cuda_graph;
+    impl->allow_eager_on_oom  = inputs.allow_eager_on_oom;
     impl->causal_scoring      = inputs.causal_scoring;
     impl->prompt_scoring      = inputs.prompt_scoring;
     impl->structured_output   = inputs.structured_output;
@@ -1866,9 +1881,9 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
     impl->steering_adapters   = inputs.steering_adapters;
     impl->steering_vectors    = inputs.steering_vectors;
     impl->persistent          = persistent_layout(*impl);
-    if (impl->context_cache.enabled && impl->context_cache.mode == ContextCacheMode::Hybrid) {
+    if (impl->context_cache.enabled) {
         // The whole Host budget is the hybrid slab pool that KV blocks and state snapshots share
-        // (docs/maintainer/hybrid-prefix-cache-spec.md §5.4); the Legacy Host pools stay empty.
+        // (docs/maintainer/hybrid-prefix-cache-spec.md §5.4).
         // A budget too small for one snapshot is rejected here, before anything is allocated.
         // The backend pool is the MTP KV pool, or the DFlash draft's paged full-attention pool.
         const KVPageGeometry* backend = nullptr;
@@ -1880,29 +1895,25 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
         }
         const HybridHostLayout host =
             plan_hybrid_host_layout(impl->persistent.decoder.text_kv.pages.spec.geometry, backend,
-                                    impl->persistent.state_images.host.image_bytes);
-        (void)hybrid_host_slabs(host, impl->context_cache.host_cache_budget_bytes.value_or(0U));
+                                    impl->persistent.state_images.host);
+        auto& cache = impl->context_cache;
+        if (const auto& limits = cache.host_limits) {
+            const auto count = hybrid_host_slabs(host, limits->kv_bytes, limits->images);
+            if (!cache.hybrid.persistent_file.empty() &&
+                (!limits->images.value() || limits->kv_bytes < host.slab_bytes)) {
+                throw std::invalid_argument("a prefix cache file needs both Host state and KV");
+            }
+            cache.host_limits->pinned_bytes = count * host.slab_bytes;
+        } else {
+            (void)hybrid_host_slabs(host, cache.host_cache_budget_bytes.value_or(0U));
+        }
         impl->context_cache.host_state_slots       = 0;
         impl->context_cache.host_kv_capacity_bytes = 0;
-    } else if (impl->context_cache.host_cache_budget_bytes) {
-        // The budget is resolved on the finished layout, before anything consumes the plan's
-        // context-cache shape: the Program sizes its Host pools from it and the Engine publishes
-        // the same resolved counts to its own ResourceManager and frontend, so the anchors the
-        // capture path creates always fit the inventory that was paid for.
-        if (!impl->context_cache.max_private_continuations ||
-            *impl->context_cache.max_private_continuations == 0 ||
-            !impl->context_cache.max_shared_prefixes) {
-            throw std::logic_error("Qwen3.5 context cache options are not normalized");
-        }
-        resolve_host_cache_budget(impl->context_cache,
-                                  *impl->context_cache.max_private_continuations,
-                                  *impl->context_cache.max_shared_prefixes, impl->capacity,
-                                  impl->persistent.state_images.host.image_bytes,
-                                  impl->persistent.host_kv_text_page_stride);
     }
-    impl->workspace = build_workspace_plan(*impl, impl->prefill_chunk);
+    impl->workspace = build_workspace_plan(*impl, impl->prefill_chunk, inputs.rank_devices);
     if (impl->prompt_piece != 0) {
-        const WorkspacePlan narrow     = build_workspace_plan(*impl, impl->prompt_piece);
+        const WorkspacePlan narrow =
+            build_workspace_plan(*impl, impl->prompt_piece, inputs.rank_devices);
         impl->workspace.piece_capacity = std::max(
             narrow.general_capacity, impl->workspace.vision && impl->workspace.vision_resident
                                          ? impl->workspace.vision->encode_peak_bytes
@@ -2142,86 +2153,36 @@ std::size_t tensor_parallel_slot_bytes(const SequencePlanImpl& plan) {
                        values, "tensor-parallel exchange");
 }
 
-void resolve_host_cache_budget(ContextCacheOptions& cache, std::uint32_t private_capacity,
-                               std::uint32_t shared_capacity, std::uint32_t capacity,
-                               std::uint64_t state_image_bytes, std::uint64_t host_kv_group_bytes) {
-    const std::uint64_t budget     = *cache.host_cache_budget_bytes;
-    const std::uint64_t configured = cache.max_long_anchors_per_continuation.value_or(0);
-    // The budget is the ceiling for the whole retention tier, so it decides the anchor count only
-    // within the inventory it must already hold: every private owner keeps its endpoint, its
-    // rewrite checkpoint and up to A long anchors.
-    const auto mandatory_images = [&](std::uint64_t anchors) {
-        return (2ULL + anchors) * private_capacity + shared_capacity;
-    };
-    // Only automatic anchoring creates anchors beyond what clients mark, so only it can use more,
-    // and an anchor count set to zero stays disabled.
-    const std::uint64_t base_anchors = configured;
-    std::uint64_t anchors            = configured;
-    const std::uint64_t base_images  = mandatory_images(base_anchors);
-    if (cache.automatic_long_anchors && configured != 0 && state_image_bytes != 0 &&
-        host_kv_group_bytes != 0 && base_images * state_image_bytes <= budget / 2) {
-        // One further anchor costs one StateImage per private owner. It pays for itself only while
-        // the gap it covers is worth more Main KV than the image costs, so the number of anchors
-        // that can ever be useful is bounded by the Main pages the logical capacity admits: a
-        // StateImage buys back `buyback_tokens` tokens of re-prefill (page-aligned, so priced in
-        // whole page groups).
-        const std::uint64_t buyback_tokens =
-            std::max<std::uint64_t>(1, state_image_bytes / host_kv_group_bytes) *
-            static_cast<std::uint64_t>(kPagedKVPageSize);
-        const std::uint64_t capacity_pages =
-            1ULL + (capacity - 1ULL) / static_cast<std::uint64_t>(kPagedKVPageSize);
-        const std::uint64_t buyback_pages =
-            1ULL + (buyback_tokens - 1ULL) / static_cast<std::uint64_t>(kPagedKVPageSize);
-        const std::uint64_t ceiling =
-            capacity_pages / buyback_pages > 2ULL ? capacity_pages / buyback_pages - 2ULL : 0ULL;
-        const std::uint64_t headroom_images =
-            (budget / 2 - base_images * state_image_bytes) / state_image_bytes;
-        const std::uint64_t grown = base_anchors + headroom_images / private_capacity;
-        anchors = std::min(std::max(grown, base_anchors), std::max(ceiling, base_anchors));
-    }
-    if (anchors > std::numeric_limits<std::uint32_t>::max()) {
-        throw std::overflow_error("Qwen3.5 Host cache budget anchor count exceeds uint32");
-    }
-    const std::uint64_t state_slots = mandatory_images(anchors);
-    if (state_slots > std::numeric_limits<std::uint32_t>::max()) {
-        throw std::overflow_error("Qwen3.5 derived Host state capacity exceeds uint32");
-    }
-    const std::uint64_t state_bytes = state_slots * state_image_bytes;
-    if (state_bytes > budget / 2) {
-        throw std::invalid_argument(
-            "host cache budget is too small for the configured checkpoint inventory: " +
-            std::to_string(state_slots) + " Host state images x " +
-            std::to_string(state_image_bytes) + " B = " + std::to_string(state_bytes) +
-            " B exceeds half the " + std::to_string(budget) + " B budget (private continuations " +
-            std::to_string(private_capacity) + ", shared prefixes " +
-            std::to_string(shared_capacity) + ", anchors " + std::to_string(anchors) +
-            "); reduce --max-private-continuations / --max-long-anchors-per-continuation or "
-            "raise --host-cache-mib");
-    }
-    cache.max_long_anchors_per_continuation = static_cast<std::uint32_t>(anchors);
-    cache.host_state_slots                  = static_cast<std::uint32_t>(state_slots);
-    cache.host_kv_capacity_bytes            = static_cast<std::size_t>(budget - state_bytes);
-}
-
-std::uint32_t vision_item_token_bound(std::uint32_t capacity, const models::LoadOptions& features) {
+std::uint32_t vision_item_token_bound(const VisionConfig& tower, std::uint32_t capacity,
+                                      const models::LoadOptions& features) {
     // Zero means "no caller-imposed bound", the same meaning FrontendOptions gives it (its
     // bound_merged_tokens helper returns without clamping). Treating it as one token instead sized
     // the Vision workspace for a single merged token, after which request planning rejected every
     // ordinary image.
-    const std::uint32_t requested = features.vision_max_merged_tokens == 0
-                                        ? kMaximumVisionItemTokens
-                                        : features.vision_max_merged_tokens;
-    return static_cast<std::uint32_t>(
-        std::min<std::uint64_t>({capacity, kMaximumVisionItemTokens, requested}));
+    const std::uint64_t largest =
+        tower.window_merger ? kMaximumSlicedItemTokens : kMaximumVisionItemTokens;
+    const std::uint64_t requested =
+        features.vision_max_merged_tokens == 0 ? largest : features.vision_max_merged_tokens;
+    return static_cast<std::uint32_t>(std::min<std::uint64_t>({capacity, largest, requested}));
+}
+
+std::uint32_t media_item_token_bound(const Config& config, std::uint32_t capacity,
+                                     const models::LoadOptions& features) {
+    std::uint32_t out = 0;
+    if (config.vision) { out = vision_item_token_bound(*config.vision, capacity, features); }
+    // A window of sound is encoded whole, whatever a context leaves of it.
+    if (config.audio) { out = std::max(out, config.audio->window_tokens()); }
+    return out;
 }
 
 // The rotation past the native window, as every family resolves it (rope_scaling.h); this family
 // takes YaRN and linear position interpolation alike, for its text and MTP layers.
 ops::RopeYarn planned_rope_yarn(const execution::Parameters& parameters,
                                 const EngineOptions& options) {
-    return runtime::resolve_rope_scaling(options,
-                                         parameters.model.config().text.max_position_embeddings,
-                                         runtime::kQwen35RopeScaling)
+    const auto& text = parameters.model.config().text;
+    return runtime::resolve_rope_scaling(
+               options, text.max_position_embeddings, runtime::kQwen35RopeScaling,
+               text.rope_parameters ? text.rope_parameters->yarn_factor : 1.0F)
         .yarn;
 }
 
@@ -2330,7 +2291,8 @@ make_sequence_planner_impl(const execution::Parameters& parameters, DeviceContex
         .kv_recall                  = planned_kv_recall(parameters, device, options),
         .features                   = models::load_options(options),
         .expert_cache_bytes         = options.expert_cache_bytes,
-        .use_cuda_graph             = options.cuda_graph_mode == CudaGraphMode::On,
+        .use_cuda_graph             = options.cuda_graph_mode != CudaGraphMode::Off,
+        .allow_eager_on_oom         = options.cuda_graph_mode == CudaGraphMode::Auto,
         .cuda_graph_allowance_bytes = options.cuda_graph_allowance_bytes,
         .graph_price                = graph_price(device),
         .causal_scoring             = options.purpose == EnginePurpose::CausalScoring,
@@ -2345,6 +2307,9 @@ make_sequence_planner_impl(const execution::Parameters& parameters, DeviceContex
         .steering_adapters          = static_cast<std::uint32_t>(options.lora_adapters.size()),
         .steering_vectors           = !options.control_vectors.empty(),
     };
+    for (std::size_t rank = 0; rank < device.size(); ++rank) {
+        inputs.rank_devices.push_back(device.rank(rank).device);
+    }
     const std::uint32_t logical_pages = page_count(inputs.capacity);
     // Injected graft prefixes hold their Main pages for good, on top of what requests use.
     const std::uint64_t minimum_pages64 =
@@ -2373,28 +2338,28 @@ make_sequence_planner_impl(const execution::Parameters& parameters, DeviceContex
     for (const std::size_t bytes : planner->minimum->extra_rank_reservation_bytes) {
         planner->curve.extra_ranks.push_back({.minimum_device_reservation_bytes = bytes});
     }
-    // The Device state slots beyond one per lane: the hybrid cache's snapshot slots (at least one;
-    // a default count yields to the capacity asked for) or the catalog's checkpoint slots that
-    // --device-state-slots sets, beside the ones direct grafts hold for good. A plan with one slot
-    // fewer prices each.
+    // Price one snapshot slot. Direct grafts pin their slots for the lifetime of the model.
     const ContextCacheOptions& cache = inputs.context_cache;
     if (cache.enabled && cache.device_state_slots) {
-        const bool hybrid          = cache.mode == ContextCacheMode::Hybrid;
         const std::uint32_t slots  = *cache.device_state_slots;
-        const std::uint32_t pinned = hybrid ? 0U : count_direct_grafts(options.grafts);
-        const std::uint32_t fewest = hybrid ? 1U : 0U;
+        const std::uint32_t pinned = count_direct_grafts(options.grafts);
+        const std::uint32_t fewest =
+            cache.hybrid.fit_device_snapshot_slots ? 1U : 0U;
         if (slots < pinned + fewest) {
             throw std::logic_error("Qwen3.5 context cache options are not normalized");
         }
         runtime::SequenceCapacityCurve& curve = planner->curve;
         curve.state_slots           = slots - pinned;
         curve.minimum_state_slots   = fewest;
-        curve.state_slots_automatic = hybrid && cache.hybrid.fit_device_snapshot_slots;
-        curve.state_slot_option     = hybrid ? "--device-snapshot-slots" : "--device-state-slots";
+        curve.state_slots_automatic = cache.hybrid.fit_device_snapshot_slots;
+        curve.state_slot_option     = fewest ? "--device-snapshot-slots" : "--device-state-slots";
         if (curve.state_slots > fewest) {
             SequencePlanningInputs fewer           = inputs;
             fewer.context_cache.device_state_slots = slots - 1U;
-            if (hybrid) { fewer.context_cache.hybrid.device_snapshot_slots = slots - 1U; }
+            fewer.context_cache.hybrid.device_snapshot_slots = slots - pinned - 1U;
+            // Measure one checkpoint image, without adding a separate stop hold
+            // when this synthetic plan crosses the zero-slot boundary.
+            fewer.context_cache.stop_hold_images = false;
             const auto smaller = build_sequence_candidate(fewer, minimum_pages);
             const auto& larger = *planner->minimum;
             if (smaller->device_reservation_bytes >= larger.device_reservation_bytes) {
