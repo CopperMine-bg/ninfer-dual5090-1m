@@ -72,25 +72,30 @@ def test_replace_resource(tmp_path):
 
 def test_share_equal(tmp_path):
     src, dst = tmp_path / "copies", tmp_path / "once"
-    specs = [
-        TensorSpec(k, (32, 256), "gguf_q4_0", "gguf_blocks_v1") for k in ("a", "b", "c")
-    ] + [TensorSpec("d", (16, 512), "gguf_q4_0", "gguf_blocks_v1")]
+    specs = (
+        [TensorSpec(k, (512, 256), "gguf_q4_0", "gguf_blocks_v1") for k in "abc"]
+        + [TensorSpec("d", (256, 512), "gguf_q4_0", "gguf_blocks_v1")]
+        + [TensorSpec(k, (32, 256), "gguf_q4_0", "gguf_blocks_v1") for k in "ef"]
+    )
     bindings = {f"text/layers/{i}/x": {"object": k} for i, k in enumerate("abcd")}
+    bindings |= {f"text/layers/{i}/y": {"object": k} for i, k in enumerate("ef")}
     bindings["text/layers/4/x"] = {"parts": [{"object": "b", "range": [256, 1024]}]}
     uses = [
         {"parameter": "text/layers/1/x", "input": "y", "activation_policy": "AllowA8"}
     ]
-    data = {k: bytes([7 if k == "c" else 1]) * 4608 for k in "abcd"}
+    data = {
+        k: bytes([7 if k == "c" else 1]) * (4608 if k in "ef" else 73728) for k in "abcdef"
+    }
     with ArtifactWriter(
         src, specs, components={"text": {"config": {}}}, bindings=bindings, uses=uses
     ) as w:
-        for k in "abcd":
+        for k in "abcdef":
             w.write_object(k, data[k])
     repack(src, dst, share_equal=True)
     with Artifact(src) as old, Artifact(dst) as new:
         verify(new)
-        # Equal bytes of another shape stay, and so do other bytes of an equal shape.
-        assert [obj.id for obj in new.objects] == ["a", "c", "d"]
+        # Equal bytes of another shape stay, other bytes of an equal shape, and small tensors.
+        assert [obj.id for obj in new.objects] == ["a", "c", "d", "e", "f"]
         assert new.directory.bindings["text/layers/1/x"] == {"object": "a"}
         assert new.directory.bindings["text/layers/4/x"]["parts"][0] == {
             "object": "a",
@@ -102,6 +107,40 @@ def test_share_equal(tmp_path):
     repack(src, v3, version=3)
     with pytest.raises(ArtifactError, match="v4"):
         repack(v3, tmp_path / "bad", share_equal=True)
+
+
+def test_share_equal_and_group(tmp_path):
+    src, once, late, both = (tmp_path / k for k in ("copies", "once", "late", "both"))
+    names = [(i, k) for i in range(2) for k in ("gate", "up", "down")]
+    specs = [
+        TensorSpec(f"{k}{i}", (512, 256), "gguf_q4_0", "gguf_blocks_v1") for i, k in names
+    ]
+    bindings = {
+        f"text/layers/{i}/moe/experts/{e}/{k}": {
+            "parts": [{"object": f"{k}{i}", "range": [65536 * e, 65536 * (e + 1)]}]
+        }
+        for i, k in names
+        for e in range(2)
+    }
+    with ArtifactWriter(
+        src, specs, components={"text": {"config": {}}}, bindings=bindings
+    ) as w:
+        for i, k in names:
+            # The second layer has gates of its own; gates and downs of the first are equal.
+            own = i if k == "gate" else 0
+            w.write_object(
+                f"{k}{i}", bytes((len(k) + own + j // 97) % 256 for j in range(73728))
+            )
+    repack(src, once, share_equal=True)
+    repack(once, late, group=True)
+    repack(src, both, share_equal=True, group=True)
+    with Artifact(src) as old, Artifact(late) as a, Artifact(both) as b:
+        assert [obj.id for obj in a.objects] == ["gate0", "up0", "gate1"]
+        assert a.storage.extents and a.storage.extents == b.storage.extents
+        for new in (a, b):
+            verify(new)
+            for obj in new.objects:
+                assert new.read_object(obj.id) == old.read_object(obj.id)
 
 
 def test_paged_and_grouped(tmp_path):

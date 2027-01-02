@@ -34,14 +34,14 @@ def _spec(obj):
     return TensorSpec(obj.id, obj.shape, obj.format, obj.layout, obj.divisors)
 
 
-def plan_storage(directory, objects, *, group=False, pages=False, order=None):
+def plan_storage(bindings, objects, *, group=False, pages=False, order=None):
     """Permute encoded row ranges and their scales. The logical bank and bindings stay intact."""
     if not group and not pages:
         return v4.Storage()
     by_id = {obj.id: obj for obj in objects}
     groups = defaultdict(dict)
     tables = {}
-    for name, binding in directory.bindings.items():
+    for name, binding in bindings.items():
         match = re.fullmatch(r"(.*/moe)/experts/(\d+)/(gate|up|down)", name)
         table = name in ("ngram/table", "engram/table")
         if not ((match and group) or (table and pages)):
@@ -103,11 +103,16 @@ def plan_storage(directory, objects, *, group=False, pages=False, order=None):
         )
     spans = {}
     for layer, experts in by_layer.items():
-        for _, triplet in experts:
+        for at, (expert, triplet) in enumerate(experts):
+            # Equal experts that share a range lie with the first of them.
+            own = []
             for start, size in triplet:
-                if start in spans:
-                    raise ArtifactError("duplicate expert range")
-                spans[start] = (size, layer)
+                if start not in spans:
+                    spans[start] = (size, layer)
+                    own.append((start, size))
+                elif spans[start][0] != size:
+                    raise ArtifactError("overlapping projections")
+            experts[at] = (expert, own)
     todo = sorted(list(spans) + list(tables))
     if order is not None and set(order) != set(by_layer):
         raise ArtifactError("expert order must cover all routed layers")
@@ -176,15 +181,19 @@ def verify(artifact):
             pass
 
 
+# Layers that read one tensor stay on one device, so a smaller one is not worth sharing.
+SHARED_BYTES = 64 << 10
+
+
 def equal_tensors(artifact):
-    """Map the id of each tensor whose bytes an earlier one of the same format, shape and layout
-    holds to the id of that one. The stored digests tell them apart, so a v3 file has none to
-    compare."""
+    """Map the id of each tensor of at least SHARED_BYTES whose bytes an earlier one of the same
+    format, shape and layout holds to the id of that one. The stored digests tell them apart, so a
+    v3 file has none to compare."""
     if not artifact.hashes:
         raise ArtifactError("sharing equal tensors reads the digests of a v4 artifact")
     first, found = {}, {}
     for i, obj in enumerate(artifact.objects):
-        if isinstance(obj, ResourceObject):
+        if isinstance(obj, ResourceObject) or obj.bytes < SHARED_BYTES:
             continue
         at = 64 + 32 * i
         key = (obj.format, obj.shape, obj.layout, obj.divisors, artifact.hashes[at : at + 32])
@@ -346,16 +355,15 @@ def repack(
             raise ArtifactError("v3 cannot preserve embedded expert profile")
         if order is not None:
             group = True
-        if group and shared:
-            raise ArtifactError("group the experts of an artifact before it shares equal tensors")
+        bindings = _rebound(d.bindings, shared)
         storage = plan_storage(
-            d, plan_objects(specs), group=group, pages=pages, order=order
+            bindings, plan_objects(specs), group=group, pages=pages, order=order
         )
         with ArtifactWriter(
             output,
             specs,
             components=d.components,
-            bindings=_rebound(d.bindings, shared),
+            bindings=bindings,
             uses=_rebound(d.uses, shared),
             metadata=d.metadata,
             provenance=d.provenance,
@@ -399,8 +407,7 @@ def main():
     p.add_argument(
         "--share-equal",
         action="store_true",
-        help="store tensors of equal bytes once, such as the blocks that Agnes-3.1 repeats; not "
-        "with --group-experts",
+        help="store tensors of equal bytes once, such as the blocks that Agnes-3.1 repeats",
     )
     p.add_argument(
         "--resource",

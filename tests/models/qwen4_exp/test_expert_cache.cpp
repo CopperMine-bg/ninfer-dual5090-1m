@@ -844,7 +844,7 @@ int exchange_passes(DeviceContext& device, bool exchanged, bool lent, int shared
     }
     for (auto& layer : banks) {
         for (int k = 0; k < 2; ++k) {
-            Bank& bank = *layer[k];
+            Bank& bank                   = *layer[k];
             bank.homes[kPartly]          = bank.pointers[kPartly];
             bank.located[kPartly].pinned = static_cast<const std::byte*>(bank.pointers[kPartly]);
             bank.table.copy_from_host(bank.homes.data(), bank.homes.size() * sizeof(void*));

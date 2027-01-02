@@ -71,12 +71,18 @@ __host__ __device__ std::uint64_t down_bytes(int layer, int expert, std::uint64_
     return kDown - std::uint64_t(layer) * step - std::uint64_t(expert % 3) * mix;
 }
 
+// The layer whose bytes an expert holds: the first `alike` of layer 1 are layer 0's.
+__host__ __device__ int origin(int layer, int expert, int alike) {
+    return layer == 1 && expert < alike ? 0 : layer;
+}
+
 __global__ void inspect(const void* const* table, const std::int32_t* ids, int pairs, int layer,
                         unsigned long long* failures, unsigned long long* visited,
-                        std::uint64_t step = 256, std::uint64_t mix = 0) {
+                        std::uint64_t step = 256, std::uint64_t mix = 0, int alike = 0) {
     const int p = blockIdx.x;
     if (p >= pairs || ids[p] < 0) { return; }
     const int expert = ids[p];
+    const int held   = origin(layer, expert, alike);
     if (threadIdx.x == 0) { atomicAdd(visited, 1ull); }
     for (int b = 0; b < 2; ++b) {
         const auto* data = static_cast<const unsigned char*>(table[(b ? 3 : 2) * kExperts + expert]);
@@ -84,14 +90,14 @@ __global__ void inspect(const void* const* table, const std::int32_t* ids, int p
         const auto bytes = b ? down_bytes(layer, expert, step, mix) : kGu;
         // Every represented byte, its last byte, and every tail byte.
         for (std::uint64_t at = threadIdx.x; at < bytes; at += blockDim.x) {
-            if (data[at] != signature(layer, expert, b, at)) { atomicAdd(failures, 1ull); }
+            if (data[at] != signature(held, expert, b, at)) { atomicAdd(failures, 1ull); }
         }
-        if (data[bytes - 1] != signature(layer, expert, b, bytes - 1)) { atomicAdd(failures, 1ull); }
+        if (data[bytes - 1] != signature(held, expert, b, bytes - 1)) { atomicAdd(failures, 1ull); }
         // A kernel may read kTail bytes past a blob: zeros, or in a layer bank the next expert of
         // the same layer and blob, laid out as in a resident bank.
         for (int at = threadIdx.x; at < kTail; at += blockDim.x) {
             const unsigned char value = data[bytes + at];
-            if (value && (expert + 1 == kExperts || value != signature(layer, expert + 1, b, at))) {
+            if (value && (expert + 1 == kExperts || value != signature(origin(layer, expert + 1, alike), expert + 1, b, at))) {
                 atomicAdd(failures, 1ull);
             }
         }
@@ -130,14 +136,15 @@ __global__ void listed(const std::int32_t* set, int pairs, const std::int32_t* l
 
 // Four layers of sixteen experts, each a [gate; up] blob and a down blob whose layer l is `step`
 // bytes shorter than layer l - 1's: with the default step every layer's slots need their own room.
-// With a `mix` a layer's own experts need rooms of three sizes.
+// With a `mix` a layer's own experts need rooms of three sizes. The first `alike` experts of layer 1
+// are layer 0's.
 struct Fixture {
     std::vector<std::unique_ptr<PinnedHostBuffer>> pinned;
     std::vector<ExpertDeliveryLayer> layers;
     std::vector<std::filesystem::path> paths;
 
     explicit Fixture(bool disk, const std::filesystem::path& directory, std::uint64_t step = 256,
-                     std::uint64_t mix = 0) {
+                     std::uint64_t mix = 0, int alike = 0) {
         std::array<std::ofstream, 2> output;
         if (disk) {
             for (int i = 0; i < 2; ++i) {
@@ -168,7 +175,9 @@ struct Fixture {
                     blob.bytes     = b ? down_bytes(l, e, step, mix) : kGu;
                     blob.zero_tail = kTail;
                     std::vector<unsigned char> data(blob.bytes);
-                    for (std::uint64_t i = 0; i < blob.bytes; ++i) { data[i] = signature(l, e, b, i); }
+                    for (std::uint64_t i = 0; i < blob.bytes; ++i) {
+                        data[i] = signature(origin(l, e, alike), e, b, i);
+                    }
                     if (disk) {
                         const auto split = blob.bytes / 3;
                         output[0].write(reinterpret_cast<const char*>(data.data()), split);
@@ -491,13 +500,22 @@ void pin_half(Fixture& fixture) {
 // Host memory holds every other expert and the files hold all: the experts that leave the cache take
 // the pinned places of those it holds (ExpertDeliveryOptions::exchange). Every byte a call reads is
 // its expert's own through evictions, rounds, a replayed graph, a failed read and a smaller cache,
-// and the same calls read less from the files than without the exchange.
-int exchanged(DeviceContext& device, const std::filesystem::path& path) {
+// and the same calls read less from the files than without the exchange. The first `alike` experts of
+// two layers share their places, as in an artifact that stores equal layers once.
+int exchanged(DeviceContext& device, const std::filesystem::path& path, int alike = 0) {
     std::uint64_t read[2]{}, returned = 0;
     bool ok = true;
     for (const bool exchange : {false, true}) {
-        Fixture fixture(true, path, 0);
+        Fixture fixture(true, path, 0, 0, alike);
         pin_half(fixture);
+        for (int e = 0; e < alike; e += 2) {
+            for (std::size_t b = 0; b < 2; ++b) {
+                const auto& first   = fixture.layers[0].experts[std::size_t(e)][b];
+                auto& again         = fixture.layers[1].experts[std::size_t(e)][b];
+                again.pinned        = first.pinned;
+                again.pinned_region = first.pinned_region;
+            }
+        }
         ExpertDeliveryOptions options;
         options.copy_kernel   = copy_kernel;
         options.pair_capacity = kPairs;
@@ -536,7 +554,7 @@ int exchanged(DeviceContext& device, const std::filesystem::path& path) {
                     inspect<<<kRouted, 32, 0, device.stream>>>(
                         delivery.tables(l), set, kRouted, l,
                         static_cast<unsigned long long*>(failures.p),
-                        static_cast<unsigned long long*>(visited.p), 0, 0);
+                        static_cast<unsigned long long*>(visited.p), 0, 0, alike);
                 };
                 look(call.cached_ids);
                 delivery.await(device.stream);
@@ -615,8 +633,8 @@ int exchanged(DeviceContext& device, const std::filesystem::path& path) {
         failures.copy_to_host(&bad, 8);
         visited.copy_to_host(&count, 8);
         ok = ok && bad == 0 && count == passes * kLayers * kRouted;
-        std::printf("experts exchanged=%d returned=%llu read=%llu bad=%llu pairs=%llu of %llu\n",
-                    int(exchange), static_cast<unsigned long long>(returned),
+        std::printf("experts exchanged=%d alike=%d returned=%llu read=%llu bad=%llu pairs=%llu of %llu\n",
+                    int(exchange), alike, static_cast<unsigned long long>(returned),
                     static_cast<unsigned long long>(read[exchange]), bad, count,
                     static_cast<unsigned long long>(passes * kLayers * kRouted));
         CUDA_CHECK(cudaGraphExecDestroy(executable));
@@ -2192,7 +2210,7 @@ int main(int argc, char** argv) {
             int bad = 0;
             for (const bool copy : {false, true}) {
                 copy_kernel = copy;
-                bad += exchanged(device, path) + cpu_keeps(device, path) +
+                bad += exchanged(device, path) + exchanged(device, path, 8) + cpu_keeps(device, path) +
                 exchanged_beside_cpu(device, path);
             }
             return bad ? 1 : 0;
@@ -2227,7 +2245,7 @@ int main(int argc, char** argv) {
             failures += tier_policy(device);
             for (const bool mixed : {false, true}) { failures += slot_pools(device, mixed); }
             failures += lent_uneven(device);
-            failures += exchanged(device, path) + cpu_keeps(device, path) +
+            failures += exchanged(device, path) + exchanged(device, path, 8) + cpu_keeps(device, path) +
                 exchanged_beside_cpu(device, path);
             failures += alignment(device);
             for (bool disk : {false, true}) {
