@@ -110,6 +110,7 @@ public:
     void require_mapped(ObjectHandle object);
     [[nodiscard]] std::span<const std::byte> host_object(ObjectHandle object);
     [[nodiscard]] ObjectHandle resource(std::string_view component, std::string_view role);
+    [[nodiscard]] bool has_resource(std::string_view component, std::string_view role) const;
     [[nodiscard]] HostValues values(const Binding& binding, std::optional<QType> format = {});
     // evictable_alignment aligns the start of the evictable tail (an eviction pool's chunk size)
     // so borrowing whole chunks never touches a resident object.

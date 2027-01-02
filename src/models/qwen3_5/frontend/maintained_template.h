@@ -27,6 +27,9 @@ struct MaintainedTemplate {
 // same prompt but for two cases: an assistant prefill, which the official text puts behind an empty
 // reasoning block, and tool results in front of a conversation, whose user header the official text
 // leaves out.
+//
+// MiniCPM-o 5.5's official text refuses the same conversations and every video part; the maintained
+// one leaves a video for the processor to expand.
 [[nodiscard]] std::optional<MaintainedTemplate> maintained_template(std::string_view stored);
 
 } // namespace ninfer::models::qwen3_5::frontend

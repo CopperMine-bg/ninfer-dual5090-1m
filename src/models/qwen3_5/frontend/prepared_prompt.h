@@ -28,6 +28,8 @@ inline constexpr std::uint64_t kRawPatchesPerVisionToken  = 4;
 // One item's execution capacity. A prompt's items pass through the Vision tower one at a time, so
 // their sum is bounded only by the context and the media live-byte capacity.
 inline constexpr std::uint64_t kMaximumVisionItemTokens = 16'384;
+// The same of a tower that reads a large picture in slices: at most this many for all slices.
+inline constexpr std::uint64_t kMaximumSlicedItemTokens = 1'024;
 inline constexpr std::uint64_t kMaximumVisionItemRawPatches =
     kMaximumVisionItemTokens * kRawPatchesPerVisionToken;
 

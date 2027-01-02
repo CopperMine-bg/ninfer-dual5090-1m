@@ -42,6 +42,7 @@ HOST_DATA = {
     'src/runtime/engine/device_profiles.json': 'src/runtime/engine/device_profiles_builtin.cpp.in',
     'tools/chat_templates/qwen3_6.jinja': 'src/models/qwen3_5/frontend/maintained_template.cpp.in',
     'tools/chat_templates/qwen3_8.jinja': 'src/models/qwen3_5/frontend/maintained_template.cpp.in',
+    'tools/chat_templates/minicpm_o_5_5.jinja': 'src/models/qwen3_5/frontend/maintained_template.cpp.in',
     'tools/convert/templates/deepseek_v41/chat_template.jinja': 'src/models/qwen3_5/frontend/maintained_template.cpp.in',
 }
 

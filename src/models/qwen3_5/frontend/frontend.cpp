@@ -163,9 +163,42 @@ void validate_pixel_pipeline(const Json& config, std::string_view resource) {
     }
 }
 
+// The release's MiniCPMVImageProcessor: normalization to [-1, 1], 16 patches a prompt position, and
+// `patch_features` values a patch row of the artifact's tower.
+fi::MiniCpmMediaOptions minicpm_media_options(const Json& config) {
+    constexpr std::string_view kResource = "preprocessor_config.json";
+    fi::MiniCpmMediaOptions out;
+    out.patch      = static_cast<int>(require_integer(config, "patch_size", kResource));
+    out.scale      = static_cast<int>(require_integer(config, "scale_resolution", kResource));
+    out.max_slices = static_cast<int>(require_integer(config, "max_slice_nums", kResource));
+    out.image_ids  = config.value("use_image_id", true);
+    if (!config.value("slice_mode", true)) { out.max_slices = 1; }
+    if (out.patch != 14 || out.scale <= 0 || out.scale > 980 || out.max_slices <= 0 ||
+        out.max_slices > 64 || config.value("downsample_mode", std::string("16x")) != "16x") {
+        throw std::invalid_argument(
+            "preprocessor_config.json does not match the compiled MiniCPM-o patch geometry");
+    }
+    for (const char* field : {"norm_mean", "norm_std"}) {
+        const Json& values = config.at(field);
+        if (!values.is_array() || values.size() != 3 ||
+            std::any_of(values.begin(), values.end(), [](const Json& value) {
+                return !value.is_number() || value.get<double>() != 0.5;
+            })) {
+            throw std::invalid_argument(
+                "preprocessor_config.json normalization does not match the compiled pixels");
+        }
+    }
+    return out;
+}
+
 fi::ProcessorOptions processor_options(const FrontendResources& resources) {
     const Json image =
         parse_resource_json(resources.preprocessor_config_json, "preprocessor_config.json");
+    if (image.contains("scale_resolution")) {
+        fi::ProcessorOptions options;
+        options.minicpm = minicpm_media_options(image);
+        return options;
+    }
     const Json video = parse_resource_json(resources.video_preprocessor_config_json,
                                            "video_preprocessor_config.json");
     validate_pixel_pipeline(image, "preprocessor_config.json");
@@ -413,7 +446,8 @@ fi::MuseMediaOptions muse_media_options(const FrontendResources& resources) {
 void validate_tokenizer_config(const FrontendResources& resources) {
     const Json tokenizer_config =
         parse_resource_json(resources.tokenizer_config_json, "tokenizer_config.json");
-    if (tokenizer_config.value("add_bos_token", true) ||
+    // Qwen's tokenizer class adds no BOS unless told to, so a release may leave the field out.
+    if (tokenizer_config.value("add_bos_token", false) ||
         tokenizer_config.value("add_prefix_space", true)) {
         throw std::invalid_argument(
             "tokenizer_config.json does not match Qwen3.5 tokenizer prefix semantics");
@@ -756,24 +790,45 @@ VisionItem convert_vision_item(fi::VisionItem item) {
     return result;
 }
 
-void append_vision_execution_items(PreparedPromptData& result, VisionItem item,
-                                   std::shared_ptr<const PreparedMediaPayload> payload,
-                                   std::uint32_t batch_tokens) {
-    if (batch_tokens == 0 || item.modality != PromptModality::Video) {
+// The tower's units: patches a prompt position, values a patch, and the most positions one run of
+// temporal groups takes (0: a video whole).
+struct VisionUnits {
+    std::uint64_t patches_per_token = kRawPatchesPerVisionToken;
+    std::size_t patch_features      = kPreparedVisionPatchFeatures;
+    std::uint32_t batch_tokens      = 0;
+};
+
+// `patches` patches of `payload` from the patch `first` on.
+std::shared_ptr<const PreparedMediaPayload>
+payload_view(const std::shared_ptr<const PreparedMediaPayload>& payload, std::size_t first,
+             std::size_t patches, const VisionUnits& units) {
+    auto view            = std::make_shared<PreparedMediaPayload>();
+    view->backing        = payload->backing ? payload->backing : payload;
+    view->backing_offset = payload->backing_offset + first * units.patch_features;
+    view->patch_elements = patches * units.patch_features;
+    return view;
+}
+
+// The item in runs of its temporal groups, which the tower encodes apart.
+void append_vision_groups(PreparedPromptData& result, VisionItem item,
+                          std::shared_ptr<const PreparedMediaPayload> payload,
+                          const VisionUnits& units) {
+    if (units.batch_tokens == 0 || item.grid.temporal == 1) {
         result.vision_items.push_back(std::move(item));
         result.media_payloads.push_back(std::move(payload));
         return;
     }
     const std::size_t groups        = item.grid.temporal;
     const std::size_t group_patches = std::size_t(item.grid.height) * item.grid.width;
-    const std::size_t group_tokens  = group_patches / kRawPatchesPerVisionToken;
-    if (!group_tokens || group_tokens > batch_tokens || !payload ||
-        item.token_spans.size() != groups || item.timestamps.size() != groups ||
+    const std::size_t group_tokens  = group_patches / units.patches_per_token;
+    if (!group_tokens || group_tokens > units.batch_tokens || !payload ||
+        item.token_spans.size() != groups ||
+        (!item.timestamps.empty() && item.timestamps.size() != groups) ||
         item.patch_count != groups * group_patches ||
-        payload->patch_elements != item.patch_count * kPreparedVisionPatchFeatures) {
+        payload->patch_elements != item.patch_count * units.patch_features) {
         throw std::logic_error("invalid native video execution geometry");
     }
-    const std::size_t per_batch = batch_tokens / group_tokens;
+    const std::size_t per_batch = units.batch_tokens / group_tokens;
     if (groups <= per_batch) {
         result.vision_items.push_back(std::move(item));
         result.media_payloads.push_back(std::move(payload));
@@ -788,17 +843,48 @@ void append_vision_execution_items(PreparedPromptData& result, VisionItem item,
         slice.patch_begin    = item.patch_begin + first * group_patches;
         slice.patch_count    = count * group_patches;
         slice.content_digest = item.content_digest;
-        slice.timestamps.assign(item.timestamps.begin() + first,
-                                item.timestamps.begin() + first + count);
+        if (!item.timestamps.empty()) {
+            slice.timestamps.assign(item.timestamps.begin() + first,
+                                    item.timestamps.begin() + first + count);
+        }
         slice.token_spans.assign(item.token_spans.begin() + first,
                                  item.token_spans.begin() + first + count);
-        auto view            = std::make_shared<PreparedMediaPayload>();
-        view->backing        = payload;
-        view->backing_offset = first * group_patches * kPreparedVisionPatchFeatures;
-        view->patch_elements = slice.patch_count * kPreparedVisionPatchFeatures;
+        auto view = payload_view(payload, first * group_patches, slice.patch_count, units);
         result.vision_items.push_back(std::move(slice));
         result.media_payloads.push_back(std::move(view));
     }
+}
+
+// The tower's items of one input: itself, or a MiniCPM-o picture's thumbnail and then its slices,
+// which share a grid of their own.
+void append_vision_execution_items(PreparedPromptData& result, fi::VisionItem input,
+                                   std::shared_ptr<const PreparedMediaPayload> payload,
+                                   const VisionUnits& units) {
+    const fi::SliceGrid slices = input.slices;
+    VisionItem item            = convert_vision_item(std::move(input));
+    if (slices.count() == 0) {
+        append_vision_groups(result, std::move(item), std::move(payload), units);
+        return;
+    }
+    const std::size_t thumbnail_patches = std::size_t(item.grid.height) * item.grid.width;
+    const std::size_t slice_patches =
+        std::size_t(slices.count()) * std::size_t(slices.h) * std::size_t(slices.w);
+    if (item.grid.temporal != 1 || !payload ||
+        item.patch_count != thumbnail_patches + slice_patches ||
+        item.token_spans.size() != std::size_t(slices.count()) + 1) {
+        throw std::logic_error("invalid sliced picture execution geometry");
+    }
+    VisionItem tiles = item;
+    item.patch_count = thumbnail_patches;
+    item.token_spans.resize(1);
+    tiles.grid = {.temporal = slices.count(), .height = slices.h, .width = slices.w};
+    tiles.patch_begin += thumbnail_patches;
+    tiles.patch_count = slice_patches;
+    tiles.token_spans.erase(tiles.token_spans.begin());
+    append_vision_groups(result, std::move(item), payload_view(payload, 0, thumbnail_patches, units),
+                         units);
+    append_vision_groups(result, std::move(tiles),
+                         payload_view(payload, thumbnail_patches, slice_patches, units), units);
 }
 
 StopPolicy merge_stop_policy(const fi::Tokenizer& tokenizer, const StopPolicy& caller) {
@@ -1355,6 +1441,16 @@ public:
             }
             g.image_tokens = std::min(g.image_tokens, g.max_tokens);
             g.video_tokens = std::min(g.video_tokens, g.max_tokens);
+        } else if (processor.minicpm) {
+            fi::MiniCpmMediaOptions& k = *processor.minicpm;
+            k.patch_features           = static_cast<int>(resources.vision_patch_features);
+            if (options.vision_max_merged_tokens != 0) {
+                k.max_tokens   = std::min(k.max_tokens, options.vision_max_merged_tokens);
+                k.frame_tokens = std::min(k.frame_tokens, options.vision_max_merged_tokens);
+            }
+            vision_units.batch_tokens = std::max(k.max_tokens, k.frame_tokens);
+            // Each sampled frame becomes its patches as it is decoded; bound the source work apart.
+            processor.max_decoded_video_pixels = 8ULL << 30;
         } else {
             fi::bound_merged_tokens(processor, options.vision_max_merged_tokens);
         }
@@ -1367,10 +1463,11 @@ public:
         if (options.vision_adaptive_video && vision_enabled &&
             (options.architecture == Architecture::Qwen4Exp ||
              options.architecture == Architecture::Qwen4)) {
-            video_batch_tokens = options.vision_max_merged_tokens == 0
+            vision_units.batch_tokens = options.vision_max_merged_tokens == 0
                                      ? static_cast<std::uint32_t>(kMaximumVisionItemTokens)
                                      : options.vision_max_merged_tokens;
-            processor.video_group_tokens = std::max<std::uint32_t>(1, video_batch_tokens / 2);
+            processor.video_group_tokens =
+                std::max<std::uint32_t>(1, vision_units.batch_tokens / 2);
             // Bound source work separately from retained frames (each is resized immediately).
             processor.max_decoded_video_pixels = 8ULL << 30;
         }
@@ -1394,14 +1491,19 @@ public:
             : deepseek_media ? std::uint64_t(processor.deepseek->merge) * processor.deepseek->merge
             : hy_media       ? std::uint64_t(processor.hy->merge) * processor.hy->merge
             : gemma_media  ? std::uint64_t(processor.gemma->pooling) * processor.gemma->pooling
-                           : kRawPatchesPerVisionToken;
+            : processor.minicpm
+                ? std::uint64_t(processor.minicpm->cell) * processor.minicpm->cell
+                : kRawPatchesPerVisionToken;
         const std::uint64_t patch_features =
             muse_media ? std::uint64_t(6) * processor.muse->patch * processor.muse->patch
             : grid_media       ? std::uint64_t(3) * processor.image_grid->patch * processor.image_grid->patch
             : deepseek_media ? std::uint64_t(3) * processor.deepseek->patch * processor.deepseek->patch
             : hy_media       ? std::uint64_t(3) * processor.hy->patch * processor.hy->patch
             : gemma_media  ? std::uint64_t(3) * processor.gemma->patch * processor.gemma->patch
-                           : kPreparedVisionPatchFeatures;
+            : processor.minicpm ? std::uint64_t(processor.minicpm->patch_features)
+                                : kPreparedVisionPatchFeatures;
+        vision_units.patches_per_token = patches_per_token;
+        vision_units.patch_features    = patch_features;
         processor.max_vision_tokens = vision_tokens;
         processor.max_raw_patches =
             vision_tokens * std::max(patches_per_token, muse_video_side * muse_video_side);
@@ -1409,8 +1511,11 @@ public:
             processor.max_patch_bytes = options.media_live_bytes;
             const std::uint64_t token_bytes =
                 patches_per_token * patch_features * sizeof(std::uint16_t);
-            const std::uint64_t item_tokens =
-                std::min<std::uint64_t>(vision_tokens, kMaximumVisionItemTokens);
+            const std::uint64_t item_tokens = std::min<std::uint64_t>(
+                vision_tokens, processor.minicpm
+                                   ? std::uint64_t(processor.minicpm->frame_tokens) *
+                                         std::uint64_t(processor.minicpm->frames)
+                                   : kMaximumVisionItemTokens);
             if (item_tokens * token_bytes > options.media_live_bytes) {
                 throw std::invalid_argument(
                     "the media live-byte capacity (--media-live-mib) cannot hold one Vision item "
@@ -1690,7 +1795,7 @@ public:
     // The tokens of recent replies (ContextCacheHints::keep_sampled_tokens).
     std::shared_ptr<fi::SampledRuns> sampled_runs = std::make_shared<fi::SampledRuns>();
     fi::ProcessorOptions processor;
-    std::uint32_t video_batch_tokens = 0;
+    VisionUnits vision_units;
     std::shared_ptr<fi::MediaPreprocessCache> media_cache;
     StopPolicy defaults;
     ModelSamplingDefaults sampling;
@@ -2046,8 +2151,8 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
         }
         for (std::size_t i = 0; i < processed.vision_items.size(); ++i) {
             append_vision_execution_items(
-                result, convert_vision_item(std::move(processed.vision_items[i])),
-                std::move(processed.media_payloads[i]), impl_->video_batch_tokens);
+                result, std::move(processed.vision_items[i]),
+                std::move(processed.media_payloads[i]), impl_->vision_units);
         }
         result.prepare.media_items              = processed.stats.media_items;
         result.prepare.media_bytes              = processed.stats.media_bytes;

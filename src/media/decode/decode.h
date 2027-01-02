@@ -55,6 +55,7 @@ struct Video {
     double fps       = 0.0;
     double duration  = 0.0;
     std::vector<int> indices;
+    std::vector<double> times; // Seconds: the second each frame stands for
     std::vector<Image> frames;
 };
 
@@ -66,6 +67,7 @@ struct VideoInfo {
     double fps         = 0.0;
     double duration    = 0.0;
     std::vector<int> indices;
+    std::vector<double> times; // Seconds: the second each frame stands for
 };
 
 // Which source frames a video samples. Span: the count the target fps gives over the video's
@@ -75,10 +77,15 @@ struct VideoInfo {
 // frames * target fps / fps truncated, clamped to [min_frames, max_frames] and the frames, then
 // down to a whole number of min_frames groups, at torch.linspace(0, frames - 1, count) truncated;
 // every frame of a video of at most min_frames (vLLM's Muse Glimmer 1.5 sampler).
+// Seconds: what FFmpeg's fps filter takes, at target fps frames a second the last source frame
+// before the middle of each interval; a video of more than max_frames intervals is cut into tenths
+// of them, of which max_frames spread from the first to the last are taken (MiniCPM-o 5.5's
+// get_video_frame_audio_segments).
 enum class FrameSpacing {
     Span,
     Floor,
     Groups,
+    Seconds,
 };
 
 // Exact display geometry without RGB conversion. Image probing decodes the first displayed frame

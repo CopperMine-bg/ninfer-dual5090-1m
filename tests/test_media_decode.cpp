@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -219,9 +220,10 @@ constexpr std::array<std::array<int, 3>, 4> quadrant_colors = {{
 // palette moves one value of the fixtures by one; the other lossless formats decode exactly.
 constexpr int lossy_tolerance = 12;
 
-std::vector<std::uint8_t> read_fixture(std::string_view name) {
+std::vector<std::uint8_t> read_fixture(std::string_view name,
+                                       std::string_view folder = "tests/fixtures/media") {
     const std::string path =
-        std::string(NINFER_SOURCE_DIR) + "/tests/fixtures/media/" + std::string(name);
+        std::string(NINFER_SOURCE_DIR) + "/" + std::string(folder) + "/" + std::string(name);
     std::ifstream input(path, std::ios::binary);
     if (!input) { throw std::runtime_error("cannot read media fixture " + path); }
     return {std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
@@ -263,6 +265,40 @@ void test_listed_video_formats() {
                 expect_pixel(video.frames[frame], x, y, clip_colors[frame], tolerance,
                              std::string(name) + " frame " + std::to_string(frame));
             }
+        }
+    }
+}
+
+// FrameSpacing::Seconds takes the frames FFmpeg's fps filter keeps (`-vf fps=N` of this clip of 40
+// frames at 8 fps, each output frame found among the clip's own), and of a clip longer than the
+// limit that many of the frames `fps=10` keeps, from the first to the last.
+void test_second_spacing() {
+    namespace decode = ninfer::media::decode;
+    struct Case {
+        double fps;
+        int limit;
+        std::vector<int> indices;
+        std::vector<double> times;
+    };
+    const std::vector<Case> cases = {
+        {1.0, 64, {3, 11, 19, 27, 35}, {0, 1, 2, 3, 4}},
+        {2.0, 64, {1, 5, 9, 13, 17, 21, 25, 29, 33, 37}, {0, .5, 1, 1.5, 2, 2.5, 3, 3.5, 4, 4.5}},
+        {0.5, 64, {7, 23, 39}, {0, 2, 4}},
+        {1.0, 3, {0, 19, 39}, {0, 2.4, 4.9}},
+    };
+    const auto bytes = read_fixture("temporal_events.mp4", "examples/cli/media");
+    for (const Case& test : cases) {
+        const decode::Video video = decode::decode_video(bytes, {}, test.fps, 1, test.limit,
+                                                         decode::FrameSpacing::Seconds);
+        bool same = video.indices == test.indices && video.times.size() == test.times.size() &&
+                    video.frames.size() == test.indices.size();
+        for (std::size_t i = 0; same && i < test.times.size(); ++i) {
+            same = std::abs(video.times[i] - test.times[i]) < 1e-9;
+        }
+        if (!same) {
+            throw std::runtime_error("frames at " + std::to_string(test.fps) + " a second, at most " +
+                                     std::to_string(test.limit) + ": " +
+                                     std::to_string(video.indices.size()) + " frames");
         }
     }
 }
@@ -848,6 +884,7 @@ int main() {
         test_library_log_routing();
 #ifndef _WIN32
         test_listed_video_formats();
+        test_second_spacing();
         test_trimmed_video();
         test_display_matrix();
         test_listed_image_formats();

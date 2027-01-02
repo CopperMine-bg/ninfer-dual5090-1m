@@ -1,6 +1,7 @@
 #pragma once
 
 #include "models/qwen3_5/frontend/chat_template.h"
+#include "models/qwen3_5/frontend/minicpm_media.h"
 #include "models/qwen3_5/frontend/tokenizer.h"
 
 #include "models/qwen3_5/frontend/prepared_prompt.h"
@@ -52,6 +53,9 @@ struct TokenSpan {
 struct VisionItem {
     Modality modality = Modality::Image;
     VisionGrid grid;
+    // The slices of a MiniCPM-o picture, whose thumbnail `grid` is: their patches follow its own,
+    // and their token spans follow its span.
+    SliceGrid slices;
     std::size_t patch_begin = 0;
     std::size_t patch_count = 0;
     std::array<std::uint8_t, 32> content_digest{};
@@ -238,6 +242,8 @@ struct ProcessorOptions {
     std::optional<DeepSeekMediaOptions> deepseek;
     // The image grid for Inkling 2 or Mistral 5.
     std::optional<ImageGridOptions> image_grid;
+    // Present for MiniCPM-o 5.5, likewise.
+    std::optional<MiniCpmMediaOptions> minicpm;
     // Nonzero: an image of fewer merged tokens is enlarged, aspect kept, to about this many within
     // its bounds (--vision-min-merged). Low-detail images and videos keep the release's size, and
     // Gemma 4 has its budgets instead (GemmaMediaOptions::image_tokens).
@@ -328,6 +334,7 @@ inline constexpr MediaPads kInklingMediaPads{"<|unused_200054|>", "<|unused_2000
 inline constexpr MediaPads kHyMediaPads{"<｜hy_image▁pad:opensource｜>",
                                         "<｜hy_image▁pad:opensource｜>"};
 inline constexpr MediaPads kMuseMediaPads{"<|patch|>", "<|video|>"};
+inline constexpr MediaPads kMiniCpmMediaPads{"<unk>", "<unk>"};
 
 EncodedChat
 encode_rendered_chat(const Tokenizer& tokenizer, const RenderedChat& rendered,

@@ -21,19 +21,26 @@ void parse_resources(FrontendResources& resources, const Config& config) {
         }
     }
     if (config.vision) {
+        resources.vision_patch_features =
+            static_cast<std::uint32_t>(config.vision->patch_width());
+        const auto same = [](const artifact::Json& value, const char* name, std::uint64_t wanted) {
+            return artifact::require_u64(value.at(name), name, true) == wanted;
+        };
+        // MiniCPM-o's processor, one resource for images and video, names no merge geometry.
+        const bool sliced = config.vision->window_merger.has_value();
         for (const auto bytes :
              {resources.preprocessor_config_json, resources.video_preprocessor_config_json}) {
+            if (sliced && bytes.empty()) { continue; }
             const auto value = artifact::parse_json(bytes, "Vision processor");
             if (!value.is_object() || !value.contains("patch_size") ||
-                !value.contains("temporal_patch_size") || !value.contains("merge_size")) {
+                (!sliced &&
+                 (!value.contains("temporal_patch_size") || !value.contains("merge_size")))) {
                 throw artifact::ArtifactError("Vision processor is missing patch geometry");
             }
-            if (artifact::require_u64(value.at("patch_size"), "patch_size", true) !=
-                    config.vision->patch_size ||
-                artifact::require_u64(value.at("temporal_patch_size"), "temporal_patch_size",
-                                      true) != config.vision->temporal_patch_size ||
-                artifact::require_u64(value.at("merge_size"), "merge_size", true) !=
-                    config.vision->spatial_merge_size) {
+            if (!same(value, "patch_size", config.vision->patch_size) ||
+                (!sliced &&
+                 (!same(value, "temporal_patch_size", config.vision->temporal_patch_size) ||
+                  !same(value, "merge_size", config.vision->spatial_merge_size)))) {
                 throw artifact::ArtifactError(
                     "Vision processor geometry differs from component config");
             }
