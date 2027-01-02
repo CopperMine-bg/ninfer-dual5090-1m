@@ -805,8 +805,10 @@ void located(DeviceContext& device) {
 
 // A pinned block that holds a third of the experts: with the exchange the slots and the block hold
 // different ones, and both hold what the files do. The misses' part is played here: a miss enters a
-// slot, or the CPU reads it. Returns how many misses only the files could serve.
+// slot, or the CPU reads it. The block ends inside expert kPartly. Returns how many misses only the
+// files could serve.
 int exchange_passes(DeviceContext& device, bool exchanged, bool lent) {
+    constexpr int kPartly = 4;
     const auto path = std::filesystem::current_path() /
                       ("ninfer_expert_exchange_" + std::to_string(std::random_device{}()) + ".experts");
     struct Remove {
@@ -834,6 +836,14 @@ int exchange_passes(DeviceContext& device, bool exchanged, bool lent) {
             }
         }
         require(bool(file), "write the experts' file");
+    }
+    for (auto& layer : banks) {
+        for (int k = 0; k < 2; ++k) {
+            Bank& bank                   = *layer[k];
+            bank.homes[kPartly]          = bank.pointers[kPartly];
+            bank.located[kPartly].pinned = static_cast<const std::byte*>(bank.pointers[kPartly]);
+            bank.table.copy_from_host(bank.homes.data(), bank.homes.size() * sizeof(void*));
+        }
     }
     const std::vector<std::filesystem::path> paths{path};
     ExpertFiles files(device, paths, {});
@@ -864,7 +874,8 @@ int exchange_passes(DeviceContext& device, bool exchanged, bool lent) {
                         std::memcmp(at, source(l, k, e), std::size_t(banks[l][k]->bytes)) == 0,
                     label + ": a pinned place holds another expert's bytes");
         }
-        require(held == 0 || held == 3, label + ": a place holds whole experts");
+        require(e == kPartly ? held == 2 : held == 0 || held == 3,
+                label + ": a place holds whole experts");
         return held == 3;
     };
     const auto check = [&](const std::string& label) {

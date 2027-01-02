@@ -850,7 +850,7 @@ void ExpertCache::exchange() {
             // Every miss on an expert in the files brings it to one of the two memories, so the files
             // hold the coldest: a round that weighed their reads would bring those back.
             if (in_files(layer, e)) { tier_->weigh(index, e, 1.0F); }
-            tier_->keep(index, e, layer.banks.gate.located[std::size_t(e)].pinned != nullptr);
+            tier_->keep(index, e, in_place(layer, e));
             offer(index, e);
         }
     }
@@ -884,19 +884,23 @@ bool ExpertCache::in_files(const Layer& layer, std::int32_t expert) const {
            layer.banks.down.located[e].miss_cost() == kFileMissCost;
 }
 
+// Whether host memory holds the whole expert: a pinned block may end between its banks.
+bool ExpertCache::in_place(const Layer& layer, std::int32_t expert) const {
+    const auto e = std::size_t(expert);
+    return !layer.banks.gate.located.empty() && layer.banks.gate.located[e].pinned != nullptr &&
+           layer.banks.up.located[e].pinned != nullptr &&
+           layer.banks.down.located[e].pinned != nullptr;
+}
+
 // Experts in lent slots leave them without a copy, before the next wide pass: they keep theirs. So
 // does one this pass admitted: its copy from the place to the slot may still run.
 bool ExpertCache::gives(std::size_t index, std::int32_t expert) const {
     const Layer& layer = layers_[index];
     const auto e       = std::size_t(expert);
     const auto slot    = layer.slot_of[e];
-    if (index == mtp_ || slot < 0 || layer.pending[e] || layer.fresh[e] ||
-        layer.banks.gate.located.empty()) {
-        return false;
-    }
+    if (index == mtp_ || slot < 0 || layer.pending[e] || layer.fresh[e]) { return false; }
     if (std::uint32_t(slot) >= layer.lent_first && std::uint32_t(slot) < layer.lent_end()) { return false; }
-    return layer.banks.gate.located[e].pinned != nullptr && layer.banks.up.located[e].pinned != nullptr &&
-           layer.banks.down.located[e].pinned != nullptr;
+    return in_place(layer, expert);
 }
 
 void ExpertCache::offer(std::size_t index, std::int32_t expert) {
