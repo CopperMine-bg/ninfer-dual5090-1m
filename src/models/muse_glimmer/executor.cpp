@@ -30,6 +30,7 @@
 #include "ninfer/ops/linear_policy.h"
 #include "ninfer/ops/nvfp4_decode.h"
 #include "ninfer/ops/weight_input.h"
+#include "ops/common/device_l2.h"
 #include "ops/common/device_route_lookup.h"
 #include "ops/kv_cache/row128_rotate.h"
 #include "ops/linear/gguf/ggml_fattn.h"
@@ -1214,6 +1215,7 @@ struct Executor::Impl {
 
     static constexpr std::size_t kStagingRegions = 5;
     static constexpr int kMlpRows  = 512; // tokens per FP32 [gate; up] plane
+    static constexpr int kL2Slab   = 1792; // gate rows of a slab that stays in L2 (exact_slab)
 
     // Rows of a decode or verification call: a decode step of every sequence (up to
     // ops::kMaximumDecodeRows), a verification of one sequence's anchor and drafts, or of several
@@ -1652,10 +1654,17 @@ struct Executor::Impl {
     }
 
     // The gate rows a pass of t rows takes at a time there, with as many up rows: whole 128-row
-    // tiles in the plane of kMlpRows tokens.
+    // tiles in the plane of kMlpRows tokens. Where three quarters of the card's L2 hold the BF16
+    // rows and both FP32 products of a slab of kL2Slab rows, no more than those: each slab is then
+    // written and read without the card's memory. kL2Slab is seven of cuBLAS's 256-row tiles; 1,152
+    // and 2,432 rows, which leave half a tile, were slower on an RTX 4090 and an RTX 5090. A card
+    // with a small L2 (6 MiB on an RTX 3090) reads every slab from memory and takes the widest one.
     [[nodiscard]] int exact_slab(int t) const {
-        const auto rows = std::int64_t(std::min(t, kMlpRows)) * width / t / 128 * 128;
-        return std::clamp(int(rows), 128, width);
+        const auto rows  = std::int64_t(std::min(t, kMlpRows)) * width / t / 128 * 128;
+        const int widest = std::clamp(int(rows), 128, width);
+        const auto bytes = kL2Slab * (std::int64_t(hidden) * 2 + std::int64_t(t) * 2 * 4);
+        return bytes <= ops::detail::current_device_l2_bytes(0) / 4 * 3 ? std::min(widest, kL2Slab)
+                                                                       : widest;
     }
 
     static void add_rows(WeightSpans& spans, const ops::SingleProjectionWeight& w) {

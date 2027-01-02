@@ -994,6 +994,14 @@ A pass holds up to 2,048 tokens by default, so a matrix that needs 2,049 takes t
 wider `--prefill-chunk`. Many smaller cards have thresholds too. A card whose profile has none keeps
 NInfer's kernels; `ninfer-calibrate` measures the route on any card from Ampere on.
 
+The gate and up matrix runs by slabs, as many gate rows at a time as up rows. A card whose L2 holds
+a slab of 1,792 of each, its BF16 rows and both products, in three quarters of its size takes slabs
+of that many rows: with 2,048 tokens a pass that needs 68 MiB of L2, as on an RTX 4090 (72 MiB) or an
+RTX 5090 (96 MiB). Other cards take the widest slab that the FP32 plane of 512 tokens holds, 4,992
+rows with 2,048 tokens; on an RTX 3090 (6 MiB) a prompt took 16% longer by slabs of 1,792 rows. Over
+a prompt of 7,946 tokens the smaller slabs raised the RTX 4090 from 2,580 to 2,640 tok/s and the
+RTX 5090 with `--nvfp4-w4a16` from 3,970 to 4,020; the table below has the widest slabs on every card.
+
 The workspace grows by up to 128 MiB, and a start that lacks the memory for them keeps NInfer's
 kernels. Startup runs one product, because cuBLAS sets up a data type at its first one, for about
 0.1 s. A rank's share under `--tensor-parallel` has other shapes and keeps NInfer's kernels, unless a
