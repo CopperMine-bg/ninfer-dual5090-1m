@@ -91,7 +91,7 @@ read-only and fills only the llama.cpp fields NInfer can state truthfully:
 `max_tokens` are the [default output limit](https://iamwavecut.github.io/ninfer-all/docs/scheduling.html#default-output-limit): `-1`, llama.cpp's "no fixed
 cap", when it is derived per request from the prompt and lane share, or the `--default-max-tokens`
 cap. The sampler is the loaded model's preset for the default thinking mode (thinking unless
-`--no-thinking`) under the process sampling flags and `--greedy`; request fields still override it
+`--no-thinking` or the template says otherwise) under the process sampling flags and `--greedy`; request fields still override it
 per request. `seed` is `--seed`, or `-1` when requests draw a fresh random seed. `model_alias` is the
 public model id and `model_path` the artifact path the server was started with.
 `cors_proxy_enabled` reports `--webui-mcp-proxy` (see [WebUI](#webui)). `build_info` is

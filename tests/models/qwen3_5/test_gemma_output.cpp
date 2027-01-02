@@ -166,6 +166,7 @@ void test_reasoning_closed() {
     };
     expect(!frontend.prepare(input(std::nullopt)).summary().model_opens_reasoning,
            "Gemma's template does not think unless asked");
+    expect(!frontend.sampling_defaults().thinks_by_default, "nor does its server");
     const auto prompt = frontend.prepare(input(true));
     expect(prompt.summary().model_opens_reasoning && !prompt.summary().starts_in_reasoning,
            "Gemma opens its reasoning itself with thinking on");

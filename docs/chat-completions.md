@@ -258,7 +258,7 @@ assistant message is an assistant prefill, as on `/v1/messages`: generation cont
 place instead of opening a new assistant turn after it. The prefill must be text only, and a prefill
 whose thinking is not explicitly disabled (top-level or `chat_template_kwargs` `enable_thinking`, or
 `reasoning_effort: "none"`) is refused with `assistant_prefill_not_supported`, unless the server's
-default is thinking off (`--no-thinking`, or Gemma 4).
+default is thinking off (`--no-thinking`, or a template that keeps it off: Gemma 4, MiniCPM-o 5.5).
 
 Prompt-bearing JSON objects retain their received member order through request parsing and prompt
 rendering, including tool schemas and historical tool inputs. Canonical model-origin tool arguments

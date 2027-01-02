@@ -1662,6 +1662,9 @@ public:
         if (options.architecture == Architecture::Inkling2) {
             sampling = artifact_sampling(sampling, resources);
         }
+        // Gemma 4 thinks only when asked, whatever its template says.
+        sampling.thinks_by_default = options.architecture != Architecture::Gemma4 &&
+                                     chat_template.thinks_by_default();
         for (const int token : tokenizer->default_stop_token_ids()) {
             if (!tokenizer->is_valid_token(token)) {
                 throw std::invalid_argument(

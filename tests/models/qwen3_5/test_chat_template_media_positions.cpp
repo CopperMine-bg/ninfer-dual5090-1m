@@ -68,6 +68,10 @@ int run() {
             continue;
         }
         const auto compiled = fi::CompiledChatTemplate::resolve(source, file);
+        if (compiled.thinks_by_default() != (std::string_view(file) != "minicpm_o_5_5.jinja")) {
+            std::cerr << file << ": thinking without a request's word\n";
+            ++failures;
+        }
         for (const Case& test : cases) {
             const fi::RenderedChat rendered = compiled.render(test.messages);
             if (rendered.media_placeholders.size() != test.placeholders) {

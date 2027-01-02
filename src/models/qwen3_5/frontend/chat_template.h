@@ -210,6 +210,8 @@ public:
                                       ChatRenderOptions options         = {},
                                       const PreparationControl& control = {}) const;
     [[nodiscard]] ReasoningLayout reasoning_layout() const noexcept { return reasoning_layout_; }
+    // Whether a prompt whose request names no mode opens a reasoning block.
+    [[nodiscard]] bool thinks_by_default() const noexcept { return thinks_by_default_; }
 
 private:
     CompiledChatTemplate(text::JinjaTemplate compiled, nlohmann::ordered_json special_tokens)
@@ -232,6 +234,7 @@ private:
     // Found by rendering a one-message generation prompt with thinking off at resolve; spaced
     // when the probe cannot render.
     ReasoningLayout reasoning_layout_ = ReasoningLayout::Spaced;
+    bool thinks_by_default_           = true;
     std::shared_ptr<const CompiledChatTemplate> fallback_;
 };
 

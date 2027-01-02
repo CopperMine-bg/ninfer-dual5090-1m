@@ -211,6 +211,18 @@ ReasoningLayout probe_reasoning_layout(const text::JinjaTemplate& compiled,
                                                           : ReasoningLayout::Spaced;
 }
 
+// Whether a prompt that names no mode thinks: not where the template has the switch and writes the
+// same prompt without it as with thinking off. A template without the switch leaves the choice to
+// its model.
+bool probe_thinks_by_default(const text::JinjaTemplate& compiled, const Json& special_tokens) {
+    const auto prompt = [&](Json context) {
+        return probe_render(compiled, special_tokens, Json::array({probe_message("user")}),
+                            std::move(context));
+    };
+    const auto off = prompt(Json{{"enable_thinking", false}});
+    return !off || prompt(Json::object()) != off || prompt(Json{{"enable_thinking", true}}) == off;
+}
+
 // Renders an instruction in front of a conversation and after an answer, as a developer and as a
 // system message, to find where the template prints which.
 CompiledChatTemplate::DeveloperRole probe_developer_role(const text::JinjaTemplate& compiled,
@@ -422,6 +434,7 @@ CompiledChatTemplate CompiledChatTemplate::resolve(std::string_view source, std:
     result.disable_effort_     = probed.disable;
     result.reasoning_layout_   = probe_reasoning_layout(result.compiled_, result.special_tokens_);
     result.developer_role_     = probe_developer_role(result.compiled_, result.special_tokens_);
+    result.thinks_by_default_  = probe_thinks_by_default(result.compiled_, result.special_tokens_);
     return result;
 }
 

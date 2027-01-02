@@ -507,6 +507,7 @@ void test_spoken_answer_prompt() {
     expect(last("", false) == spoken, "an earlier message's sound opens a spoken answer");
     expect(last("{\"use_tts_template\":false}", false) != spoken, "a written answer to sound");
     expect(last("", true) != spoken, "a thinking answer to sound");
+    expect(!frontend.sampling_defaults().thinks_by_default, "the template answers at once");
 }
 
 void test_video_sound() {

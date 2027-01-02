@@ -50,6 +50,8 @@ struct ModelSamplingDefaults {
     // Applies from the token after a thinking request closes its reasoning block, when the
     // request or the server asks for post-thinking sampling.
     SamplingPreset post_thinking;
+    // Whether the chat template opens a reasoning block when nothing names a mode.
+    bool thinks_by_default = true;
 
     [[nodiscard]] constexpr const SamplingPreset& for_mode(SamplingMode mode) const noexcept {
         return mode == SamplingMode::Thinking ? thinking : non_thinking;
