@@ -6,7 +6,7 @@ import pytest
 import json
 
 from scripts.pods.attach_dflash2 import (Encoded, SafetensorsEncoded, Tables, attach, plan,
-                                         safetensors_name, windowed)
+                                         safetensors_name, tapped, windowed)
 from tools.artifact.reader import Artifact
 from tools.artifact.schema import TensorSpec
 from tools.artifact.writer import ArtifactWriter
@@ -369,6 +369,19 @@ def test_window_of_a_full_attention_release(tmp_path):
         assert config["sliding_window"] == 4096
     with pytest.raises(ValueError, match="whole text"):
         windowed(RADIX, 4096)
+
+
+def test_target_layers_of_a_model_with_repeated_blocks(tmp_path):
+    path, base_path, _ = radix_inputs(tmp_path)
+    own = RADIX["dflash_config"]["target_layer_ids"]
+    out = tmp_path / "result.ninfer"
+    with Artifact(base_path) as base:
+        attach(base, SafetensorsEncoded(path), tapped(RADIX, [0, *own[1:]]), out)
+    with Artifact(out) as result:
+        config = result.directory.components["dflash2"]["config"]
+        assert config["dflash_config"]["target_layer_ids"] == [0, *own[1:]]
+    with pytest.raises(ValueError, match="target layers"):
+        tapped(RADIX, [*own, 3])
 
 
 @pytest.mark.parametrize("change, message", [

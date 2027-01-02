@@ -329,6 +329,16 @@ class SafetensorsEncoded:
             yield quantize(values).tobytes()
 
 
+def tapped(raw_config, layers):
+    """The release's config with other target layers to read, as many as its own: a model that runs
+    blocks of the drafter's target again has the same states at later layers."""
+    draft = raw_config["dflash_config"]
+    if len(layers) != len(draft["target_layer_ids"]):
+        raise ValueError(f"the drafter reads {len(draft['target_layer_ids'])} target layers, "
+                         f"--target-layers names {len(layers)}")
+    return {**raw_config, "dflash_config": {**draft, "target_layer_ids": list(layers)}}
+
+
 def windowed(raw_config, window):
     """The release's config with a context window of ``window`` tokens for layers that attend to the
     whole text."""
@@ -490,6 +500,9 @@ def main():
                         help="the selector's two codebooks from --safetensors")
     parser.add_argument("--window", type=int, choices=(2048, 4096),
                         help="the context that the layers of a full-attention release keep")
+    parser.add_argument("--target-layers", type=int, nargs="+", metavar="LAYER",
+                        help="the target's layers that the drafter reads, in place of those its "
+                             "configuration names: for a target with repeated blocks")
     parser.add_argument("--config", type=Path, required=True, help="the drafter's config.json")
     parser.add_argument("--target-feature", choices=("stream_mean", "attention_read"),
                         help="what the drafter reads at its taps (default: stream_mean from "
@@ -502,6 +515,9 @@ def main():
     provenance = dict(item.split("=", 1) for item in args.source)
     provenance["config_sha256"] = file_sha(args.config)
     raw = json.loads(args.config.read_text())
+    if args.target_layers is not None:
+        raw = tapped(raw, args.target_layers)
+        provenance["target_layers"] = args.target_layers
     if args.window is not None:
         raw = windowed(raw, args.window)
         provenance["window"] = args.window

@@ -329,6 +329,7 @@ python3.11 -m scripts.pods.attach_dflash2 --base base.ninfer --matrix-format q4_
 
 `--orbitquant FOLDER` takes the drafter's own calibration in place of `--matrix-format q4_0`, and `--codebook-format q4_0` stores the
 selector's codebooks as Q4_0 rows. Version 15 of Prexon's drafter also needs `--window 4096`, because its layers attend to the whole text.
+On a model with repeated blocks `--target-layers` names the layers that the drafter reads.
 
 ### From a ModelOpt NVFP4 checkpoint
 

@@ -434,6 +434,9 @@ geometry:
 - Drafters of 16 query heads have 2 or 4 KV heads. The layers of a release such as version 15 of
   Prexon's attend to the whole text; here they keep the window of 2,048 or 4,096 tokens that `--window`
   names.
+- `--target-layers` names other layers of the target to read than the release's configuration does. A
+  drafter of Qwen4-35B-A3B needs it on Agnes-3.1-Flash, which runs blocks 16 to 19 three times, so that the
+  release's layers 19, 23, 27, 31 and 35 are 27, 31, 35, 39 and 43.
 - The script writes
   `target_feature` `attention_read` for an SGLang release unless the release's configuration sets
   `stream_mean` or `--target-feature` names another.
