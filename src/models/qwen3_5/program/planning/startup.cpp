@@ -1600,7 +1600,8 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan, std::uint32_t p
     }
     out.capacity = out.general_capacity;
     if (plan.features.vision) {
-        const std::uint32_t merged = vision_item_token_bound(plan.capacity, plan.features);
+        const std::uint32_t merged = vision_item_token_bound(
+            *parameters.model.config().vision, plan.capacity, plan.features);
         if (plan.features.host_staged_vision()) {
             out.vision_resident = false;
             out.vision =
@@ -2153,16 +2154,17 @@ std::size_t tensor_parallel_slot_bytes(const SequencePlanImpl& plan) {
                        values, "tensor-parallel exchange");
 }
 
-std::uint32_t vision_item_token_bound(std::uint32_t capacity, const models::LoadOptions& features) {
+std::uint32_t vision_item_token_bound(const VisionConfig& tower, std::uint32_t capacity,
+                                      const models::LoadOptions& features) {
     // Zero means "no caller-imposed bound", the same meaning FrontendOptions gives it (its
     // bound_merged_tokens helper returns without clamping). Treating it as one token instead sized
     // the Vision workspace for a single merged token, after which request planning rejected every
     // ordinary image.
-    const std::uint32_t requested = features.vision_max_merged_tokens == 0
-                                        ? kMaximumVisionItemTokens
-                                        : features.vision_max_merged_tokens;
-    return static_cast<std::uint32_t>(
-        std::min<std::uint64_t>({capacity, kMaximumVisionItemTokens, requested}));
+    const std::uint64_t largest =
+        tower.window_merger ? kMaximumSlicedItemTokens : kMaximumVisionItemTokens;
+    const std::uint64_t requested =
+        features.vision_max_merged_tokens == 0 ? largest : features.vision_max_merged_tokens;
+    return static_cast<std::uint32_t>(std::min<std::uint64_t>({capacity, largest, requested}));
 }
 
 // The rotation past the native window, as every family resolves it (rope_scaling.h); this family

@@ -81,6 +81,11 @@ ninfer_add_test(ninfer_deepseek_frontend_test
   NEEDS_SOURCE_DIR
   LIBRARIES ninfer_engine ninfer_core ninfer::json)
 
+ninfer_add_test(ninfer_minicpm_frontend_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_minicpm_frontend.cpp"
+  NEEDS_SOURCE_DIR
+  LIBRARIES ninfer_engine ninfer_core ninfer::json)
+
 ninfer_add_test(ninfer_inkling_frontend_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_inkling_frontend.cpp"
   NEEDS_SOURCE_DIR
@@ -179,6 +184,11 @@ ninfer_add_test(ninfer_qwen3_5_vision_overlay_real_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_vision_overlay_real.cpp"
   LIBRARIES ninfer_engine)
 set_tests_properties(ninfer_qwen3_5_vision_overlay_real_test PROPERTIES SKIP_RETURN_CODE 77)
+
+ninfer_add_test(ninfer_qwen3_5_vision_windowed_real_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_vision_windowed_real.cpp"
+  LIBRARIES ninfer_model_runtime ninfer_model_loading ninfer_engine ninfer_core ninfer::json)
+set_tests_properties(ninfer_qwen3_5_vision_windowed_real_test PROPERTIES SKIP_RETURN_CODE 77)
 
 ninfer_add_test(ninfer_qwen3_5_vision_workspace_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_vision_workspace.cpp"

@@ -296,8 +296,9 @@ struct SequencePlannerImpl {
 namespace ninfer::models::qwen3_5::detail {
 
 
-// Largest merged-token count one media item may occupy under these startup options.
-[[nodiscard]] std::uint32_t vision_item_token_bound(std::uint32_t capacity,
+// Largest merged-token count one media item of this tower may occupy under these startup options.
+[[nodiscard]] std::uint32_t vision_item_token_bound(const VisionConfig& tower,
+                                                    std::uint32_t capacity,
                                                     const models::LoadOptions& features);
 
 [[nodiscard]] std::unique_ptr<qwen3_5::detail::SequencePlannerImpl>

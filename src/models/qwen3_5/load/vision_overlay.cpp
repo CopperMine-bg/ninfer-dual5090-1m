@@ -98,8 +98,8 @@ VisionOverlayLayout vision_overlay_layout(const VisionWeights& weights,
     const std::array prelude{weights.patch_embedding, weights.patch_embedding_bias,
                              weights.position_embedding};
     out.prelude = group_range(prelude, bound, pinned_block);
-    out.layers.reserve(weights.layers.size());
-    for (const VisionBlockWeights& layer : weights.layers) {
+    out.layers.reserve(weights.layers.size() + 1);
+    const auto add = [&](const VisionBlockWeights& layer) {
         const std::array group{layer.norm1.weight, layer.norm1.bias,  layer.norm2.weight,
                                layer.norm2.bias,   layer.query,       layer.key,
                                layer.value,        layer.query_bias,  layer.key_bias,
@@ -108,10 +108,19 @@ VisionOverlayLayout vision_overlay_layout(const VisionWeights& weights,
                                layer.fc2_bias};
         out.layers.push_back(group_range(group, bound, pinned_block));
         out.slot_bytes = std::max(out.slot_bytes, out.layers.back().bytes);
+    };
+    for (std::size_t index = 0; index < weights.layers.size(); ++index) {
+        add(weights.layers[index]);
+        if (weights.window_merger && index == weights.window_merger->after_layer) {
+            add(weights.window_merger->block);
+        }
     }
-    const std::array merger{weights.merger_norm.weight, weights.merger_norm.bias,
-                            weights.merger_fc1,         weights.merger_fc1_bias,
-                            weights.merger_fc2,         weights.merger_fc2_bias};
+    std::vector<WeightId> merger{weights.merger_norm.weight, weights.merger_norm.bias,
+                                 weights.merger_fc1,         weights.merger_fc1_bias,
+                                 weights.merger_fc2,         weights.merger_fc2_bias};
+    if (weights.post_norm) {
+        merger.insert(merger.end(), {weights.post_norm->weight, weights.post_norm->bias});
+    }
     out.merger        = group_range(merger, bound, pinned_block);
     out.staging_bytes = staging_align(out.prelude.bytes) + staging_align(out.merger.bytes) +
                         2 * staging_align(out.slot_bytes);

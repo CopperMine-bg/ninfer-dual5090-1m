@@ -288,17 +288,45 @@ void apply_loop(TextConfig& text, const Json& value, const LoopDepthOptions& opt
     text.loop = std::move(loop);
 }
 
-VisionConfig vision(const Json& value) {
+// The fields of MiniCPM-o's SigLIP tower beside the shared ones; what its image processor needs is
+// in preprocessor_config.json, so the slicing fields are not read here.
+void minicpm_vision(const Json& value, VisionConfig& out) {
     require_members(value,
                     {"model_type", "depth", "hidden_size", "intermediate_size", "num_heads",
-                     "patch_size", "temporal_patch_size", "spatial_merge_size",
-                     "num_position_embeddings"},
-                    {"direct_format"}, "vision config");
-    if (value.at("model_type") != "qwen3_5_vision" &&
-        value.at("model_type") != "qwen3_5_moe_vision") {
-        throw ArtifactError("unknown Vision model_type");
+                     "patch_size", "spatial_merge_size", "num_position_embeddings",
+                     "insert_layer_id", "window_kernel_size", "window_intermediate_size",
+                     "padded_patch_width"},
+                    {"direct_format", "scale_resolution", "max_slice_nums", "use_image_id"},
+                    "vision config");
+    out.positions           = VisionPositions::Nearest;
+    out.temporal_patch_size = 1;
+    out.padded_patch_width  = dimension(value, "padded_patch_width");
+    out.window_merger       = VisionWindowMerger{
+              .after_layer       = integer(value.at("insert_layer_id"), "insert_layer_id", false),
+              .intermediate_size = dimension(value, "window_intermediate_size")};
+    if (out.window_merger->after_layer >= dimension(value, "depth") ||
+        dimension(value, "window_kernel_size") != 2) {
+        throw ArtifactError("invalid Vision window merger");
     }
+}
+
+VisionConfig vision(const Json& value) {
     VisionConfig out;
+    if (value.is_object() && value.contains("model_type") &&
+        value.at("model_type") == "minicpmv4_7_vision") {
+        minicpm_vision(value, out);
+    } else {
+        require_members(value,
+                        {"model_type", "depth", "hidden_size", "intermediate_size", "num_heads",
+                         "patch_size", "temporal_patch_size", "spatial_merge_size",
+                         "num_position_embeddings"},
+                        {"direct_format"}, "vision config");
+        if (value.at("model_type") != "qwen3_5_vision" &&
+            value.at("model_type") != "qwen3_5_moe_vision") {
+            throw ArtifactError("unknown Vision model_type");
+        }
+        out.temporal_patch_size = dimension(value, "temporal_patch_size");
+    }
     if (value.contains("direct_format")) {
         if (value.at("direct_format") == "fp32") {
             out.direct_format = QType::FP32;
@@ -311,7 +339,6 @@ VisionConfig vision(const Json& value) {
     out.intermediate_size       = dimension(value, "intermediate_size");
     out.num_heads               = dimension(value, "num_heads");
     out.patch_size              = dimension(value, "patch_size");
-    out.temporal_patch_size     = dimension(value, "temporal_patch_size");
     out.spatial_merge_size      = dimension(value, "spatial_merge_size");
     out.num_position_embeddings = dimension(value, "num_position_embeddings");
     out.position_grid_side =
@@ -320,6 +347,10 @@ VisionConfig vision(const Json& value) {
         std::uint64_t(out.position_grid_side) * out.position_grid_side !=
             out.num_position_embeddings) {
         throw ArtifactError("invalid Vision head or square position geometry");
+    }
+    if (out.padded_patch_width != 0 &&
+        out.padded_patch_width < std::uint64_t{3} * out.patch_size * out.patch_size) {
+        throw ArtifactError("Vision padded_patch_width is narrower than a patch");
     }
     (void)out.patch_width();
     (void)out.merger_width();
@@ -502,6 +533,7 @@ TextConfig tensor_parallel_share(const TextConfig& text, const TensorShare& shar
 }
 
 std::uint64_t VisionConfig::patch_width() const {
+    if (padded_patch_width != 0) { return padded_patch_width; }
     return artifact::checked_mul(artifact::checked_mul(3, temporal_patch_size, "patch channels"),
                                  std::uint64_t(patch_size) * patch_size, "patch width");
 }
