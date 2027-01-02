@@ -333,6 +333,7 @@ private:
     };
 
     [[nodiscard]] bool in_files(const Layer& layer, std::int32_t expert) const;
+    [[nodiscard]] bool in_place(const Layer& layer, std::int32_t expert) const;
     [[nodiscard]] bool gives(std::size_t index, std::int32_t expert) const;
     void offer(std::size_t index, std::int32_t expert); // lists one that gives its place
     // A place for `expert` of layer `index`, whose former expert lies in the files from now on: a
