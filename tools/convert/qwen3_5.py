@@ -12,13 +12,17 @@ from math import isqrt, prod
 from pathlib import Path
 from typing import Mapping
 
+import torch
+
 from .config_fields import _f32, _fixed, _positive, _rope_source, _yarn_window
 from .loop_adapter import Adapter, Writer as LoopWriter, read_adapter
 from .loop_adapter import write_entry as write_loop_entry, write_lora as write_loop_lora
 from .loop_adapter import write_mixer as write_loop_mixer
 from .model import Model, Parameter
 from .resources import load_resources
-from .sources.logical import LogicalSource, pad_source, select_rows, transpose_source
+from .sources.logical import (
+    LogicalSource, array_source, pad_source, select_rows, transpose_source
+)
 from .sources.safetensors import SafetensorsSource, tensor_source
 from .sources.compressed_tensors import matrix_source
 
@@ -247,6 +251,33 @@ def _minicpm_vision_config(source: dict, raw: dict) -> dict:
         "spatial_merge_size": 2,
         # The patch projection's inputs, zeros behind a patch's own values.
         "padded_patch_width": -(-3 * value["patch_size"] ** 2 // 64) * 64,
+    }
+
+
+def audio_config(source: dict, text: dict) -> dict:
+    """A Whisper encoder whose attention sees whole blocks of the past, and a projector that
+    averages audio_pool_step of its frames into a prompt position."""
+    raw = source.get("audio_config")
+    if not isinstance(raw, dict):
+        raise ValueError("audio requires audio_config")
+    _fixed(raw, "model_type", "whisper", "audio")
+    _fixed(raw, "activation_function", "gelu", "audio")
+    _fixed(raw, "scale_embedding", False, "audio")
+    result = {"model_type": "whisper_audio"}
+    for key in ("num_mel_bins", "d_model", "encoder_layers", "encoder_attention_heads",
+                "encoder_ffn_dim", "max_source_positions"):
+        result[key] = _positive(raw.get(key), "audio." + key)
+    if result["d_model"] % result["encoder_attention_heads"]:
+        raise ValueError("audio.d_model must be divisible by encoder_attention_heads")
+    # A second of sound is 100 mel frames, 50 of the encoder's.
+    blocks = source.get("audio_chunk_length", 1.0) * 50
+    if blocks <= 0 or blocks != int(blocks):
+        raise ValueError("audio_chunk_length must be whole encoder frames")
+    return result | {
+        "output_hidden_size": text["hidden_size"],
+        "audio_pool_step": _positive(source.get("audio_pool_step", 5), "audio_pool_step"),
+        "chunk_frames": int(blocks),
+        "layer_norm_eps": 1e-5,
     }
 
 
@@ -538,6 +569,10 @@ class _Builder:
                 fields.add("insert_layer_id")
             if "position_embedding" in name:
                 fields.add("num_position_embeddings")
+        elif component == "audio":
+            actual = audio_config(selected.config, target)
+            expected = self.model.components[component]["config"]
+            fields = set(expected) - {"encoder_layers"}
         else:
             actual = draft_config(selected.config, target, component)
             expected = self.model.components[component]["config"]
@@ -564,6 +599,8 @@ class _Builder:
             index = int(name.split("/layers/", 1)[1].split("/", 1)[0])
             if component == "vision":
                 compatible = index < actual["depth"]
+            elif component == "audio":
+                compatible = index < actual["encoder_layers"]
             elif component == "mtp":
                 compatible = index == 0
             else:
@@ -1039,11 +1076,17 @@ class _Builder:
         for kind in ("weight", "bias"):
             self.add(f"{name}_{kind}", store, f"{source}.{kind}", (width,))
 
-    def _siglip_attention(self, prefix, store, source, h):
+    def _tower_attention(self, prefix, store, source, h, key_bias=True):
+        """`key_bias`: whether the release holds the key projection's bias, else zeros."""
         roles = (("query", "q_proj"), ("key", "k_proj"), ("value", "v_proj"))
         for role, field in roles:
-            self._linear(prefix + "attention/" + role, store, source + "self_attn." + field, (h, h),
-                         prefix + "attention_input")
+            name, tensor = prefix + "attention/" + role, source + "self_attn." + field
+            if key_bias or role != "key":
+                self._linear(name, store, tensor, (h, h), prefix + "attention_input")
+                continue
+            self.add(name, store, tensor + ".weight", (h, h), inputs=(prefix + "attention_input",))
+            self.model.add(Parameter(name + "_bias", (h,), array_source(torch.zeros(h), tensor),
+                                     direct_format="bf16", residency=name.split("/", 1)[0]))
         for suffix in ("", "_bias"):
             self.group(*(prefix + "attention/" + role + suffix for role, _ in roles))
         self._linear(prefix + "attention/output", store, source + "self_attn.out_proj", (h, h),
@@ -1063,13 +1106,13 @@ class _Builder:
             p, sp = f"vision/layers/{i}/", f"vpm.encoder.layers.{i}."
             self._layer_norm(p + "norm1", store, sp + "layer_norm1", h)
             self._layer_norm(p + "norm2", store, sp + "layer_norm2", h)
-            self._siglip_attention(p, store, sp, h)
+            self._tower_attention(p, store, sp, h)
             self._linear(p + "mlp/fc1", store, sp + "mlp.fc1", (ffn, h), p + "mlp_input")
             self._linear(p + "mlp/fc2", store, sp + "mlp.fc2", (h, ffn), p + "mlp_activation")
         p, sp = "vision/vit_merger/", "vpm.vit_merger."
         window, width = 4 * h, config["window_intermediate_size"]
         self._layer_norm(p + "norm1", store, sp + "layer_norm1", h)
-        self._siglip_attention(p, store, sp, h)
+        self._tower_attention(p, store, sp, h)
         self._layer_norm(p + "pre_norm", store, sp + "pre_norm", window)
         self._linear(p + "fc1", store, sp + "linear_1", (width, window), p + "mlp_input")
         self._linear(p + "fc2", store, sp + "linear_2", (h, width), p + "mlp_activation")
@@ -1078,6 +1121,26 @@ class _Builder:
         self._layer_norm(p + "norm", store, sp + "pre_norm", window)
         self._linear(p + "fc1", store, sp + "linear_1", (window, window), p + "input")
         self._linear(p + "fc2", store, sp + "linear_2", (output_width, window), p + "activation")
+
+    def audio(self, store, config, output_width):
+        h, ffn = config["d_model"], config["encoder_ffn_dim"]
+        for name, channels in (("conv1", config["num_mel_bins"]), ("conv2", h)):
+            self.add(f"audio/{name}/weight", store, f"apm.{name}.weight", (h, channels, 3))
+            self.add(f"audio/{name}/bias", store, f"apm.{name}.bias", (h,))
+        self.add("audio/position_embedding", store, "apm.embed_positions.weight",
+                 (config["max_source_positions"], h))
+        for i in range(config["encoder_layers"]):
+            p, sp = f"audio/layers/{i}/", f"apm.layers.{i}."
+            self._layer_norm(p + "self_attn_norm", store, sp + "self_attn_layer_norm", h)
+            self._layer_norm(p + "final_norm", store, sp + "final_layer_norm", h)
+            self._tower_attention(p, store, sp, h, key_bias=False)
+            self._linear(p + "mlp/fc1", store, sp + "fc1", (ffn, h), p + "mlp_input")
+            self._linear(p + "mlp/fc2", store, sp + "fc2", (h, ffn), p + "mlp_activation")
+        self._layer_norm("audio/post_norm", store, "apm.layer_norm", h)
+        p, sp = "audio/projector/", "audio_projection_layer."
+        self._linear(p + "linear1", store, sp + "linear1", (output_width, h), p + "input")
+        self._linear(p + "linear2", store, sp + "linear2", (output_width, output_width),
+                     p + "activation")
 
     def draft(self, store, config, target, backend):
         h, d = target["hidden_size"], config["head_dim"]
@@ -1235,7 +1298,7 @@ def build_model(
     if overlay:
         if "loop" not in selected or selected - {"loop", "mtp"}:
             raise ValueError("a loop adapter overlay selects loop, optionally with mtp")
-    elif selected - {"text", "vision", "mtp", "dflash", "dflash2", "loop"}:
+    elif selected - {"text", "vision", "audio", "mtp", "dflash", "dflash2", "loop"}:
         raise ValueError("select text and supported optional components")
     if mtp_hidden not in ("final_norm", "pre_norm") or (
         mtp_hidden != "final_norm" and "mtp" not in selected
@@ -1255,6 +1318,8 @@ def build_model(
             "config": vision_config(base.config, config),
             "target": "text",
         }
+    if "audio" in selected:
+        records["audio"] = {"config": audio_config(base.config, config), "target": "text"}
     if "mtp" in selected:
         architecture = "Qwen3_5MoeMTP" if "num_experts" in config else "Qwen3_5MTP"
         records["mtp"] = {"config": {"architectures": [architecture]}, "target": "text"}
@@ -1313,6 +1378,8 @@ def build_model(
         vision = records["vision"]["config"]
         tower = builder.minicpm_vision if vision["model_type"] == MINICPM_VISION else builder.vision
         tower(base, vision, h)
+    if "audio" in selected:
+        builder.audio(base, records["audio"]["config"], h)
     if "loop" in selected:
         builder.loop(adapter, records["loop"]["config"], config)
     for backend in ("dflash", "dflash2"):
