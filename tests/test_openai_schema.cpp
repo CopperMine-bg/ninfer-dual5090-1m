@@ -73,6 +73,71 @@ Json parse_sse(const std::string& event) {
     return Json::parse(event.substr(prefix.size(), event.size() - prefix.size() - 2));
 }
 
+int test_audio_parts() {
+    int failures     = 0;
+    const auto sound = [](Json value, const char* role = "user") {
+        Json body = base_request();
+        body["messages"][0] =
+            Json{{"role", role}, {"content", Json::array({std::move(value)})}};
+        return body;
+    };
+    const auto part = [&](Json value) {
+        return parse(sound(std::move(value))).generation.messages[0].content.at(0);
+    };
+    using Kind = ninfer::product::media_acquire::SourceKind;
+    const ContentPart inline_sound =
+        part(Json{{"type", "input_audio"}, {"input_audio", {{"data", "AAAA"}, {"format", "mp3"}}}});
+    failures += check(inline_sound.kind == ContentKind::Audio &&
+                          inline_sound.source.kind == Kind::Data &&
+                          inline_sound.source.value == "data:audio/mp3;base64,AAAA",
+                      "inline audio becomes a data URL of its format");
+    const ContentPart located = part(
+        Json{{"type", "input_audio"}, {"input_audio", {{"data", "https://example.test/a.wav"}}}});
+    const ContentPart url =
+        part(Json{{"type", "audio_url"}, {"audio_url", {{"url", "https://example.test/a.wav"}}}});
+    failures += check(located.source.kind == Kind::Url && url.source.kind == Kind::Url &&
+                          url.source.value == "https://example.test/a.wav",
+                      "audio given by its URL");
+    // Two 16-bit samples behind the 44 bytes of a WAV header, at 24 kHz and at a named rate.
+    const ContentPart pcm = part(
+        Json{{"type", "input_audio"}, {"input_audio", {{"data", "AQACAA=="}, {"format", "pcm16"}}}});
+    const auto& file = pcm.source.bytes;
+    failures += check(pcm.source.kind == Kind::Bytes && file.size() == 48 && file[24] == 0xC0 &&
+                          file[25] == 0x5D && file[44] == 1 && file[46] == 2,
+                      "pcm16 becomes a 24 kHz WAV file");
+    const ContentPart rated =
+        part(Json{{"type", "input_audio"},
+                  {"input_audio", {{"data", "AQACAA=="},
+                                   {"format", {{"type", "audio/pcm"}, {"sample_rate", 16000}}}}}});
+    failures += check(rated.source.bytes.size() == 48 && rated.source.bytes[24] == 0x80 &&
+                          rated.source.bytes[25] == 0x3E,
+                      "raw samples keep the rate the request names");
+    for (const Json& broken :
+         {Json{{"data", "AAAA"}}, Json{{"data", "AQA="}, {"format", 3}},
+          Json{{"data", "AQAC"}, {"format", "pcm16"}},
+          Json{{"data", "AAAA"}, {"format", "wav"}, {"url", "https://example.test/a.wav"}}}) {
+        failures += check(api_error([&] {
+                              (void)part(Json{{"type", "input_audio"}, {"input_audio", broken}});
+                          }).status == 400,
+                          "malformed input audio is rejected");
+    }
+    const Json voice = Json{{"type", "input_audio"},
+                            {"input_audio", {{"data", "AAAA"}, {"format", "wav"}}}};
+    failures += check(parse(sound(voice, "system")).generation.messages[0].content[0].kind ==
+                          ContentKind::Audio,
+                      "a system message holds the voice to answer with");
+    failures += check(api_error([&] { (void)parse(sound(voice, "assistant")); }).code ==
+                          "modality_not_supported",
+                      "assistant messages hold no input audio");
+    Json video = sound(Json{{"type", "video_url"}, {"video_url", "https://example.test/a.mp4"}});
+    failures += check(parse(video).generation.messages[0].content[0].use_audio_in_video,
+                      "a video brings its sound");
+    video["mm_processor_kwargs"] = Json{{"use_audio_in_video", false}};
+    failures += check(!parse(video).generation.messages[0].content[0].use_audio_in_video,
+                      "use_audio_in_video turns a video's sound off");
+    return failures;
+}
+
 int test_request_envelope_and_sampling() {
     int failures                  = 0;
     Json body                     = base_request();
@@ -1000,8 +1065,9 @@ int test_messages_and_media() {
     body = base_request();
     body["messages"][0]["content"] =
         Json::array({Json{{"type", "input_audio"}, {"input_audio", Json::object()}}});
-    failures += check(api_error([&] { (void)parse(body); }).code == "modality_not_supported",
-                      "input audio rejected");
+    failures += check(api_error([&] { (void)parse(body); }).param == "messages",
+                      "input audio without data is rejected");
+    failures += test_audio_parts();
     body["messages"][0]["content"] =
         Json::array({Json{{"type", "file"}, {"file", Json::object()}}});
     failures += check(api_error([&] { (void)parse(body); }).code == "modality_not_supported",

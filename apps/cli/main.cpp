@@ -395,7 +395,8 @@ int main(int argc, char** argv) {
             cli.messages_path.empty()
                 ? ninfer::product::prompt_from_text(cli.prompt, cli.enable_thinking)
                 : ninfer::product::prompt_from_messages(cli.messages_path, cli.enable_thinking,
-                                                        cli.enable_vision);
+                                                        {.vision = cli.enable_vision,
+                                                         .audio  = cli.enable_audio});
         input.options.reasoning_effort = cli.reasoning_effort;
         ninfer::product::apply_response_format(input, cli.structured_output);
         ninfer::product::apply_structured_output_instruction(input, cli.structured_output);
@@ -447,6 +448,7 @@ int main(int argc, char** argv) {
         engine_options.speculative              = cli.speculative;
         engine_options.gumbel_sampling          = cli.gumbel_sampling;
         engine_options.enable_vision            = cli.enable_vision;
+        engine_options.enable_audio             = cli.enable_audio;
         engine_options.vision_residency         = cli.vision_residency;
         engine_options.vision_max_merged_tokens = cli.vision_max_merged_tokens;
         engine_options.vision_min_merged_tokens = cli.vision_min_merged_tokens;

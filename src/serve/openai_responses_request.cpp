@@ -1,3 +1,4 @@
+#include "serve/audio_input.h"
 #include "serve/structured_output.h"
 #include "serve/openai_responses.h"
 #include "serve/openai_common.h"
@@ -184,6 +185,16 @@ void apply_shared_breakpoint(ContentPart& part, const Json& wire, std::size_t& b
     part.cache_boundary_after = CacheBoundary{};
 }
 
+// The sound of an input_audio part, whose fields stand in the part itself or under `input_audio`.
+ContentPart input_audio(const Json& value) {
+    ContentPart part;
+    part.kind         = ContentKind::Audio;
+    part.type_raw     = "input_audio";
+    const auto nested = value.find("input_audio");
+    part.source       = parse_input_audio(nested == value.end() ? value : *nested, "input");
+    return part;
+}
+
 struct ParsedMessage {
     ChatTurn turn;
     Json canonical;
@@ -299,8 +310,14 @@ void parse_message_content_part(const Json& value, ChatRole role, ParsedMessage&
                     "file_inputs_not_supported");
     }
     if (type == "input_audio") {
-        bad_request("input_audio is not supported by the Engine", "input",
-                    "audio_inputs_not_supported");
+        if (role == ChatRole::Assistant) {
+            bad_request("input_audio is not supported on assistant messages", "input");
+        }
+        ContentPart part = input_audio(value);
+        apply_shared_breakpoint(part, value, breakpoint_count);
+        parsed.turn.content.push_back(std::move(part));
+        content.push_back(value);
+        return;
     }
     bad_request("unsupported message content type: " + type, "input", "modality_not_supported");
 }
@@ -563,6 +580,10 @@ ChatTurn parse_function_call_output_item(
                 part.kind     = ContentKind::Video;
                 part.type_raw = type;
                 part.source   = parse_video_source(value);
+                apply_shared_breakpoint(part, value, breakpoint_count);
+                turn.content.push_back(std::move(part));
+            } else if (type == "input_audio") {
+                ContentPart part = input_audio(value);
                 apply_shared_breakpoint(part, value, breakpoint_count);
                 turn.content.push_back(std::move(part));
             } else if (type == "input_file") {

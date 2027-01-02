@@ -697,9 +697,12 @@ std::string serve_usage_text(const char* argv0) {
            "                                on Muse Glimmer, 14 on Mistral 5 Nano and 7 on\n"
            "                                those three)\n"
            "\n"
-           "VISION (off by default)\n"
+           "VISION AND AUDIO (off by default)\n"
            "  --vision                      accept images and video and load the Vision GPU\n"
            "                                allocations\n"
+           "  --audio                       accept sound, and the sound of videos, and load\n"
+           "                                the audio tower (MiniCPM-o 5.5);\n"
+           "                                --vision-residency places it too\n"
            "  --vision-residency auto|resident|overlay|cpu\n"
            "                                overlay keeps the Vision tower in host memory\n"
            "                                and borrows device memory per image (alias\n"
@@ -1714,6 +1717,9 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         if (product::switch_option(arg, "vision", [&](bool on) { options.enable_vision = on; })) {
             continue;
         }
+        if (product::switch_option(arg, "audio", [&](bool on) { options.enable_audio = on; })) {
+            continue;
+        }
         if (arg == "--vision-residency") {
             const std::string_view mode = require_value("--vision-residency");
             if (mode == "auto") {
@@ -2465,9 +2471,10 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
     }
     if ((options.vision_residency == VisionResidency::Overlay ||
          options.vision_residency == VisionResidency::Cpu) &&
-        !options.enable_vision) {
-        throw product::OptionConflict({"vision-residency", "vision"},
-                                      "--vision-residency overlay or cpu requires --vision");
+        !options.enable_vision && !options.enable_audio) {
+        throw product::OptionConflict(
+            {"vision-residency", "vision"},
+            "--vision-residency overlay or cpu requires --vision or --audio");
     }
     // A CPU encode grows with the square of an item's patches: 256 merged tokens (about 512x512
     // pixels) keeps one to a few seconds.

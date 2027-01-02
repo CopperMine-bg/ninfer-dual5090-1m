@@ -72,33 +72,6 @@ std::string json_text(const Json& value) {
     return value.is_string() ? value.get<std::string>() : value.dump();
 }
 
-ContentPart parse_media_entry(const Json& value, const std::string& param) {
-    if (!value.is_string()) { bad_request(param + " must be a data URL or HTTP(S) URL", param); }
-    const std::string& url = value.get_ref<const std::string&>();
-    ContentPart part;
-    if (url.starts_with("http://") || url.starts_with("https://")) {
-        part.kind         = ContentKind::Image;
-        part.type_raw     = "image_url";
-        part.source.kind  = ninfer::product::media_acquire::SourceKind::Url;
-        part.source.value = url;
-        return part;
-    }
-    if (url.starts_with("data:image/")) {
-        part.kind     = ContentKind::Image;
-        part.type_raw = "image_url";
-    } else if (url.starts_with("data:video/")) {
-        part.kind     = ContentKind::Video;
-        part.type_raw = "video_url";
-    } else if (url.starts_with("data:audio/")) {
-        not_implemented("audio is not supported: decisions read text, images and video", param);
-    } else {
-        bad_request(param + " must be an image or video data URL or HTTP(S) URL", param);
-    }
-    part.source.kind  = ninfer::product::media_acquire::SourceKind::Data;
-    part.source.value = url;
-    return part;
-}
-
 std::uint32_t parse_budget_value(const Json& val, const std::string& param) {
     if (!val.is_number_integer() || val.is_boolean()) {
         bad_request(param + " must be between 1 and " +
@@ -117,7 +90,7 @@ std::uint32_t parse_budget_value(const Json& val, const std::string& param) {
 void parse_shared_settings(const Json& object, DecideItem& target, const std::string& scope) {
     refuse_unsupported_modes(object, scope);
     if (present(object, "audio")) {
-        not_implemented("audio is not supported: decisions read text, images and video",
+        not_implemented("audio is not supported via audio field: pass data:audio/... in images",
                         scope + "audio");
     }
     if (present(object, "videos")) {
@@ -145,7 +118,7 @@ void parse_shared_settings(const Json& object, DecideItem& target, const std::st
         auto media = std::make_shared<std::vector<ContentPart>>();
         for (std::size_t i = 0; i < images.size(); ++i) {
             media->push_back(
-                parse_media_entry(images[i], scope + "images[" + std::to_string(i) + "]"));
+                decision_media_source(images[i], scope + "images[" + std::to_string(i) + "]"));
         }
         target.media = std::move(media);
     }

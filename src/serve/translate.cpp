@@ -325,7 +325,8 @@ ninfer::PromptInput to_prompt_input(const GenerationRequest& request,
                     throw std::invalid_argument("cacheable instruction text exceeds uint32");
                 }
                 text_bytes += part.text.size();
-            } else if (part.kind == ContentKind::Image || part.kind == ContentKind::Video) {
+            } else if (part.kind == ContentKind::Image || part.kind == ContentKind::Video ||
+                       part.kind == ContentKind::Audio) {
                 if (!acquire_media) {
                     throw std::logic_error("media acquisition callback is not configured");
                 }

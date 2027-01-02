@@ -637,19 +637,13 @@ std::string render_drafts_and_vision(const ninfer::EngineOptions& engine) {
     std::string line                         = "speculation | ";
     line += product::speculative_backend_name(drafts.backend);
     if (drafts.ngram_draft_tokens != 0) { line += " + context lookup"; }
-    if (engine.enable_vision) {
-        switch (engine.vision_residency) {
-        case ninfer::VisionResidency::Auto:
-        case ninfer::VisionResidency::Resident:
-            line += " | Vision on the GPU";
-            break;
-        case ninfer::VisionResidency::Overlay:
-            line += " | Vision in pinned host memory";
-            break;
-        case ninfer::VisionResidency::Cpu:
-            line += " | Vision on the CPU";
-            break;
-        }
+    if (engine.enable_vision || engine.enable_audio) {
+        line += engine.enable_vision && engine.enable_audio ? " | Vision and audio"
+                : engine.enable_vision                      ? " | Vision"
+                                                            : " | audio";
+        line += engine.vision_residency == ninfer::VisionResidency::Overlay ? " in pinned host memory"
+                : engine.vision_residency == ninfer::VisionResidency::Cpu   ? " on the CPU"
+                                                                            : " on the GPU";
     }
     return line;
 }
@@ -786,7 +780,7 @@ void OperationalLog::engine_capacity(const GenerationService& service) const {
         logger_->info("context cache | root only");
     }
 
-    if (service.options().enable_vision) {
+    if (service.options().enable_vision || service.options().enable_audio) {
         const ninfer::MediaCacheSummary media = service.media_cache_summary();
         logger_->info("media | {} preprocess workers | cache {} | live {}",
                       media.preprocess_threads, product::format_pretty_bytes(media.capacity_bytes),

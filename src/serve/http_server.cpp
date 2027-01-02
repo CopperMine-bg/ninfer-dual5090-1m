@@ -85,6 +85,40 @@ void buffer_request_body(const httplib::Request& request, httplib::Response& res
     handler(buffered, response);
 }
 
+// The same for a multipart form, whose parts become the request's fields and files.
+void buffer_request_form(const httplib::Request& request, httplib::Response& response,
+                         const httplib::ContentReader& content_reader,
+                         const httplib::Server::Handler& handler) {
+    if (!request.is_multipart_form_data()) {
+        buffer_request_body(request, response, content_reader, handler);
+        return;
+    }
+    std::vector<httplib::FormData> parts;
+    const bool complete = content_reader(
+        [&](const httplib::FormData& header) {
+            parts.push_back(header);
+            return true;
+        },
+        [&](const char* data, std::size_t length) {
+            parts.back().content.append(data, length);
+            return true;
+        });
+    if (!complete) { return; }
+    httplib::Request buffered = request;
+    for (httplib::FormData& part : parts) {
+        std::string name = part.name;
+        if (part.filename.empty()) {
+            buffered.form.fields.emplace(
+                std::move(name), httplib::FormField{.name    = std::move(part.name),
+                                                    .content = std::move(part.content),
+                                                    .headers = std::move(part.headers)});
+        } else {
+            buffered.form.files.emplace(std::move(name), std::move(part));
+        }
+    }
+    handler(buffered, response);
+}
+
 ThroughputReport make_throughput_report(const ninfer::RuntimeStats& previous,
                                         const ninfer::RuntimeStats& current,
                                         double interval_seconds) {
@@ -183,6 +217,8 @@ const char* endpoint_name(std::string_view request_path) noexcept {
     const std::string_view path = canonical_api_path(request_path);
     if (path == "/v1/chat/completions") { return "openai_chat_completions"; }
     if (path == "/v1/completions") { return "openai_completions"; }
+    if (path == "/v1/audio/transcriptions") { return "openai_audio_transcriptions"; }
+    if (path == "/v1/audio/translations") { return "openai_audio_translations"; }
     if (path == "/completion" || path == "/completions") { return "llamacpp_completion"; }
     if (path == "/tokenize" || path == "/detokenize" || path == "/apply-template") {
         return "llamacpp_tokenizer";
@@ -592,6 +628,14 @@ void HttpServer::register_post(const std::string& pattern, httplib::Server::Hand
     });
 }
 
+void HttpServer::register_form(const std::string& pattern, httplib::Server::Handler handler) {
+    server_.Post(pattern, [handler = std::move(handler)](const httplib::Request& request,
+                                                         httplib::Response& response,
+                                                         const httplib::ContentReader& reader) {
+        buffer_request_form(request, response, reader, handler);
+    });
+}
+
 void HttpServer::register_delete(const std::string& pattern, httplib::Server::Handler handler) {
     server_.Delete(pattern, [handler = std::move(handler)](const httplib::Request& request,
                                                            httplib::Response& response,
@@ -762,6 +806,14 @@ void HttpServer::register_routes() {
     register_post(api_route_pattern("/chat/completions"),
                   [this](const httplib::Request& req, httplib::Response& res) {
                       handle_chat_completions(req, res);
+                  });
+    register_form(api_route_pattern("/audio/transcriptions"),
+                  [this](const httplib::Request& req, httplib::Response& res) {
+                      handle_transcription(req, res, TranscriptionTask::Transcribe);
+                  });
+    register_form(api_route_pattern("/audio/translations"),
+                  [this](const httplib::Request& req, httplib::Response& res) {
+                      handle_transcription(req, res, TranscriptionTask::Translate);
                   });
     register_post(api_route_pattern("/completions"),
                   [this](const httplib::Request& req, httplib::Response& res) {
@@ -1301,7 +1353,7 @@ void HttpServer::handle_props(const httplib::Request& req, httplib::Response& re
         {"total_slots", facts.capacity.max_concurrency},
         {"model_alias", lease.model()},
         {"model_path", options.artifact_path},
-        {"modalities", {{"vision", options.enable_vision}, {"audio", false}}},
+        {"modalities", {{"vision", options.enable_vision}, {"audio", options.enable_audio}}},
         {"build_info", build_info},
         {"is_sleeping", service.residency().state == ninfer::ModelResidency::Suspended},
         {"endpoint_slots", true},
@@ -1318,6 +1370,7 @@ ModelDescription HttpServer::model_description(const ModelRegistry::Lease& lease
     ModelDescription out{.id            = lease.model(),
                          .max_model_len = facts.max_context,
                          .vision        = facts.vision,
+                         .audio         = facts.audio,
                          .metadata      = facts.metadata};
     if (const auto status = registry_->status(lease.model())) {
         out.status   = model_state_name(status->state);
@@ -1623,6 +1676,7 @@ HttpServer::ModelFacts HttpServer::model_facts(const ModelRegistry::Lease& lease
     facts.service                      = &service;
     facts.metadata                     = service.model_metadata();
     facts.vision                       = service.engine_options().enable_vision;
+    facts.audio                        = service.engine_options().enable_audio;
     facts.max_context                  = service.options().max_context;
     const ninfer::MemorySummary memory = service.memory_summary();
     facts.capacity = make_load_capacity(lease.model(), service.engine_options(), memory);
