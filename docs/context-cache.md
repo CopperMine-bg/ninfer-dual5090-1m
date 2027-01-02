@@ -240,7 +240,7 @@ image where the last message ends and its snapshot where the prompt ends. Beyond
   ([#547](https://github.com/iamwavecut/ninfer-all/issues/547)): the third, 60,444 tokens, reused
   30,464 instead of 11,162 and took 31.9 s instead of 49.3 s; the second, which keeps the image,
   took 48.7 s against 49.0 s.
-- **Disk tier.** With `--disk-kv-path DIR` the lowest priority images go to files, one each,
+- **Disk tier.** With `--disk-kv-path DIR` the lowest priority images go to files
   in a directory per artifact, KV format and drafter beneath `DIR`, within `--disk-kv-gib`, which
   counts that directory only. Without a path, the disk tier is off. A clean stop also writes
   the images still only in host memory, within the cache budgets. Wait for the process to exit
@@ -253,9 +253,13 @@ image where the last message ends and its snapshot where the prompt ends. Beyond
   then drops the image. A drive that the last file showed to be slower than that is not waited for,
   and no older file makes room for one that would come too late. In a full tier the files of images
   that host memory still holds give way first.
-  A file contains the whole image. If another branch still holds the same immutable prefix
-  pages in RAM, a restore reserves and reads only the remaining bytes. After the last reader
-  releases those pages or the process restarts, the restore reads the whole image.
+  An image has an `.img` file with its tokens and the state that only it has. The whole 8 MiB
+  pages of its KV lie in `.kv` files, which every image of the same conversation or branch names,
+  so a turn writes only the pages it added, after a restart too. A conversation that comes back
+  from a prefix cache file (`--prefix-cache-file`) instead writes its pages once more. A `.kv` file
+  leaves with the last image that names it, and one that no image names at the next start. With
+  `--no-host-cache-sharing` each `.img` file holds its whole image.
+  A restore reserves and reads only the pages that no image or sequence still holds in RAM.
   With `--disk-kv-restore` a prompt also resumes from a file, also one a previous run left; without
   it the tier only writes, and with `--no-disk-kv-write` it only restores and its files stay as they
   are. Inkling 2 with a 400 MiB host budget: the different question read its 320 MiB image back from

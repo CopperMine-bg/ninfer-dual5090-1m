@@ -23,6 +23,7 @@
 #include <filesystem>
 #include <future>
 #include <iostream>
+#include <memory>
 #include <optional>
 #include <random>
 #include <span>
@@ -142,21 +143,33 @@ std::size_t on_disk(const std::filesystem::path& dir) {
     return n;
 }
 
+// The pages that the tier's images share out of files of their own.
+std::uint64_t pages_on_disk(const std::filesystem::path& dir) {
+    std::uint64_t bytes = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(dir)) {
+        if (entry.path().extension() == ".kv") { bytes += entry.file_size(); }
+    }
+    return bytes / kPage;
+}
+
 // Every file in the tier belongs to an image the store still holds, and the accounting matches
 // the files. Call after settle_writes(): while a write is in flight its file may not exist yet.
 void check_disk_files_match(Store& store, const std::filesystem::path& dir) {
     std::unordered_set<std::filesystem::path> referenced;
-    std::uint64_t bytes = 0;
     for (const auto& image : store.images()) {
         if (image.file.empty()) { continue; }
         referenced.insert(image.file);
+        for (const auto& run : image.runs) { referenced.insert(run.file->path); }
+    }
+    std::uint64_t bytes = 0;
+    for (const auto& file : referenced) {
         std::error_code ec;
-        const auto size = std::filesystem::file_size(image.file, ec);
+        const auto size = std::filesystem::file_size(file, ec);
         if (!ec) { bytes += size; }
     }
     std::unordered_set<std::filesystem::path> files;
     for (const auto& entry : std::filesystem::directory_iterator(dir)) {
-        if (entry.path().extension() == ".img") { files.insert(entry.path()); }
+        files.insert(entry.path());
     }
     check(files == referenced, "no disk file is left without an image");
     check(store.disk_used() == bytes, "disk accounting matches the files on disk");
@@ -1327,11 +1340,15 @@ void check_write_ahead(const std::filesystem::path& root) {
 // thread empties at that speed.
 class SlowFile {
 public:
-    SlowFile(const std::filesystem::path& file, double rate)
+    // A held file takes nothing until a moment after let_go().
+    SlowFile(const std::filesystem::path& file, double rate, bool held = false)
         : path_(std::filesystem::path(file).concat(".tmp")) {
         if (::mkfifo(path_.c_str(), 0600) != 0) { throw std::runtime_error("no pipe"); }
-        thread_ = std::thread([this, rate] {
+        if (!held) { let_go_.set_value(); }
+        thread_ = std::thread([this, rate, held] {
             const int in = ::open(path_.c_str(), O_RDONLY);
+            let_go_.get_future().wait();
+            if (held) { std::this_thread::sleep_for(std::chrono::milliseconds(200)); }
             std::vector<char> bytes(1U << 16);
             const auto began = std::chrono::steady_clock::now();
             double taken     = 0;
@@ -1347,8 +1364,11 @@ public:
 
     ~SlowFile() { thread_.join(); }
 
+    void let_go() { let_go_.set_value(); }
+
 private:
     std::filesystem::path path_;
+    std::promise<void> let_go_;
     std::thread thread_;
 };
 
@@ -1953,8 +1973,7 @@ void check_sharing(const std::filesystem::path& root) {
               "a recycled page address cannot revive an expired prefix");
     }
     {
-        // The disk tier's files hold whole images, at a clean stop as many as the budget would
-        // hold apart: of these two, eight pages together, the later one.
+        // A clean stop writes every image, and a page that two of them hold once.
         const auto dir = root / "disk-shared";
         Store store;
         configure_sharing(store, 7, dir);
@@ -1962,10 +1981,287 @@ void check_sharing(const std::filesystem::path& root) {
         (void)spilled.save(store, a, 200);
         (void)spilled.save(store, b, 400);
         const auto spill = store.spill_to_disk();
-        check(spill.written == 1 && spill.limited == 1 && spill.bytes > Chat::bytes(400) &&
-                  on_disk(dir) == 1,
-              "a clean stop writes the most recent of the images that share pages, whole");
+        check(spill.written == 2 && spill.limited == 0 && spill.failed == 0 &&
+                  spill.bytes == store.disk_used() && spill.bytes < 6 * kPage &&
+                  on_disk(dir) == 2 && pages_on_disk(dir) == 4,
+              "a clean stop writes the images that share pages, each page once");
+        check_disk_files_match(store, dir);
     }
+}
+
+// The files of a conversation in the disk tier share its pages, over restarts too.
+void check_page_files(const std::filesystem::path& root) {
+    const auto dir     = root / "page-files";
+    const auto restart = [&](Store& store, std::uint64_t host, std::uint64_t disk = 64) {
+        ContextImageStoreOptions options;
+        options.host_budget  = host * kPage;
+        options.disk_dir     = dir;
+        options.disk_budget  = disk * kPage;
+        options.disk_restore = true;
+        options.stable_bytes = Chat::stable;
+        store.configure(options, "test-image3-page-files", Chat::bytes, {});
+    };
+    const Chat whole{.pages = {1, 2, 3, 4, 5, 6}, .lineage = {}};
+    Chat chat = whole;
+    {
+        // Five pages of room, the longest turn's: earlier images leave, their files written ahead.
+        Store store;
+        restart(store, 5);
+        for (std::uint32_t n = 1; n <= 4; ++n) {
+            check(chat.save(store, prompt(100 * n), 100 * n) != 0, "a turn of the conversation");
+            store.settle_writes();
+        }
+        (void)store.spill_to_disk();
+        check(on_disk(dir) == 4 && pages_on_disk(dir) == 4,
+              "each turn of a conversation writes the page that it added");
+        check_disk_files_match(store, dir);
+    }
+    {
+        Store store;
+        restart(store, 12);
+        check(store.images().size() == 4 && store.disk_used() < 7 * kPage,
+              "the scan counts a shared page file once");
+        check_disk_files_match(store, dir);
+        Chat resumed = whole;
+        resumed.lineage = {};
+        check(resumed.load(store, prompt(400), 400, whole) &&
+                  Chat{}.load(store, prompt(200), 200, whole),
+              "images read back out of the page files");
+        check(store.host_used() == 6 * kPage, "and share their host pages again");
+        check(resumed.save(store, prompt(600), 600) == 2 * kPage + kPage / 2,
+              "the conversation goes on");
+        const auto spill = store.spill_to_disk();
+        check(spill.written == 1 && spill.bytes < 3 * kPage && pages_on_disk(dir) == 6,
+              "and after a restart writes only what it added");
+        PrefixCacheSaveControl control;
+        store.drop_if([](const auto& image) { return image.tokens.size() < 200; });
+        check(on_disk(dir) == 4 && pages_on_disk(dir) == 6,
+              "a dropped image leaves the pages that others name");
+        check_disk_files_match(store, dir);
+        check(store.save_file(root / "page-files.cache", "build-1", control) == 4U, "all saved");
+    }
+    {
+        // The prefix cache file holds whole records of images that only lie on disk.
+        Store store;
+        ContextImageStoreOptions options;
+        options.host_budget  = 32 * kPage;
+        options.stable_bytes = Chat::stable;
+        store.configure(options, "test-image3-page-files", Chat::bytes, {});
+        check(store.load_file(root / "page-files.cache", "build-1") == 4 &&
+                  Chat{}.load(store, prompt(300), 300, whole) &&
+                  Chat{}.load(store, prompt(600), 600, whole),
+              "the prefix cache file takes the pages out of the page files");
+    }
+    {
+        // The file of an image that another server wrote again since the scan names other pages.
+        const auto again = root / "page-files-again";
+        Store other;
+        ContextImageStoreOptions options;
+        options.host_budget  = 12 * kPage;
+        options.disk_dir     = again;
+        options.disk_budget  = 64 * kPage;
+        options.stable_bytes = Chat::stable;
+        other.configure(options, "test-image3-page-files", Chat::bytes, {});
+        check(Chat{.pages = {7, 8, 9}, .lineage = {}}.save(other, prompt(300), 300) != 0 &&
+                  other.spill_to_disk().written == 1,
+              "the same prompt with other bytes");
+        Store reader;
+        options.disk_dir     = dir;
+        options.disk_restore = true;
+        options.disk_write   = false;
+        reader.configure(options, "test-image3-page-files", Chat::bytes, {});
+        const auto file = other.images().front().file;
+        const auto kept = root / "page-files-kept.img";
+        std::filesystem::copy_file(dir / file.filename(), kept);
+        std::filesystem::copy_file(file, dir / file.filename(),
+                                   std::filesystem::copy_options::overwrite_existing);
+        check(!Chat{}.load(reader, prompt(300), 300, whole) &&
+                  Chat{}.load(reader, prompt(400), 400, whole),
+              "a file written again since the scan is not read with the pages of the old one");
+        std::filesystem::rename(kept, dir / file.filename());
+    }
+    {
+        // A tier that only writes reads no image, and still drops the page files that none names.
+        std::ofstream(dir / "00000000000000ee.kv", std::ios::binary) << std::string(kPage, 'x');
+        Store store;
+        ContextImageStoreOptions options;
+        options.host_budget  = 12 * kPage;
+        options.disk_dir     = dir;
+        options.disk_budget  = 64 * kPage;
+        options.stable_bytes = Chat::stable;
+        store.configure(options, "test-image3-page-files", Chat::bytes, {});
+        check(store.images().empty() && store.disk_used() == 0 && on_disk(dir) == 4 &&
+                  pages_on_disk(dir) == 6,
+              "a tier that only writes keeps the images' page files and no others");
+    }
+    {
+        // A page file without an image is what a run that ended within a write leaves; an image
+        // whose pages are gone serves nothing.
+        std::filesystem::path lost;
+        for (const auto& entry : std::filesystem::directory_iterator(dir)) {
+            if (entry.path().extension() == ".kv" && entry.file_size() == 2 * kPage) {
+                lost = entry.path();
+            }
+        }
+        std::filesystem::rename(lost, dir / "00000000000000ff.kv");
+        Store store;
+        restart(store, 12);
+        check(store.images().size() == 3 && !store.index(prompt(600), {}) && on_disk(dir) == 3 &&
+                  pages_on_disk(dir) == 4,
+              "the scan removes page files without an image and images without their pages");
+        check_disk_files_match(store, dir);
+        check(Chat{}.load(store, prompt(400), 400, whole), "the others still read back");
+        store.drop_if([](const auto&) { return true; });
+        check(std::filesystem::is_empty(dir) && store.disk_used() == 0,
+              "the last image takes the page files with it");
+    }
+}
+
+#ifndef _WIN32
+// An image whose write waits for the pages of another one's, which is dropped before they are
+// written: its files are written later, with those pages.
+void check_abandoned_pages(const std::filesystem::path& root) {
+    const auto dir = root / "abandoned";
+    std::filesystem::create_directories(dir);
+    const auto start = [&](Store& store, const std::filesystem::path& at) {
+        ContextImageStoreOptions options;
+        options.host_budget  = 14 * kPage;
+        options.disk_dir     = at;
+        options.disk_budget  = 64 * kPage;
+        options.stable_bytes = Chat::stable;
+        store.configure(options, "test-image3-abandoned", Chat::bytes, {});
+    };
+    const auto first = prompt(100, 5000);
+    std::filesystem::path name;
+    {
+        Store store;
+        start(store, root / "abandoned-name");
+        (void)Chat{.pages = {20}, .lineage = {}}.save(store, first, 100);
+        (void)store.spill_to_disk();
+        name = store.images().front().file.filename();
+    }
+    const Chat whole{.pages = {1, 2, 3}, .lineage = {}};
+    Chat chat = whole;
+    Store store;
+    start(store, dir);
+    {
+        SlowFile held(dir / name, double(1U << 30), true);
+        (void)Chat{.pages = {20}, .lineage = {}}.save(store, first, 100);
+        (void)chat.save(store, prompt(200), 200);
+        (void)chat.save(store, prompt(300), 300);
+        // The next image of this size would take the room of all three, so their files begin.
+        (void)Chat{.pages = {30, 31, 32, 33, 34, 35}, .lineage = {}}.save(store, prompt(600, 9000),
+                                                                          600);
+        check(std::ranges::count_if(store.images(),
+                                    [](const auto& image) { return image.write != nullptr; }) == 3,
+              "three files are on their way");
+        // The later one first, whose files have not begun; then the one that the drive holds up.
+        held.let_go();
+        store.drop_if([](const auto& image) { return image.tokens.size() <= 200; });
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    (void)Chat{.pages = {40, 41, 42}, .lineage = {}}.save(store, prompt(310, 7000), 310);
+    store.settle_writes();
+    const auto at = store.index(prompt(300), {});
+    check(at && !store.images()[*at].file.empty(), "the other image's files are written after all");
+    store.drop_if([](const auto& image) { return image.tokens.size() != 300; });
+    check(pages_on_disk(dir) == 3, "with the pages that the dropped image was to bring");
+    check_disk_files_match(store, dir);
+    check(Chat{}.load(store, prompt(300), 300, whole), "and it reads back");
+}
+#endif
+
+// Conversations that go on, branch, resume and end at random in a store with too little room,
+// with restarts between. An image reads back the bytes it was saved from or not at all, and the
+// tier holds the files of its images and no others.
+void check_page_files_at_random(const std::filesystem::path& root) {
+    const auto dir = root / "random";
+    std::mt19937 random(20270102);
+    const auto below = [&](std::uint32_t n) { return std::uint32_t(random() % n); };
+    struct State {
+        std::vector<TokenId> tokens;
+        Chat chat;
+    };
+    std::vector<State> chats(3), saved;
+    std::uint32_t page = 0, loads = 0, from_disk = 0;
+    const auto open = [&] {
+        auto store = std::make_unique<Store>();
+        ContextImageStoreOptions options;
+        options.host_budget  = 9 * kPage;
+        options.disk_dir     = dir;
+        options.disk_budget  = 14 * kPage;
+        options.disk_restore = true;
+        options.stable_bytes = Chat::stable;
+        store->configure(options, "test-image3-random", Chat::bytes, {});
+        return store;
+    };
+    auto store = open();
+    for (int step = 0; step < 480 && failures == 0; ++step) {
+        State& at = chats[below(3)];
+        switch (below(8)) {
+        case 0: { // back to an earlier position
+            const auto left = below(std::uint32_t(at.chat.pages.size()) + 1);
+            at.chat.pages.resize(left);
+            at.tokens.resize(std::size_t(left) * 100);
+            store->trim(at.chat.lineage, left * 100);
+            break;
+        }
+        case 1:
+        case 2: { // resumes a saved state
+            if (saved.empty()) { break; }
+            const State& from = saved[below(std::uint32_t(saved.size()))];
+            const auto known  = store->index(from.tokens, {});
+            if (!known) { break; }
+            const bool disk = store->images()[*known].pages.empty();
+            if (at.chat.load(*store, from.tokens, std::uint32_t(from.tokens.size()), from.chat)) {
+                at.chat.pages = from.chat.pages;
+                at.tokens     = from.tokens;
+                ++loads;
+                from_disk += disk;
+            } else {
+                check(false, "an image the store names reads back");
+                at = {};
+            }
+            break;
+        }
+        case 3:
+            if (below(3) == 0) {
+                const auto drop = below(8);
+                store->drop_if([&](const auto& image) { return image.tokens.size() / 100 == drop; });
+            }
+            break;
+        case 4:
+            if (below(4) == 0) {
+                (void)store->spill_to_disk();
+                check_disk_files_match(*store, dir);
+                store.reset();
+                store = open();
+                for (State& chat : chats) { chat.chat.lineage = {}; }
+            }
+            break;
+        default: { // a turn: one or two more pages, of few different texts
+            if (at.chat.pages.size() > 5) { at = {}; }
+            for (std::uint32_t n = 1 + below(2); n-- > 0;) {
+                const TokenId first = TokenId(1000 * (1 + below(2)) + 100 * at.chat.pages.size());
+                for (TokenId i = 0; i < 100; ++i) { at.tokens.push_back(first + i); }
+                at.chat.pages.push_back(++page);
+            }
+            if (at.chat.save(*store, at.tokens, std::uint32_t(at.tokens.size())) != 0) {
+                std::erase_if(saved, [&](const State& old) { return old.tokens == at.tokens; });
+                saved.push_back({at.tokens, Chat{.pages = at.chat.pages, .lineage = {}}});
+            }
+        }
+        }
+        if (below(2) == 0) {
+            store->settle_writes();
+            check_disk_files_match(*store, dir);
+        }
+        check(store->host_used() <= 9 * kPage && store->disk_used() <= 14 * kPage,
+              "both budgets hold");
+    }
+    std::cout << "random steps: " << loads << " states resumed, " << from_disk
+              << " of them from the disk tier\n";
+    check(loads > 20 && from_disk > 5, "the steps resumed states out of memory and of the tier");
 }
 
 std::vector<TapHint> boundaries(std::initializer_list<std::uint32_t> at) {
@@ -2335,6 +2631,11 @@ int main() {
         check_edit_steps();
         check_conversation_tree();
         check_sharing(root);
+        check_page_files(root);
+#ifndef _WIN32
+        check_abandoned_pages(root);
+#endif
+        check_page_files_at_random(root);
         check_identity(root);
         check_history(root);
         check_history_fields();

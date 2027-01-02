@@ -380,10 +380,12 @@ pages (2 GiB with the default 8 GiB budget) adds about 2 s to startup. The other
 the same way on native Linux, and their whole store at startup under WDDM. A prompt that continues a kept prefix further than any free
 sequence resumes from its image, copied back into a sequence. `--host-kv-mib` (or `--host-cache-mib`) is the budget, 8 GiB by
 default; past it the least recently used images go to the disk tier with `--disk-kv-path DIR`
-(`--disk-kv-gib`, 64 by default), one file each under a directory per artifact, KV format, MTP
-draft width and n-gram table (its SHA-256, or none), or are dropped without one. A different verify
-width or another n-gram table can change sequence state, so those runs cannot restore another
-profile's images.
+(`--disk-kv-gib`, 64 by default), or are dropped without one. The tier keeps a directory per
+artifact, KV format, MTP draft width and n-gram table (its SHA-256, or none); there each image has a
+file of its own and shares the files of its
+[whole KV pages](https://iamwavecut.github.io/ninfer-all/docs/context-cache.html#context-cache-of-the-other-families).
+A different verify width or another n-gram table can change sequence state, so those runs cannot
+restore another profile's images.
 A request that does not draft (a decision read) runs its prompt without the MTP block, so its
 sequence's snapshots and images carry no MTP state and serve only requests that do not draft.
 With `--disk-kv-restore` a
