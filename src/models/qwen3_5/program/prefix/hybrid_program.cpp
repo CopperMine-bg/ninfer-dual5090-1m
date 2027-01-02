@@ -425,7 +425,8 @@ HybridAdmissionQuote ProgramImpl::hybrid_quote(const PreparedPromptData& prompt,
         return std::move(out);
     };
     std::optional<pc::MatchCandidate> selected;
-    bool base_fits = false;
+    bool base_fits     = false;
+    std::uint32_t kept = prompt.graft_frontier;
     if (plan.allow_prefix_reuse && prompt.identity.reusable) {
         // Preparation computed the lookup keys once; every quote of this prompt reads them.
         if (prompt.block_hashes.size() != prompt.token_ids.size() / kBlock) {
@@ -474,6 +475,7 @@ HybridAdmissionQuote ProgramImpl::hybrid_quote(const PreparedPromptData& prompt,
             });
             return index.choose(match, lookup.tokens(), prompt.graft_frontier, base_fits);
         };
+        if (!match.candidates.empty()) { kept = match.candidates.front().frontier; }
         pc::AdmissionChoice choice = choose();
         if (choice.candidate && match.candidates[*choice.candidate].filling()) {
             // Another admission or a prefetch (§6.6) is copying what this prompt resumes from.
@@ -526,6 +528,7 @@ HybridAdmissionQuote ProgramImpl::hybrid_quote(const PreparedPromptData& prompt,
         hybrid_->drain();
         return hybrid_quote(prompt, base, destination, may_wait);
     } else {
+        out.kept = kept;
         return blocked();
     }
 

@@ -271,6 +271,8 @@ struct HybridAdmissionQuote {
     runtime::LaneId destination{};
     runtime::RequestPlanSummary summary;
     std::shared_ptr<detail::HybridQuoteImpl> impl;
+    // Blocked for want of KV pages alone: the tokens of the prompt that the cache keeps.
+    std::optional<std::uint32_t> kept;
 };
 
 // Outcome of saving or restoring the hybrid prefix cache's Host tier.

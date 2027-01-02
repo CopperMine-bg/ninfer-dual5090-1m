@@ -191,6 +191,7 @@ struct SequenceCore<Instance>::Request {
     Clock::time_point deadline;
     Clock::time_point submitted;
     std::atomic<bool> cancelled{false};
+    runtime::WaitingPrefix waiting_prefix; // while it is queued (waits_for_turn)
 
     std::mutex mutex;
     std::condition_variable cv;
@@ -383,6 +384,7 @@ struct SequenceCore<Instance>::Impl {
     mutable std::mutex queue_mutex;
     std::condition_variable queue_cv;
     std::deque<std::shared_ptr<Request>> pending;
+    std::uint64_t turnover = 0; // requests that took or left a slot (WaitingPrefix::epoch)
     std::size_t outstanding = 0;
     bool stopping           = false;
     bool failed             = false;
@@ -1032,6 +1034,7 @@ struct SequenceCore<Instance>::Impl {
         Slot& slot = slots.at(request->slot);
         if (slot.request == request) {
             slot.request = nullptr;
+            ++turnover;
             if (!in_round) { release_failed(request->slot); }
             forget(slot);
         }
@@ -1441,6 +1444,38 @@ struct SequenceCore<Instance>::Impl {
         }
     }
 
+    // What a queued request could start from now.
+    [[nodiscard]] WaitingPrefix waiting_prefix(Request& r) const {
+        const std::uint64_t epoch = turnover + store.publication();
+        if (WaitingPrefix& out = r.waiting_prefix; out.epoch != epoch) {
+            out = {.epoch = epoch};
+            for (const Slot& slot : slots) {
+                if (!slot.request) {
+                    out.kept = std::max(out.kept, reuse(slot, r));
+                } else if (reuse_prefixes && r.reusable && !slot.request->decoding &&
+                           slot.request->reusable && slot.request->identity == r.identity) {
+                    out.shared =
+                        std::max(out.shared, departure(slot.request->prompt_tokens,
+                                                       slot.request->media, r));
+                }
+            }
+            if (reuse_prefixes && r.reusable) {
+                out.kept = std::max(out.kept, find_stored(r).second);
+            }
+        }
+        return r.waiting_prefix;
+    }
+
+    // Whether a queued request lets those behind it take a free slot first.
+    [[nodiscard]] bool waits_for_turn(Request& r, std::span<const std::size_t> running,
+                                      Clock::time_point now) const {
+        const auto& executor = *instance.executor;
+        return may_wait_for_turn(r, now) &&
+               runtime::waits_for_turn(running, r.prompt_tokens.size(),
+                                       executor.options().prefill_chunk, executor.prompt_step(),
+                                       [&] { return waiting_prefix(r); });
+    }
+
     // Moves queued requests into free sequences; returns whether a request left the queue.
     bool admit(bool pause = false) {
         bool moved = false;
@@ -1449,15 +1484,23 @@ struct SequenceCore<Instance>::Impl {
             std::shared_ptr<Request> request;
             {
                 std::lock_guard lock(queue_mutex);
-                if (pending.empty()) { return moved; }
+                if (std::ranges::all_of(slots, [](const Slot& slot) { return bool(slot.request); })) {
+                    return moved;
+                }
+                const auto now     = Clock::now();
+                const auto running = running_prompts(slots);
+                const auto next    = std::ranges::find_if(pending, [&](const auto& queued) {
+                    return !waits_for_turn(*queued, running, now);
+                });
+                if (next == pending.end()) { return moved; }
+                const Request& prompt = **next;
                 for (std::uint32_t s = 0; s < slots.size(); ++s) {
                     if (slots[s].request) { continue; }
                     if (!best) {
                         best = s;
                         continue;
                     }
-                    const Request& prompt = *pending.front();
-                    const auto candidate  = reuse(slots[s], prompt);
+                    const auto candidate = reuse(slots[s], prompt);
                     const auto current   = reuse(slots[*best], prompt);
                     if (candidate > current ||
                         (candidate == current && store.colder_slot(slots[s], slots[*best], slots.size()))) {
@@ -1465,16 +1508,14 @@ struct SequenceCore<Instance>::Impl {
                     }
                 }
                 if (!best) { return moved; }
-                if (pause && Clock::now() <= pending.front()->deadline &&
-                    !pause_can_hold(*pending.front(), *best)) { return moved; }
-                // Where the sequences share their caches' room, the oldest request waits for its
-                // rows, which the running requests give back as they finish, until its deadline.
-                if (!context_fits(*pending.front(), *best) &&
-                    Clock::now() <= pending.front()->deadline) {
+                if (pause && now <= prompt.deadline && !pause_can_hold(prompt, *best)) {
                     return moved;
                 }
-                request = std::move(pending.front());
-                pending.pop_front();
+                // Where the sequences share their caches' room, the oldest request waits for its
+                // rows, which the running requests give back as they finish, until its deadline.
+                if (!context_fits(prompt, *best) && now <= prompt.deadline) { return moved; }
+                request = std::move(*next);
+                pending.erase(next);
                 moved = true;
             }
             if (Clock::now() > request->deadline) {
@@ -1601,6 +1642,7 @@ struct SequenceCore<Instance>::Impl {
             instance.set_images(s, models::qwen3_5::PreparedPromptAccess::view(r.prompt));
         }
         slot.request    = request;
+        ++turnover;
         if (reuse_prefixes && r.reusable) {
             store.admitted();
             if (store.enabled() && reused && !from_image && !r.disposable && !r.branches) {
@@ -2272,6 +2314,7 @@ struct SequenceCore<Instance>::Impl {
             record_cancelled_prefill(stats, r.prefill_counted, retained);
         }
         held.request = nullptr;
+        ++turnover;
         if (reuse_prefixes && reason != FinishReason::Cancelled && !r.session_key.empty()) {
             const auto& prepared = models::qwen3_5::PreparedPromptAccess::view(r.prompt);
             store.publish_session(r.session_key, r.id, held.session,

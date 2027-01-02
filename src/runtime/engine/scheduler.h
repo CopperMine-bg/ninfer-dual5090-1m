@@ -79,6 +79,8 @@ public:
             return requests_.front();
         }
 
+        [[nodiscard]] std::span<const RequestPtr> requests() const noexcept { return requests_; }
+
         [[nodiscard]] std::span<const RequestPtr> backfill_candidates() const noexcept {
             if (requests_.size() <= 1) { return {}; }
             return {requests_.data() + 1, requests_.size() - 1};

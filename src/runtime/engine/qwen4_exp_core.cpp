@@ -1232,6 +1232,7 @@ struct Qwen4ExpCore::Request {
     Clock::time_point deadline;
     Clock::time_point submitted;
     std::atomic<bool> cancelled{false};
+    runtime::WaitingPrefix waiting_prefix; // while it is queued (waits_for_turn)
 
     std::mutex mutex;
     std::condition_variable cv;
@@ -1431,6 +1432,7 @@ struct Qwen4ExpCore::Impl {
     mutable std::mutex queue_mutex;
     std::condition_variable queue_cv;
     std::deque<std::shared_ptr<Request>> pending;
+    std::uint64_t turnover = 0; // requests that took or left a slot (WaitingPrefix::epoch)
     std::size_t outstanding = 0;
     bool stopping           = false;
     bool failed             = false;
@@ -2034,6 +2036,7 @@ struct Qwen4ExpCore::Impl {
         Slot& slot = slots.at(request->slot);
         if (slot.request == request) {
             slot.request = nullptr;
+            ++turnover;
             clear_session(request->slot);
         }
         complete(request, std::move(error));
@@ -2433,7 +2436,44 @@ struct Qwen4ExpCore::Impl {
         if (instance.executor->shared_context()) { hold_context(r.slot, context_grant(r)); }
     }
 
-    // Moves queued requests into free sequences, oldest first: each into the free sequence whose
+    // What a queued request could start from now.
+    [[nodiscard]] WaitingPrefix waiting_prefix(Request& r) const {
+        const std::uint64_t epoch = turnover + store.publication();
+        if (WaitingPrefix& out = r.waiting_prefix; out.epoch != epoch) {
+            out = {.epoch = epoch};
+            const bool reads = reuse_prefixes && r.reusable, drafting = drafts_for(r);
+            for (const Slot& slot : slots) {
+                const auto& peer = slot.request;
+                if (!peer) {
+                    out.kept = std::max(out.kept, reuse(slot, r));
+                } else if (reads && !peer->decoding && peer->reusable &&
+                           peer->lora_key == r.lora_key &&
+                           peer->loop_cd_off == r.loop_cd_off &&
+                           (!drafting || drafts_for(*peer))) {
+                    out.shared = std::max(
+                        out.shared, departure(peer->prompt_tokens, peer->media, r));
+                }
+            }
+            if (reads) {
+                out.kept = std::max(
+                    out.kept, find_stored(r, drafting, r.branches != nullptr).second);
+            }
+        }
+        return r.waiting_prefix;
+    }
+
+    // Whether a queued request lets those behind it take a free sequence first.
+    [[nodiscard]] bool waits_for_turn(Request& r, std::span<const std::size_t> running,
+                                      Clock::time_point now) const {
+        const auto& executor = *instance.executor;
+        return may_wait_for_turn(r, now) &&
+               runtime::waits_for_turn(running, r.prompt_tokens.size(),
+                                       executor.options().prefill_chunk, executor.prompt_step(),
+                                       [&] { return waiting_prefix(r); });
+    }
+
+    // Moves queued requests into free sequences, oldest first but for the long prompts whose turn
+    // has not come (waits_for_turn): each into the free sequence whose
     // cached state serves the most of its prompt, else the least recently used. Returns whether
     // a request left the queue.
     bool admit() {
@@ -2444,13 +2484,22 @@ struct Qwen4ExpCore::Impl {
             {
                 std::lock_guard lock(queue_mutex);
                 if (pending.empty()) { return moved; }
+                if (std::ranges::all_of(slots, [](const Slot& slot) { return bool(slot.request); })) {
+                    return moved;
+                }
+                const auto now     = Clock::now();
+                const auto running = running_prompts(slots);
+                const auto next    = std::ranges::find_if(pending, [&](const auto& queued) {
+                    return !waits_for_turn(*queued, running, now);
+                });
+                if (next == pending.end()) { return moved; }
+                const Request& prompt = **next;
                 for (std::uint32_t s = 0; s < slots.size(); ++s) {
                     if (slots[s].request) { continue; }
                     if (!best) {
                         best = s;
                         continue;
                     }
-                    const Request& prompt = *pending.front();
                     const auto candidate = reuse(slots[s], prompt), current = reuse(slots[*best], prompt);
                     if (candidate > current ||
                         (candidate == current && store.colder_slot(slots[s], slots[*best], slots.size()))) {
@@ -2460,12 +2509,9 @@ struct Qwen4ExpCore::Impl {
                 if (!best) { return moved; }
                 // With a shared context store the oldest request waits for its pages, which the
                 // running requests give back as they finish, until its deadline.
-                if (!context_fits(*pending.front(), *best) &&
-                    Clock::now() <= pending.front()->deadline) {
-                    return moved;
-                }
-                request = std::move(pending.front());
-                pending.pop_front();
+                if (!context_fits(prompt, *best) && now <= prompt.deadline) { return moved; }
+                request = std::move(*next);
+                pending.erase(next);
                 moved = true;
             }
             if (Clock::now() > request->deadline) {
@@ -2589,6 +2635,7 @@ struct Qwen4ExpCore::Impl {
         executor.set_lora(s, r.lora_scales, r.lora_key);
         consume_armed_worker_failure();
         slot.request     = request;
+        ++turnover;
         slot.hold_tokens = 0;
         if (reuse_prefixes && r.reusable) {
             store.admitted();
@@ -3131,6 +3178,7 @@ struct Qwen4ExpCore::Impl {
             record_cancelled_prefill(stats, r.prefill_counted, retained);
         }
         held.request = nullptr;
+        ++turnover;
         if (reuse_prefixes && reason != FinishReason::Cancelled && !r.session_key.empty()) {
             // With fixed chunks only the last complete chunk can be restored.
             const auto& kept = stable_chunk ? held.anchor : held.fed;
