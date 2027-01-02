@@ -98,6 +98,11 @@ template <class Slots>
     return left;
 }
 
+// The chunks of a prompt step over pipeline stages while other requests generate, whose next token
+// waits for the step's end. Two stages take three stage times for two chunks, where one chunk a
+// step would take four.
+inline constexpr std::uint32_t kSharedStepChunks = 2;
+
 // Charge the actual work of a step. Only the single-chunk scheduler caps its unit.
 [[nodiscard]] constexpr std::uint32_t prefill_delay(std::uint32_t rounds,
                                                     std::uint32_t chunk_tokens,

@@ -470,6 +470,29 @@ struct Core : Products {
     // interrupted runs, which then borrows its memory whatever its width; `pause` what run()
     // leaves to call after a layer, at the pace of the device.
     const Executor::Between* lends = nullptr;
+    // A step over two pipeline stages that may end at a chunk (Executor::forward_while): `late` marks
+    // where the first stage enters the last quarter of a chunk's layers.
+    const Executor::GoesOn* goes_on = nullptr;
+    struct StageMark {
+        cudaEvent_t event{};
+        ~StageMark() {
+            if (event) { cudaEventDestroy(event); }
+        }
+        cudaEvent_t get() {
+            if (!event) {
+                CUDA_CHECK(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
+            }
+            return event;
+        }
+    } late;
+
+    // Whether that step goes on with its next chunk, asked once the first stage is nearly through
+    // the chunk before it.
+    [[nodiscard]] bool next_chunk() {
+        if (!goes_on) { return true; }
+        CUDA_CHECK(ninfer::wait_for_event(late.get()));
+        return (*goes_on)();
+    }
     const std::function<void(double)>* pause = nullptr;
     LayerPace pace;
     // One verification is live until commit. Its sequences use disjoint ranges, in input
@@ -3360,7 +3383,11 @@ struct Core : Products {
         const double share = layers_run > 1 ? share_scale / double(layers_run - 1) : 0.0;
         std::size_t passed = 0;
         if (layers) {
+            const std::size_t late_layer = stage_end - std::max<std::size_t>(layers_run / 4, 1);
             for (std::size_t layer_index = stage_begin; layer_index < stage_end; ++layer_index) {
+                if (goes_on && layer_index == late_layer) {
+                    CUDA_CHECK(cudaEventRecord(late.get(), stream));
+                }
                 const Layer& l = model.layers[layer_index];
                 decoded.clear();
                 decoded_end = 0;
@@ -3688,14 +3715,19 @@ struct Core : Products {
     // A prompt step: where its calls share their misses, one of more than kSharedTokens and up to
     // kSharedPrompt tokens as two calls.
     void prompt(std::uint32_t slot, Tokens input, std::uint32_t rows, std::uint32_t first = 0) {
-        const auto& seq = sequences.at(slot);
-        const auto call = std::size_t(kSharedTokens);
-        if (input.size() > call && input.size() <= kSharedPrompt && rows <= call &&
-            seq.next_image == seq.items.size() && shares_misses()) {
+        if (ends_shared(sequences.at(slot), input.size(), rows)) {
+            const auto call = std::size_t(kSharedTokens);
             step(slot, input.first(input.size() - call), 0);
             input = input.last(call);
         }
         step(slot, input, rows, first);
+    }
+
+    // Whether the last kSharedTokens of `n` prompt tokens are a call of their own.
+    [[nodiscard]] bool ends_shared(const Sequence& seq, std::size_t n, std::uint32_t rows) const {
+        return n > std::size_t(kSharedTokens) && n <= kSharedPrompt &&
+               rows <= std::uint32_t(kSharedTokens) && seq.next_image == seq.items.size() &&
+               shares_misses();
     }
 
     // The tokens a prompt step may take: a span on one card, chunks whose stages overlap on two.
@@ -3711,8 +3743,16 @@ struct Core : Products {
         auto& child = next->sequences.at(slot);
         ScopedPipelinePrompt child_prompt(next->prompting, prompting);
         const std::uint32_t chunk = options.prefill_chunk, from = seq.position;
-        const std::uint32_t total  = std::uint32_t(input.size());
-        const std::uint32_t chunks = (total + chunk - 1) / chunk;
+        std::uint32_t total  = std::uint32_t(input.size());
+        std::uint32_t chunks = (total + chunk - 1) / chunk;
+        // The last chunk ends as prompt() would end it as a step of its own.
+        const std::uint32_t shared_from =
+            ends_shared(seq, total - (chunks - 1) * chunk, rows) ? total - kSharedTokens : total;
+        if (shared_from != total) { ++chunks; }
+        const auto begin = [&](std::uint32_t c) { return std::min(c * chunk, shared_from); };
+        const auto end   = [&](std::uint32_t c) {
+            return begin(c) == shared_from ? total : std::min(begin(c) + chunk, shared_from);
+        };
         back(seq, from + total);
         {
             RankBinding bind(device, next->rank);
@@ -3721,10 +3761,10 @@ struct Core : Products {
         RankBinding bind(device, rank);
         // Rank zero's inputs of chunk c, which its layers and its last part both read.
         const auto place = [&](std::uint32_t c) {
-            const std::uint32_t n = std::min(chunk, total - c * chunk);
-            const int at          = int(from + c * chunk);
+            const std::uint32_t n = end(c) - begin(c);
+            const int at          = int(from + begin(c));
             seq.position          = std::uint32_t(at);
-            CUDA_CHECK(cudaMemcpyAsync(tokens.p, input.data() + c * chunk, n * sizeof(int),
+            CUDA_CHECK(cudaMemcpyAsync(tokens.p, input.data() + begin(c), n * sizeof(int),
                                        cudaMemcpyHostToDevice, stream));
             CUDA_CHECK(
                 cudaMemcpyAsync(position.p, &at, sizeof(at), cudaMemcpyHostToDevice, stream));
@@ -3738,6 +3778,12 @@ struct Core : Products {
                 static_cast<float*>(stage_input.p), false, true, false, false);
         };
         for (std::uint32_t c = 0; c < chunks; ++c) {
+            if (c != 0 && !next_chunk()) {
+                total  = begin(c);
+                chunks = c;
+                rows   = 0;
+                break;
+            }
             const int n = place(c), at = int(seq.position);
             const std::array part{Part{&seq, 0, n, {}}};
             const std::size_t bytes = std::size_t(n) * span_row;
@@ -3782,6 +3828,7 @@ struct Core : Products {
             for (; input.size() > options.prefill_chunk;
                  input = input.subspan(options.prefill_chunk)) {
                 step(slot, input.first(options.prefill_chunk), 0);
+                if (!next_chunk()) { return; }
             }
         }
         if (input.empty() || input.size() > prompt_tokens() ||
@@ -4853,6 +4900,21 @@ void Executor::forward(std::uint32_t slot, Tokens input, std::uint32_t rows, std
                       ? between
                       : nullptr;
         p.prompt(slot, input, rows);
+    });
+}
+
+std::uint32_t Executor::forward_while(std::uint32_t slot, Tokens input, std::uint32_t rows,
+                                      const GoesOn& goes_on) {
+    return (*impl_)([&](auto& p) {
+        ScopedPipelinePrompt prompt_scope(p.prompting, true);
+        struct Asks {
+            decltype(p)& core;
+            ~Asks() { core.goes_on = nullptr; }
+        } reset{p};
+        p.goes_on                = p.next ? &goes_on : nullptr;
+        const std::uint32_t from = p.sequences.at(slot).position;
+        p.prompt(slot, input, rows);
+        return p.sequences.at(slot).position - from;
     });
 }
 

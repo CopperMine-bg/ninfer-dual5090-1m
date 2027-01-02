@@ -889,7 +889,8 @@ struct EngineOptions {
     // With several sequences, a prompt step may pause between its layers so that the other
     // requests run there instead of waiting out the whole step. Only a family whose executor pauses
     // there (docs/scheduling.md) does, beside an elastic expert cache on a device with virtual
-    // memory management. Unset, a step pauses wherever it can; true refuses a run where it cannot.
+    // memory management. Mistral 5 over two pipeline stages ends the step between two of its chunks
+    // instead. Unset, a step does so wherever it can; true refuses a run where it cannot.
     std::optional<bool> interleave_prompts;
     // Qwen4Exp limits a prefill span to this many chunks when a concurrent
     // prompt can finish within the limit. Range 1..8, or 0 to disable the cap.
