@@ -696,6 +696,27 @@ int count_frames(std::span<const std::uint8_t> input, const Policy& policy) {
     return count;
 }
 
+// FrameSpacing::Seconds: the frames and the second each stands for. An interval whose frame is the
+// one of the interval before (a source slower than the target) gives none.
+void sample_seconds(int total, double source_fps, double target_fps, int max_frames,
+                    std::vector<int>& indices, std::vector<double>& times) {
+    const double intervals = total / source_fps * target_fps;
+    const double parts     = intervals > max_frames ? 10.0 : 1.0;
+    const auto slots = std::max<std::int64_t>(1, std::int64_t(std::floor(intervals * parts + 0.5)));
+    const std::int64_t count = parts == 1.0 ? std::min<std::int64_t>(slots, max_frames) : max_frames;
+    const double step = count > 1 ? double(slots - 1) / double(count - 1) : 0.0;
+    for (std::int64_t i = 0; i < count; ++i) {
+        const auto slot = count == slots       ? i
+                          : i + 1 == count     ? slots - 1
+                                               : std::int64_t(double(i) * step);
+        const double end = (double(slot) + 0.5) / parts / target_fps * source_fps;
+        const int index  = int(std::clamp<double>(std::ceil(end - 1e-6) - 1.0, 0.0, total - 1.0));
+        if (!indices.empty() && indices.back() == index) { continue; }
+        indices.push_back(index);
+        times.push_back(double(slot) / parts / target_fps);
+    }
+}
+
 std::vector<int> sample_indices(int total, double source_fps, double target_fps, int min_frames,
                                 int max_frames, FrameSpacing spacing) {
     if (total <= 0 || source_fps <= 0.0 || target_fps <= 0.0 || min_frames <= 0 ||
@@ -752,6 +773,7 @@ struct VideoPlan {
     double duration    = 0.0;
     int orientation    = 1;
     std::vector<int> indices;
+    std::vector<double> times;
 };
 
 VideoPlan make_video_plan(std::span<const std::uint8_t> bytes, const Policy& policy,
@@ -781,8 +803,16 @@ VideoPlan make_video_plan(std::span<const std::uint8_t> bytes, const Policy& pol
     if (plan.total_frames > policy.max_video_source_frames) {
         throw Error(ErrorKind::BudgetExceeded, "video source frame count exceeds processor limit");
     }
-    plan.indices =
-        sample_indices(plan.total_frames, plan.fps, target_fps, min_frames, max_frames, spacing);
+    if (spacing == FrameSpacing::Seconds) {
+        if (!(plan.fps > 0.0) || !(target_fps > 0.0) || max_frames < 1) {
+            throw std::invalid_argument("invalid video sampling configuration");
+        }
+        sample_seconds(plan.total_frames, plan.fps, target_fps, max_frames, plan.indices,
+                       plan.times);
+    } else {
+        plan.indices = sample_indices(plan.total_frames, plan.fps, target_fps, min_frames,
+                                      max_frames, spacing);
+    }
     const std::uint64_t coded_pixels =
         static_cast<std::uint64_t>(std::max(probe.stream()->codecpar->width, 0)) *
         static_cast<std::uint64_t>(std::max(probe.stream()->codecpar->height, 0));
@@ -838,6 +868,12 @@ VideoScan scan_video(std::span<const std::uint8_t> bytes, const Policy& policy,
     scan.sampled_frames = static_cast<int>(wanted);
     scan.decoded_frames = decoded;
     return scan;
+}
+
+// The times of the frames that were decoded.
+std::vector<double> scanned_times(std::vector<double> times, const VideoScan& scan) {
+    times.resize(std::min(times.size(), static_cast<std::size_t>(scan.sampled_frames)));
+    return times;
 }
 
 std::mutex library_log_mutex;
@@ -973,6 +1009,7 @@ VideoInfo inspect_video(std::span<const std::uint8_t> bytes, const Policy& polic
         plan.indices.resize(static_cast<std::size_t>(scan.sampled_frames));
     }
     out.indices = std::move(plan.indices);
+    out.times   = scanned_times(std::move(plan.times), scan);
     return out;
 }
 
@@ -1030,6 +1067,7 @@ Video decode_video(std::span<const std::uint8_t> bytes, const Policy& policy, do
         plan.indices.resize(static_cast<std::size_t>(scan.sampled_frames));
     }
     out.indices = std::move(plan.indices);
+    out.times   = scanned_times(std::move(plan.times), scan);
     return out;
 }
 

@@ -401,6 +401,34 @@ void segment_attention(const Matrix& qkv, std::int32_t hidden, std::int32_t head
     });
 }
 
+// Each `group` consecutive tokens' features as one token's: feature c * rows + h of token v is
+// feature h of token v * group + c.
+Matrix gather(const Matrix& x, std::int32_t group) {
+    Matrix out(x.rows * group, x.cols / group);
+    for (std::int32_t c = 0; c < group; ++c) {
+        for (std::int32_t h = 0; h < x.rows; ++h) {
+            const float* source = x.row(h);
+            float* target       = out.row(c * x.rows + h);
+            for (std::int32_t v = 0; v < out.cols; ++v) { target[v] = source[v * group + c]; }
+        }
+    }
+    return out;
+}
+
+Matrix mean_columns(const Matrix& x, std::int32_t group) {
+    Matrix out(x.rows, x.cols / group);
+    for (std::int32_t h = 0; h < x.rows; ++h) {
+        const float* source = x.row(h);
+        float* target       = out.row(h);
+        for (std::int32_t v = 0; v < out.cols; ++v) {
+            float sum = 0.0F;
+            for (std::int32_t c = 0; c < group; ++c) { sum += source[v * group + c]; }
+            target[v] = sum / static_cast<float>(group);
+        }
+    }
+    return out;
+}
+
 // Each encode spreads over every core, so concurrent sessions take turns rather than oversubscribe.
 std::mutex& encode_turn() {
     static std::mutex turn;
@@ -416,9 +444,9 @@ std::vector<std::uint16_t> encode_vision_on_cpu(const CpuVisionWeights& weights,
     const auto count   = static_cast<std::int32_t>(control.patch_count);
     const auto merged  = static_cast<std::int32_t>(control.merged_count);
     const auto hidden  = weights.hidden;
-    const auto segment = control.segment_length;
-    if (count <= 0 || merged <= 0 || count != merged * weights.merge_unit || segment <= 0 ||
-        count % segment != 0 ||
+    std::int32_t segment = control.segment_length;
+    if (count <= 0 || merged <= 0 || count != merged * weights.patches_per_token() ||
+        segment <= 0 || count % segment != 0 || segment % weights.patches_per_token() != 0 ||
         patches.size() != static_cast<std::size_t>(count) * weights.patch_width ||
         control.position_ids.size() != static_cast<std::size_t>(count) * 2 ||
         control.position_table_indices.size() != static_cast<std::size_t>(count) * 4 ||
@@ -464,34 +492,65 @@ std::vector<std::uint16_t> encode_vision_on_cpu(const CpuVisionWeights& weights,
     Matrix attended(hidden, count);
     Matrix projected(hidden, count);
     Matrix up(weights.intermediate, count);
-    for (const CpuVisionWeights::Layer& layer : weights.layers) {
-        if (stop()) { return {}; }
+    const auto add_attention = [&](const CpuVisionWeights::Layer& layer, std::int32_t length) {
         layer_norm(x, layer.norm1_weight, layer.norm1_bias, normed, team);
         linear(layer.qkv, layer.qkv_bias, 3 * hidden, normed, qkv, team);
-        rope(qkv, hidden, weights.heads, control.position_ids, team);
-        segment_attention(qkv, hidden, weights.heads, segment, attended, team);
+        if (weights.rotary) { rope(qkv, hidden, weights.heads, control.position_ids, team); }
+        segment_attention(qkv, hidden, weights.heads, length, attended, team);
         linear(layer.output, layer.output_bias, hidden, attended, projected, team);
         add_into(x, projected, team);
+    };
+    // Consecutive patches form a square, as consecutive squares form a prompt position, so neither
+    // merge moves a column.
+    const auto merge_windows = [&](const CpuVisionWeights::WindowMerger& window) {
+        constexpr std::int32_t group         = CpuVisionWeights::kWindowPatches;
+        const CpuVisionWeights::Layer& block = window.block;
+        add_attention(block, group);
+        const std::int32_t squares = x.cols / group;
+        const Matrix mean          = mean_columns(x, group);
+        const Matrix gathered      = gather(x, group);
+        Matrix square(gathered.rows, squares);
+        layer_norm(gathered, block.norm2_weight, block.norm2_bias, square, team);
+        Matrix wide(window.intermediate, squares);
+        linear(block.fc1, block.fc1_bias, window.intermediate, square, wide, team);
+        gelu_tanh(wide, team);
+        x = Matrix(hidden, squares);
+        linear(block.fc2, block.fc2_bias, hidden, wide, x, team);
+        add_into(x, mean, team);
+        normed    = Matrix(hidden, squares);
+        qkv       = Matrix(3 * hidden, squares);
+        attended  = Matrix(hidden, squares);
+        projected = Matrix(hidden, squares);
+        up        = Matrix(weights.intermediate, squares);
+        segment /= group;
+    };
+    for (std::size_t index = 0; index < weights.layers.size(); ++index) {
+        const CpuVisionWeights::Layer& layer = weights.layers[index];
+        if (stop()) { return {}; }
+        add_attention(layer, segment);
         layer_norm(x, layer.norm2_weight, layer.norm2_bias, normed, team);
         linear(layer.fc1, layer.fc1_bias, weights.intermediate, normed, up, team);
         gelu_tanh(up, team);
         linear(layer.fc2, layer.fc2_bias, hidden, up, projected, team);
         add_into(x, projected, team);
+        if (weights.window_merger &&
+            index == static_cast<std::size_t>(weights.window_merger->after_layer)) {
+            merge_windows(*weights.window_merger);
+        }
     }
     if (stop()) { return {}; }
 
-    layer_norm(x, weights.merger_norm_weight, weights.merger_norm_bias, normed, team);
-    // The merger reads merge_unit consecutive patches' features as one merged token: feature
-    // c * hidden + h of token v is feature h of patch v * merge_unit + c.
-    Matrix gathered(weights.merger_width(), merged);
-    for (std::int32_t c = 0; c < weights.merge_unit; ++c) {
-        for (std::int32_t h = 0; h < hidden; ++h) {
-            const float* source = normed.row(h);
-            float* target       = gathered.row(c * hidden + h);
-            for (std::int32_t v = 0; v < merged; ++v) {
-                target[v] = source[v * weights.merge_unit + c];
-            }
-        }
+    if (weights.window_merger) {
+        layer_norm(x, weights.post_norm_weight, weights.post_norm_bias, normed, team);
+    } else {
+        layer_norm(x, weights.merger_norm_weight, weights.merger_norm_bias, normed, team);
+    }
+    // The merger reads merge_unit consecutive columns' features as one prompt position's.
+    Matrix gathered = gather(normed, weights.merge_unit);
+    if (weights.window_merger) {
+        Matrix square(gathered.rows, gathered.cols);
+        layer_norm(gathered, weights.merger_norm_weight, weights.merger_norm_bias, square, team);
+        gathered = std::move(square);
     }
     Matrix merger_hidden(weights.merger_width(), merged);
     linear(weights.merger_fc1, weights.merger_fc1_bias, weights.merger_width(), gathered,

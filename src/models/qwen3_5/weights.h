@@ -93,11 +93,12 @@ struct PinnedRange {
 
 // Overlay Vision residency: the pinned groups a window stages through borrowed device memory. Each
 // range covers exactly its group's parents; staging_bytes is the prelude, the merger and two layer
-// slots of slot_bytes, each 256-aligned.
+// slots of slot_bytes, each 256-aligned. A window merger is one more entry of `layers`, after the
+// block it follows.
 struct VisionOverlayLayout {
     PinnedRange prelude; // patch embedding, its bias, position embedding
     std::vector<PinnedRange> layers;
-    PinnedRange merger; // merger norm, fc1, fc2 and biases
+    PinnedRange merger; // the norms before the merger, fc1, fc2 and biases
     std::size_t slot_bytes    = 0;
     std::size_t staging_bytes = 0;
 };
@@ -274,9 +275,18 @@ struct VisionBlockWeights {
     WeightId fc1, fc1_bias, fc2, fc2_bias;
 };
 
+// The window merger as a block: its norm2, fc1 and fc2 read the four patches of a square.
+struct VisionWindowMergerWeights {
+    std::uint32_t after_layer = 0;
+    VisionBlockWeights block;
+};
+
 struct VisionWeights {
     WeightId patch_embedding, patch_embedding_bias, position_embedding;
     std::vector<VisionBlockWeights> layers;
+    std::optional<VisionWindowMergerWeights> window_merger;
+    // The norm after the last block, which only a tower with a window merger has.
+    std::optional<NormWeights> post_norm;
     NormWeights merger_norm;
     WeightId merger_fc1, merger_fc1_bias, merger_fc2, merger_fc2_bias;
 };

@@ -1,8 +1,11 @@
 #include "models/qwen3_5/frontend/processor.h"
 
 #include "media/decode/decode.h"
+#include "models/qwen3_5/frontend/canvas_positions.h"
 #include "models/qwen3_5/frontend/digest.h"
 #include "models/qwen3_5/frontend/media_cache.h"
+#include "models/qwen3_5/frontend/pixel_values.h"
+#include "models/qwen3_5/frontend/prompt_layout.h"
 #include "runtime/contract/context_length.h"
 
 #include <algorithm>
@@ -303,29 +306,11 @@ void resize_bicubic(media::decode::Image& input, Size size, const PreparationCon
     input = std::move(out);
 }
 
-std::uint16_t to_bf16(float value) noexcept {
-    std::uint32_t bits = std::bit_cast<std::uint32_t>(value);
-    bits += 0x7fffU + ((bits >> 16U) & 1U);
-    return static_cast<std::uint16_t>(bits >> 16U);
-}
-
 const std::array<std::uint16_t, 256>& normalization_lut() {
     static const std::array<std::uint16_t, 256> values = [] {
         std::array<std::uint16_t, 256> out{};
         for (std::size_t value = 0; value < out.size(); ++value) {
             out[value] = to_bf16(static_cast<float>(value) / 127.5f - 1.0f);
-        }
-        return out;
-    }();
-    return values;
-}
-
-// DeepSeek-V4.1's values (x / 255 - 0.5) / 0.5 in FP32, as image_processor.py computes them.
-const std::array<std::uint16_t, 256>& deepseek_lut() {
-    static const std::array<std::uint16_t, 256> values = [] {
-        std::array<std::uint16_t, 256> out{};
-        for (std::size_t value = 0; value < out.size(); ++value) {
-            out[value] = to_bf16((static_cast<float>(value) / 255.0f - 0.5f) / 0.5f);
         }
         return out;
     }();
@@ -769,7 +754,8 @@ std::size_t media_run_tokens(const VisionItem& item, const ProcessorOptions& opt
 }
 
 MediaPads media_pads(const ProcessorOptions& options) {
-    return options.muse         ? kMuseMediaPads
+    return options.minicpm      ? kMiniCpmMediaPads
+           : options.muse       ? kMuseMediaPads
            : options.image_grid ? (options.image_grid->pixtral ? kMistralMediaPads : kInklingMediaPads)
            : options.deepseek ? kDeepSeekMediaPads
            : options.hy       ? kHyMediaPads
@@ -914,7 +900,7 @@ Prepared prepare_hy_image(std::span<const std::uint8_t> bytes, std::uint32_t bud
     }
     const std::size_t elements = static_cast<std::size_t>(gh) * gw * 3 * k.patch * k.patch;
     out.payload                = cache.allocate_payload(elements, control);
-    const auto& lut            = deepseek_lut(); // the same (x / 255 - 0.5) / 0.5
+    const auto& lut            = half_normalized_values(); // the same (x / 255 - 0.5) / 0.5
     std::uint16_t* destination = out.payload->mutable_span().data();
     for (int y = 0; y < gh; ++y) {
         check_preparation_control(control);
@@ -968,7 +954,7 @@ Prepared prepare_deepseek_image(std::span<const std::uint8_t> bytes, std::uint32
     const std::size_t features = std::size_t(3) * d.patch * d.patch;
     const std::size_t elements = static_cast<std::size_t>(gh) * gw * features;
     out.payload                = cache.allocate_payload(elements, control);
-    const auto& lut            = deepseek_lut();
+    const auto& lut            = half_normalized_values();
     std::uint16_t* destination = out.payload->mutable_span().data();
     for (int y = 0; y < gh; ++y) {
         check_preparation_control(control);
@@ -1273,6 +1259,113 @@ VisionItem inspect_muse_item(const ChatPart& part, const ProcessorOptions& optio
     return item;
 }
 
+// ---- MiniCPM-o 5.5 ------------------------------------------------------------------------------
+
+constexpr std::string_view kMiniCpmImageStart = "<image>";
+constexpr std::string_view kMiniCpmImageEnd   = "</image>";
+constexpr std::string_view kMiniCpmSliceStart = "<slice>";
+constexpr std::string_view kMiniCpmSliceEnd   = "</slice>";
+constexpr std::string_view kMiniCpmIdStart    = "<image_id>";
+constexpr std::string_view kMiniCpmIdEnd      = "</image_id>";
+
+// The patches of a prompt position.
+std::uint64_t minicpm_cell(const MiniCpmMediaOptions& k) {
+    return std::uint64_t(k.cell) * std::uint64_t(k.cell);
+}
+
+MiniCpmPlan minicpm_image_plan(const ChatPart& part, PictureSize picture,
+                               const ProcessorOptions& options) {
+    const MiniCpmMediaOptions& k = *options.minicpm;
+    const Size planned = planned_size(picture.height, picture.width, k.patch * k.cell, options);
+    return minicpm_plan(picture, {planned.w, planned.h}, k,
+                        part.media.image_detail == ImageDetail::Low ? 1 : k.max_slices,
+                        k.max_tokens);
+}
+
+VisionItem minicpm_item(Modality modality, int frames, const MiniCpmPlan& plan) {
+    VisionItem item;
+    item.modality = modality;
+    item.grid     = {frames, plan.h, plan.w};
+    item.slices   = plan.slices;
+    return item;
+}
+
+Prepared prepare_minicpm_image(const ChatPart& part, const ProcessorOptions& options,
+                               const media::decode::Policy& policy, MediaPreprocessCache& cache,
+                               ConcurrentMediaBudget& request_budget,
+                               const PreparationControl& control) {
+    const MiniCpmMediaOptions& k     = *options.minicpm;
+    const media::decode::Image image = media::decode::decode_image(part.media.bytes, policy);
+    const PictureSize size{image.width, image.height};
+    const MiniCpmPlan plan = minicpm_image_plan(part, size, options);
+    Prepared out;
+    out.item = minicpm_item(Modality::Image, 1, plan);
+    PreprocessStats item_stats;
+    add_budget(item_stats, out.item, options);
+    enforce_media_item_resource_limits(item_stats);
+    request_budget.claim(out.item);
+    out.payload = cache.allocate_payload(plan.patches() * k.patch_features, control);
+    write_minicpm_patches(image.rgb, size, plan, k, out.payload->mutable_span(),
+                          [&] { check_preparation_control(control); });
+    return out;
+}
+
+Prepared prepare_minicpm_video(const ChatPart& part, const ProcessorOptions& options,
+                               const media::decode::Policy& policy, MediaPreprocessCache& cache,
+                               ConcurrentMediaBudget& request_budget,
+                               const PreparationControl& control) {
+    const MiniCpmMediaOptions& k = *options.minicpm;
+    std::optional<MiniCpmPlan> plan;
+    std::vector<std::vector<std::uint16_t>> frames;
+    // Each frame becomes its patches as it is decoded, at the size the first one gives.
+    const auto transform = [&](media::decode::Image& frame) {
+        const PictureSize size{frame.width, frame.height};
+        if (!plan) { plan = minicpm_plan(size, size, k, 1, k.frame_tokens); }
+        std::vector<std::uint16_t>& patches =
+            frames.emplace_back(plan->patches() * static_cast<std::size_t>(k.patch_features));
+        write_minicpm_patches(frame.rgb, size, *plan, k, patches,
+                              [&] { check_preparation_control(control); });
+        frame.rgb.clear();
+        frame.rgb.shrink_to_fit();
+    };
+    const media::decode::Video video =
+        media::decode::decode_video(part.media.bytes, policy, 1.0, 1, k.frames,
+                                    media::decode::FrameSpacing::Seconds, transform);
+    if (!plan || frames.empty()) {
+        throw ProcessorError(ProcessorErrorKind::InvalidMedia, "video contains no decoded frame");
+    }
+    Prepared out;
+    out.item            = minicpm_item(Modality::Video, static_cast<int>(frames.size()), *plan);
+    out.item.timestamps = video.times;
+    PreprocessStats item_stats;
+    add_budget(item_stats, out.item, options);
+    enforce_media_item_resource_limits(item_stats, true);
+    request_budget.claim(out.item);
+    out.payload = cache.allocate_payload(frames.size() * frames.front().size(), control);
+    auto to     = out.payload->mutable_span().begin();
+    for (const auto& frame : frames) { to = std::copy(frame.begin(), frame.end(), to); }
+    return out;
+}
+
+VisionItem inspect_minicpm_item(const ChatPart& part, const ProcessorOptions& options,
+                                const media::decode::Policy& policy) {
+    const MiniCpmMediaOptions& k = *options.minicpm;
+    if (part.kind == ChatPartKind::Image) {
+        const media::decode::ImageInfo image =
+            media::decode::inspect_image(part.media.bytes, policy);
+        return minicpm_item(Modality::Image, 1,
+                            minicpm_image_plan(part, {image.width, image.height}, options));
+    }
+    const media::decode::VideoInfo video =
+        media::decode::inspect_video(part.media.bytes, policy, 1.0, 1, k.frames,
+                                     media::decode::FrameSpacing::Seconds);
+    const PictureSize size{video.width, video.height};
+    VisionItem item = minicpm_item(Modality::Video, video.sampled_frames,
+                                   minicpm_plan(size, size, k, 1, k.frame_tokens));
+    item.timestamps = video.times;
+    return item;
+}
+
 std::vector<ChatPart*> media_parts(std::vector<ChatMessage>& messages) {
     std::vector<ChatPart*> out;
     for (ChatMessage& message : messages) {
@@ -1356,6 +1449,20 @@ Sha256Digest part_digest(const ChatPart& part, const Sha256Digest& bytes_digest,
         keyed.append(reinterpret_cast<const char*>(at_own_size.data()), at_own_size.size());
         return sha256(std::string_view(keyed));
     }
+    if (options.minicpm) {
+        // MiniCPM-o's slices depend on the detail and the budgets the part is seen at.
+        const MiniCpmMediaOptions& k = *options.minicpm;
+        std::string keyed =
+            part.kind == ChatPartKind::Image
+                ? "ninfer minicpm image v1 " +
+                      std::to_string(part.media.image_detail == ImageDetail::Low ? 1
+                                                                                 : k.max_slices) +
+                      " " + std::to_string(k.max_tokens) + "\n"
+                : "ninfer minicpm video v1 " + std::to_string(k.frames) + " " +
+                      std::to_string(k.frame_tokens) + "\n";
+        keyed.append(reinterpret_cast<const char*>(bytes_digest.data()), bytes_digest.size());
+        return sha256(std::string_view(keyed));
+    }
     if (options.muse) {
         // Muse Glimmer's cells depend on an image's budget and on a video's frame budget and the
         // clip bound.
@@ -1427,6 +1534,18 @@ void enforce_image_resize_policy(const ChatPart& part, const ProcessorOptions& o
         return;
     }
     const media::decode::ImageInfo image = media::decode::inspect_image(part.media.bytes, policy);
+    if (options.minicpm) {
+        // A picture of more pixels than its slices hold is resized down to them.
+        const MiniCpmMediaOptions& k = *options.minicpm;
+        const int slices = part.media.image_detail == ImageDetail::Low ? 1 : k.max_slices;
+        if (static_cast<double>(image.height) * image.width >
+            static_cast<double>(k.scale) * k.scale * slices) {
+            throw ProcessorError(ProcessorErrorKind::InvalidMedia,
+                                 "image exceeds its Vision budget and oversized_image is set to "
+                                 "'error'");
+        }
+        return;
+    }
     if (options.muse) {
         const MuseMediaOptions& m = *options.muse;
         const MuseSize natural    = muse_resize(image.height, image.width, m.patch * m.merge,
@@ -1611,6 +1730,36 @@ void append_muse_placeholder(std::string& out, const VisionItem& item, std::size
     }
 }
 
+// An image's number, its thumbnail between <image> and </image> and its slices, row by row; a
+// video's frames alone, a line each, as the release's chat joins the parts of a message.
+void append_minicpm_placeholder(std::string& out, const VisionItem& item, std::size_t item_index,
+                                std::size_t image_number, const MiniCpmMediaOptions& k,
+                                std::vector<MediaTokenRunByteSpec>& runs) {
+    std::size_t run = 0;
+    const auto tile = [&](std::string_view open, std::string_view close, int h, int w) {
+        out += open;
+        append_media_token_run(out, kMiniCpmMediaPads.image,
+                               std::uint64_t(h / k.cell) * std::uint64_t(w / k.cell), item.modality,
+                               item_index, run++, runs);
+        out += close;
+    };
+    if (item.modality == Modality::Image && k.image_ids) {
+        out += kMiniCpmIdStart;
+        out += std::to_string(image_number);
+        out += kMiniCpmIdEnd;
+    }
+    for (int frame = 0; frame < item.grid.t; ++frame) {
+        if (frame != 0) { out += '\n'; }
+        tile(kMiniCpmImageStart, kMiniCpmImageEnd, item.grid.h, item.grid.w);
+    }
+    for (int row = 0; row < item.slices.rows; ++row) {
+        if (row != 0) { out += '\n'; }
+        for (int column = 0; column < item.slices.columns; ++column) {
+            tile(kMiniCpmSliceStart, kMiniCpmSliceEnd, item.slices.h, item.slices.w);
+        }
+    }
+}
+
 void append_deepseek_placeholder(std::string& out, const VisionItem& item, std::size_t item_index,
                                  const ProcessorOptions& options,
                                  std::vector<MediaTokenRunByteSpec>& runs) {
@@ -1658,20 +1807,34 @@ RenderedChat expand_placeholders(RenderedChat rendered, const std::vector<Vision
     std::vector<PlaceholderExpansion> expansions;
     expansions.reserve(items.size());
     std::size_t source_cursor = 0;
+    std::size_t images        = 0;
     for (std::size_t index = 0; index < items.size(); ++index) {
         const VisionItem& item                     = items[index];
         const MediaPlaceholderByteSpec placeholder = rendered.media_placeholders[index];
         if (placeholder.item_index != index || placeholder.modality != item.modality) {
             throw std::invalid_argument("chat media order does not match rendered placeholders");
         }
-        const std::string_view needle = item.modality == Modality::Image ? pads.image : pads.video;
-        if (placeholder.bytes.begin < source_cursor || placeholder.bytes.end > source.size() ||
-            placeholder.bytes.end - placeholder.bytes.begin != needle.size() ||
-            source.compare(placeholder.bytes.begin, needle.size(), needle) != 0) {
+        // MiniCPM-o's template writes a text in the run's place rather than one of its tokens.
+        const std::string_view needle = options.minicpm
+                                            ? minicpm_placeholder(item.modality)
+                                        : item.modality == Modality::Image ? pads.image
+                                                                           : pads.video;
+        const std::string_view written =
+            placeholder.bytes.end > source.size() || placeholder.bytes.begin > placeholder.bytes.end
+                ? std::string_view{}
+                : std::string_view(source).substr(placeholder.bytes.begin, placeholder.bytes.end -
+                                                                               placeholder.bytes.begin);
+        if (placeholder.bytes.begin < source_cursor ||
+            (written != needle && !(options.minicpm && written.size() == needle.size() + 2 &&
+                                    written.substr(1, needle.size()) == needle))) {
             throw std::logic_error("rendered media placeholder metadata does not match its text");
         }
         expanded.append(source, source_cursor, placeholder.bytes.begin - source_cursor);
-        if (options.muse) {
+        if (options.minicpm) {
+            append_minicpm_placeholder(expanded, item, index, images, *options.minicpm,
+                                       rendered.media_token_runs);
+            images += item.modality == Modality::Image;
+        } else if (options.muse) {
             append_muse_placeholder(expanded, item, index, options, rendered.media_token_runs);
         } else if (options.image_grid && options.image_grid->pixtral) {
             const int rows = item.grid.h / options.image_grid->merge;
@@ -1731,11 +1894,14 @@ RenderedChat expand_placeholders(RenderedChat rendered, const std::vector<Vision
 void add_budget(PreprocessStats& stats, const VisionItem& item, const ProcessorOptions& options) {
     const std::uint64_t spatial =
         checked_mul(static_cast<std::uint64_t>(item.grid.h), item.grid.w, "vision spatial grid");
+    const std::uint64_t slice = std::uint64_t(item.slices.h) * std::uint64_t(item.slices.w);
     const std::uint64_t patches =
-        checked_mul(static_cast<std::uint64_t>(item.grid.t), spatial, "vision raw patches");
+        checked_mul(static_cast<std::uint64_t>(item.grid.t), spatial, "vision raw patches") +
+        std::uint64_t(item.slices.count()) * slice;
     const std::uint64_t per_token =
-        options.gemma ? std::uint64_t(options.gemma->pooling) * options.gemma->pooling
-                      : std::uint64_t(kMerge * kMerge);
+        options.minicpm ? minicpm_cell(*options.minicpm)
+        : options.gemma ? std::uint64_t(options.gemma->pooling) * options.gemma->pooling
+                        : std::uint64_t(kMerge * kMerge);
     stats.raw_patches += patches;
     stats.vision_tokens +=
         options.muse ? std::uint64_t(item.grid.t) * media_run_tokens(item, options)
@@ -1743,13 +1909,16 @@ void add_budget(PreprocessStats& stats, const VisionItem& item, const ProcessorO
                                                                : patches / per_token;
     stats.attention_pairs += checked_mul(static_cast<std::uint64_t>(item.grid.t),
                                          checked_mul(spatial, spatial, "vision attention pairs"),
-                                         "vision attention pairs");
+                                         "vision attention pairs") +
+                             std::uint64_t(item.slices.count()) * slice * slice;
 }
 
-// A video whose temporal groups the tower encodes apart: Qwen4's area policy, Muse Glimmer's pairs.
+// A video whose temporal groups the tower encodes apart: Qwen4's area policy, Muse Glimmer's pairs,
+// MiniCPM-o's frames.
 bool segmented_video(const VisionItem& item, const ProcessorOptions& options) {
     return item.modality == Modality::Video &&
-           (options.video_group_tokens != 0 || options.muse.has_value());
+           (options.video_group_tokens != 0 || options.muse.has_value() ||
+            options.minicpm.has_value());
 }
 
 void enforce_media_item_resource_limits(const PreprocessStats& stats, bool segmented_video) {
@@ -1767,7 +1936,8 @@ void enforce_media_item_resource_limits(const PreprocessStats& stats, bool segme
 }
 
 std::size_t prepared_patch_features(const ProcessorOptions& options) {
-    return options.muse          ? muse_patch_features(*options.muse)
+    return options.minicpm       ? std::size_t(options.minicpm->patch_features)
+           : options.muse        ? muse_patch_features(*options.muse)
            : options.image_grid    ? std::size_t(3) * options.image_grid->patch * options.image_grid->patch
            : options.deepseek ? std::size_t(3) * options.deepseek->patch * options.deepseek->patch
            : options.hy       ? std::size_t(3) * options.hy->patch * options.hy->patch
@@ -1778,6 +1948,20 @@ std::size_t prepared_patch_features(const ProcessorOptions& options) {
 // The most prepared patch bytes a request's media may reference at once: each image at the patches
 // of its resize bound, each video at its clip or item limit, together at most max_patch_bytes.
 std::size_t request_patch_bytes(std::span<ChatPart* const> parts, const ProcessorOptions& options) {
+    if (options.minicpm) {
+        // An image at its budget, a video at its frames' budgets.
+        const MiniCpmMediaOptions& k     = *options.minicpm;
+        const std::uint64_t cell_bytes =
+            minicpm_cell(k) * std::uint64_t(k.patch_features) * sizeof(std::uint16_t);
+        std::uint64_t total = 0;
+        for (const ChatPart* part : parts) {
+            total += cell_bytes * (part->kind == ChatPartKind::Image
+                                       ? std::uint64_t(k.max_tokens)
+                                       : std::uint64_t(k.frame_tokens) * std::uint64_t(k.frames));
+            if (total >= options.max_patch_bytes) { return options.max_patch_bytes; }
+        }
+        return total;
+    }
     if (options.muse) {
         // An image at its budget, a video at its clip bound.
         const MuseMediaOptions& m      = *options.muse;
@@ -1979,6 +2163,47 @@ void assign_gemma_positions(ProcessedInput& output,
         }
     }
     output.rope_delta = 0;
+}
+
+int media_token_id(const Tokenizer& tokenizer, std::string_view text);
+
+// MiniCPM-o 5.5's positions: a picture is a canvas (canvas_positions.h).
+void assign_canvas(ProcessedInput& output, std::span<const EncodedChat::MediaTokenRun> media_runs,
+                   const Tokenizer& tokenizer, const MiniCpmMediaOptions& k) {
+    output.token_types.assign(output.input_ids.size(), 0);
+    std::vector<CanvasTile> tiles;
+    tiles.reserve(media_runs.size());
+    for (const EncodedChat::MediaTokenRun& run : media_runs) {
+        if (run.item_index >= output.vision_items.size()) {
+            throw std::logic_error("encoded media token run references no Vision item");
+        }
+        VisionItem& item = output.vision_items[run.item_index];
+        const bool slice = run.frame_index >= static_cast<std::size_t>(item.grid.t);
+        const int h      = (slice ? item.slices.h : item.grid.h) / k.cell;
+        const int w      = (slice ? item.slices.w : item.grid.w) / k.cell;
+        if (item.modality != run.modality || run.frame_index != item.token_spans.size() ||
+            run.tokens.count != static_cast<std::size_t>(h) * w) {
+            throw std::logic_error("encoded media token run does not match its picture's tiles");
+        }
+        item.token_spans.push_back(run.tokens);
+        std::fill_n(output.token_types.begin() + static_cast<std::ptrdiff_t>(run.tokens.begin),
+                    run.tokens.count, static_cast<std::uint8_t>(run.modality));
+        tiles.push_back({run.tokens.begin, h, w, slice});
+    }
+    for (const VisionItem& item : output.vision_items) {
+        if (item.token_spans.size() !=
+            static_cast<std::size_t>(item.grid.t) + static_cast<std::size_t>(item.slices.count())) {
+            throw std::invalid_argument("media grid count does not match placeholder runs");
+        }
+    }
+    const CanvasTokens tokens{.image_begin = media_token_id(tokenizer, kMiniCpmImageStart),
+                              .image_end   = media_token_id(tokenizer, kMiniCpmImageEnd),
+                              .slice_begin = media_token_id(tokenizer, kMiniCpmSliceStart),
+                              .slice_end   = media_token_id(tokenizer, kMiniCpmSliceEnd),
+                              .newline     = media_token_id(tokenizer, "\n")};
+    std::int32_t next = 0;
+    output.positions  = canvas_positions(output.input_ids, tiles, tokens, next);
+    output.rope_delta = next - static_cast<std::int32_t>(output.input_ids.size());
 }
 
 int media_token_id(const Tokenizer& tokenizer, std::string_view text) {
@@ -2428,6 +2653,19 @@ Processor::Processor(const Tokenizer& tokenizer, const CompiledChatTemplate& cha
         throw std::invalid_argument("processor budgets must be positive");
     }
     if (!media_cache_) { throw std::invalid_argument("processor media cache must not be null"); }
+    if (options_.minicpm) {
+        const MiniCpmMediaOptions& k = *options_.minicpm;
+        if (k.patch <= 0 || k.cell <= 0 || k.scale < k.patch || k.max_slices <= 0 ||
+            k.max_tokens == 0 || k.frame_tokens == 0 || k.frames <= 0) {
+            throw std::invalid_argument("MiniCPM-o media geometry must be positive");
+        }
+        for (const std::string_view token :
+             {kMiniCpmMediaPads.image, kMiniCpmImageStart, kMiniCpmImageEnd, kMiniCpmSliceStart,
+              kMiniCpmSliceEnd, kMiniCpmIdStart, kMiniCpmIdEnd, std::string_view("\n")}) {
+            (void)media_token_id(tokenizer_, token);
+        }
+        return;
+    }
     if (options_.muse) {
         const MuseMediaOptions& m = *options_.muse;
         if (m.patch <= 0 || m.merge <= 0 || m.pool <= 0 || m.image_tokens == 0 ||
@@ -2515,7 +2753,8 @@ std::size_t Processor::count_tokens(std::vector<ChatMessage> messages,
             check_preparation_control(control);
             const ProcessorOptions options = part_options(*part, options_);
             enforce_image_resize_policy(*part, options, policy);
-            VisionItem item = options.muse         ? inspect_muse_item(*part, options, policy)
+            VisionItem item = options.minicpm      ? inspect_minicpm_item(*part, options, policy)
+                              : options.muse       ? inspect_muse_item(*part, options, policy)
                               : options.image_grid ? inspect_grid_item(*part, options, policy)
                               : options.deepseek   ? inspect_deepseek_item(*part, options, policy)
                               : options.hy         ? inspect_hy_item(*part, options, policy)
@@ -2640,7 +2879,13 @@ ProcessedInput Processor::process(std::vector<ChatMessage> messages,
                 [this, part, kind, digest, options = part_options(*part, options_), &policy,
                  &request_budget, &worker_control]() {
                     Prepared built;
-                    if (options.muse) {
+                    if (options.minicpm) {
+                        built = kind == ChatPartKind::Image
+                                    ? prepare_minicpm_image(*part, options, policy, *media_cache_,
+                                                            request_budget, worker_control)
+                                    : prepare_minicpm_video(*part, options, policy, *media_cache_,
+                                                            request_budget, worker_control);
+                    } else if (options.muse) {
                         built = kind == ChatPartKind::Image
                                     ? prepare_muse_image(part->media.bytes,
                                                          muse_image_budget(*part, *options.muse),
@@ -2780,8 +3025,10 @@ ProcessedInput Processor::process(std::vector<ChatMessage> messages,
     stats.media_preprocess_seconds      = media_preprocess_seconds;
     stats.media_preprocess_work_seconds = cache_stats.build_seconds;
     output.vision_items                 = std::move(items);
-    if (options_.gemma || options_.deepseek || options_.image_grid || options_.muse ||
-        options_.hy) {
+    if (options_.minicpm) {
+        assign_canvas(output, encoded.media_token_runs, tokenizer_, *options_.minicpm);
+    } else if (options_.gemma || options_.deepseek || options_.image_grid || options_.muse ||
+               options_.hy) {
         assign_gemma_positions(output, encoded.media_token_runs, options_);
     } else {
         assign_positions(output, encoded.media_token_runs);

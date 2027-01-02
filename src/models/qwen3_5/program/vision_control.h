@@ -35,8 +35,12 @@ struct VisionItemControlPlan {
 };
 
 struct VisionControlPlan {
-    std::int32_t spatial_merge_size = 0;
+    // Patches along a side of the square of one prompt position, and of the squares it consists of
+    // in the order the tower merges them.
+    std::int32_t token_side         = 0;
+    std::int32_t square_side        = 0;
     std::int32_t position_grid_side = 0;
+    VisionPositions positions       = VisionPositions::InterpolatedRotary;
     std::vector<VisionItemControlPlan> items;
 };
 

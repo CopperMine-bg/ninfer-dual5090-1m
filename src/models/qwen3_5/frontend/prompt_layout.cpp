@@ -410,6 +410,36 @@ PromptLayout inspect_prompt_layout(const text::TemplateOutput& output,
         }
         return result;
     }
+    // MiniCPM-o 5.5 writes Qwen's turns with a text of its own for each media input, which the
+    // processor replaces, its parentheses included.
+    if (std::min(find_marker(output, minicpm_placeholder(Modality::Image), 0),
+                 find_marker(output, minicpm_placeholder(Modality::Video), 0)) !=
+        std::string::npos) {
+        for (std::size_t pos = 0; pos < source.size();) {
+            const auto image    = find_marker(output, minicpm_placeholder(Modality::Image), pos);
+            const auto video    = find_marker(output, minicpm_placeholder(Modality::Video), pos);
+            std::size_t begin   = std::min(image, video);
+            if (begin == std::string::npos) break;
+            const auto modality = begin == image ? Modality::Image : Modality::Video;
+            std::size_t end     = begin + minicpm_placeholder(modality).size();
+            if (begin > pos && end < source.size() && source[begin - 1] == '(' &&
+                source[end] == ')' && template_bytes(output, begin - 1, end + 1)) {
+                --begin;
+                ++end;
+            }
+            const auto index = result.media_placeholders.size();
+            if (index >= media.size() || media[index] != modality) {
+                throw std::invalid_argument(
+                    "chat template media placeholders must match input count, type and order");
+            }
+            result.media_placeholders.push_back({{begin, end}, modality, index, end});
+            pos = end;
+        }
+        if (result.media_placeholders.size() != media.size()) {
+            throw std::invalid_argument("chat template omitted an input media placeholder");
+        }
+        return result;
+    }
     // Each media input contributes one complete Qwen placeholder in input order.
     for (std::size_t pos = 0; pos < source.size();) {
         const auto image = find_marker(output, "<|image_pad|>", pos);

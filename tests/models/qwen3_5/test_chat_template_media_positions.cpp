@@ -57,7 +57,7 @@ int run() {
          2},
     };
     int failures = 0;
-    for (const char* file : {"qwen3_6.jinja", "qwen3_8.jinja", "froggeric_v22_5.jinja"}) {
+    for (const char* file : {"qwen3_6.jinja", "qwen3_8.jinja", "froggeric_v22_5.jinja", "minicpm_o_5_5.jinja"}) {
         std::ifstream in(std::string(NINFER_SOURCE_DIR "/tools/chat_templates/") + file,
                          std::ios::binary);
         const std::string source((std::istreambuf_iterator<char>(in)),

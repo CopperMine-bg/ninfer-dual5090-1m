@@ -249,7 +249,7 @@ VisionWorkspacePlan plan_vision_window_workspace(const VisionConfig& config,
     const std::size_t encode_bytes =
         VisionContext::workspace_bytes(config, vision,
                                        static_cast<std::size_t>(max_merged_tokens) *
-                                           config.spatial_merge_size * config.spatial_merge_size,
+                                           config.patches_per_token(),
                                        max_merged_tokens, compact);
     return VisionContext::plan_workspace(config, vision, max_merged_tokens, encode_bytes);
 }
@@ -312,7 +312,7 @@ void VisionWeightStream::destroy_events() noexcept {
 }
 
 VisionParameters VisionWeightStream::window_parameters(const VisionParameters& host) const {
-    if (host.layers.size() != layout_.layers.size()) {
+    if (host.layers.size() + (host.window_merger ? 1 : 0) != layout_.layers.size()) {
         throw std::logic_error("Vision overlay layout does not match the prepared tower");
     }
     VisionParameters out = host;
@@ -320,9 +320,10 @@ VisionParameters VisionWeightStream::window_parameters(const VisionParameters& h
     prelude(out.patch_embedding);
     prelude(out.patch_embedding_bias);
     prelude(out.position_embedding);
-    for (std::size_t index = 0; index < out.layers.size(); ++index) {
+    std::size_t index   = 0;
+    const auto next_slot = [&](VisionBlockParameters& layer) {
         const GroupRebase rebase(block_, layout_.layers[index], slot_[index % 2]);
-        VisionBlockParameters& layer = out.layers[index];
+        ++index;
         rebase(layer.norm1);
         rebase(layer.norm2);
         rebase(layer.qkv);
@@ -333,8 +334,15 @@ VisionParameters VisionWeightStream::window_parameters(const VisionParameters& h
         rebase(layer.output_bias);
         rebase(layer.fc1_bias);
         rebase(layer.fc2_bias);
+    };
+    for (std::size_t layer = 0; layer < out.layers.size(); ++layer) {
+        next_slot(out.layers[layer]);
+        if (out.window_merger && layer == out.window_merger->after_layer) {
+            next_slot(out.window_merger->block);
+        }
     }
     const GroupRebase merger(block_, layout_.merger, merger_);
+    if (out.post_norm) { merger(*out.post_norm); }
     merger(out.merger_norm);
     merger(out.merger_fc1);
     merger(out.merger_fc2);
@@ -359,9 +367,9 @@ void VisionWeightStream::merger_ready(cudaStream_t compute) {
     CUDA_CHECK(cudaStreamWaitEvent(compute, merger_event_, 0));
 }
 
-void VisionWeightStream::arrive(std::uint32_t layer, cudaStream_t compute) {
-    CUDA_CHECK(cudaStreamWaitEvent(compute, uploaded_[layer % 2], 0));
-    if (next_upload_ == layer + 1 && next_upload_ < layout_.layers.size()) {
+void VisionWeightStream::arrive(std::uint32_t index, cudaStream_t compute) {
+    CUDA_CHECK(cudaStreamWaitEvent(compute, uploaded_[index % 2], 0));
+    if (next_upload_ == index + 1 && next_upload_ < layout_.layers.size()) {
         CUDA_CHECK(cudaEventRecord(compute_fence_, compute));
         CUDA_CHECK(cudaStreamWaitEvent(device_.transfer_stream, compute_fence_, 0));
         upload_next_layer();

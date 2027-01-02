@@ -21,6 +21,8 @@ struct FrontendResources {
     std::string_view processor_config_json;
     std::shared_ptr<const frontend::Tokenizer> tokenizer;
     std::uint32_t public_token_count = 0;
+    // The values of one patch row of the Vision tower's input.
+    std::uint32_t vision_patch_features = 0;
 };
 
 void parse_resources(FrontendResources& resources, const Config& config);

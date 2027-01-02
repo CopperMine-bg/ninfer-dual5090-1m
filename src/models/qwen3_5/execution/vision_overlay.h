@@ -210,9 +210,10 @@ public:
     void reset(cudaStream_t compute);
     void prelude_ready(cudaStream_t compute);
     void merger_ready(cudaStream_t compute);
-    // Top of the encoder loop for `layer`: gates compute on the slot upload, then refills the slot
-    // the previous layer vacated, fenced after every op already issued.
-    void arrive(std::uint32_t layer, cudaStream_t compute);
+    // Before layout group `index` runs (a block, or the window merger after its block): gates
+    // compute on the slot upload, then refills the slot the previous group vacated, fenced after
+    // every op already issued.
+    void arrive(std::uint32_t index, cudaStream_t compute);
 
     [[nodiscard]] std::size_t uploaded_bytes() const noexcept { return upload_bytes_; }
 

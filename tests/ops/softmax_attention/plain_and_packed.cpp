@@ -306,6 +306,15 @@ int run_softmax_attention_plain_and_packed_tests() {
                          PublicEntry::CuSeqlensArena, InputProfile::SegmentIsolation, 12);
     failures += run_case(64, {0, 260, 520}, 520u, StorageProfile::InterleavedQkv,
                          PublicEntry::UniformSegments, InputProfile::Random, 12);
+    // MiniCPM-o 5.5's tower: the tiles of a sliced picture, then windows of 2 x 2 patches.
+    failures += run_case(72, {0, 1024, 2048}, 5501u, StorageProfile::InterleavedQkv,
+                         PublicEntry::UniformSegments);
+    std::vector<int> windows;
+    for (int begin = 0; begin <= 1056; begin += 4) { windows.push_back(begin); }
+    failures += run_case(72, windows, 5502u, StorageProfile::InterleavedQkv,
+                         PublicEntry::UniformSegments);
+    failures += run_case(72, {0, 4, 8, 12, 16}, 5503u, StorageProfile::InterleavedQkv,
+                         PublicEntry::UniformSegments, InputProfile::SegmentIsolation);
     for (const ops::AttentionHeadGeometry refused :
          {ops::AttentionHeadGeometry{64, 8, 8}, ops::AttentionHeadGeometry{64, 16, 12}}) {
         try {

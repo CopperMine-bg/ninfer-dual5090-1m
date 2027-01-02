@@ -846,7 +846,8 @@ std::size_t prepare_vision_overlay(const execution::Parameters& parameters, Devi
         throw std::logic_error("overlay Vision model has no pinned tower or weight pool");
     }
     const detail::VisionWorkspacePlan window_plan = execution::plan_vision_window_workspace(
-        parameters, detail::vision_item_token_bound(options.max_context, features));
+        parameters, detail::vision_item_token_bound(*parameters.model.config().vision,
+                                                    options.max_context, features));
     const std::size_t window = execution::vision_window_bytes(*layout, window_plan);
     constexpr std::size_t chunk = EvictableWeightPool::kChunkBytes;
     const std::size_t aligned   = (window + chunk - 1) / chunk * chunk;

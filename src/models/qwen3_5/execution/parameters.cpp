@@ -1,5 +1,6 @@
 #include "models/qwen3_5/execution/parameters.h"
 #include "models/qwen3_5/execution/rotation.h"
+#include "models/qwen3_5/execution/vision_parameters.h"
 #include "models/stq_experts.h"
 #include "core/device.h"
 #include "core/qtype.h"
@@ -720,66 +721,6 @@ public:
         return out;
     }
 
-    NormParameters norm(const NormWeights& w) const { return {tensor(w.weight), tensor(w.bias)}; }
-
-    std::optional<Tensor> joined_bias(const std::array<WeightId, 3>& ids) const {
-        WeightView view;
-        std::uint64_t count = 0;
-        for (const auto id : ids) {
-            const auto& input = model_.weight(id).view;
-            count += weight_element_count(input.shape);
-            for (const auto& part : input.parts) {
-                if (!view.parts.empty() && (view.parts.back().parent != part.parent ||
-                                            view.parts.back().end != part.begin)) {
-                    return std::nullopt;
-                }
-                view.parts.push_back(part);
-            }
-        }
-        if (count > std::uint64_t(std::numeric_limits<std::int32_t>::max())) {
-            throw std::invalid_argument("Vision bias exceeds Tensor extent");
-        }
-        view.shape = {count};
-        return weight_tensor(view, {static_cast<std::int32_t>(count)});
-    }
-
-    VisionParameters vision(const VisionWeights& w) const {
-        VisionParameters out;
-        out.patch_embedding      = linear(w.patch_embedding);
-        out.patch_embedding_bias = tensor(w.patch_embedding_bias);
-        out.position_embedding   = tensor(w.position_embedding);
-        out.layers.reserve(w.layers.size());
-        for (std::size_t i = 0; i < w.layers.size(); ++i) {
-            out.layers.push_back(with_context("vision/layers/" + std::to_string(i), [&] {
-                const auto& layer = w.layers[i];
-                const std::array qkv{model_.input(layer.query), model_.input(layer.key),
-                                     model_.input(layer.value)};
-                const std::array ids{layer.query_bias, layer.key_bias, layer.value_bias};
-                const auto bias = joined_bias(ids);
-                if (!bias) {
-                    throw std::invalid_argument(
-                        "Vision QKV bias: this fixed call requires a contiguous bias bank");
-                }
-                return VisionBlockParameters{norm(layer.norm1),
-                                             norm(layer.norm2),
-                                             ops::prepare_linear_weight(qkv),
-                                             *bias,
-                                             linear(layer.output),
-                                             linear(layer.fc1),
-                                             linear(layer.fc2),
-                                             tensor(layer.output_bias),
-                                             tensor(layer.fc1_bias),
-                                             tensor(layer.fc2_bias)};
-            }));
-        }
-        out.merger_norm     = norm(w.merger_norm);
-        out.merger_fc1      = linear(w.merger_fc1);
-        out.merger_fc2      = linear(w.merger_fc2);
-        out.merger_fc1_bias = tensor(w.merger_fc1_bias);
-        out.merger_fc2_bias = tensor(w.merger_fc2_bias);
-        return out;
-    }
-
     DynamicConvParameters convolution(const DynamicConvWeights& w) const {
         return {tensor(w.base_kernel), linear(w.kernel_projection)};
     }
@@ -1044,7 +985,7 @@ Parameters::Parameters(const Model& source) : model(source) {
         mtp = with_context("mtp", [&] { return prepare.mtp(*w.mtp); });
     }
     if (w.vision) {
-        vision = with_context("vision", [&] { return prepare.vision(*w.vision); });
+        vision = with_context("vision", [&] { return prepare_vision_parameters(model, *w.vision); });
     }
     if (w.draft) {
         draft = with_context(std::string(model.options().speculative_component()),

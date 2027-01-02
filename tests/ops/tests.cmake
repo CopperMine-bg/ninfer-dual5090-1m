@@ -4,6 +4,7 @@ set(ninfer_op_tests
   hadamard_transform
   silu_mul
   residual_add
+  mean_pool_columns
   steer_residual
   loop
   sigmoid_mul

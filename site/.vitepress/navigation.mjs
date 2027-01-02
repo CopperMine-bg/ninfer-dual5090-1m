@@ -73,6 +73,7 @@ export const sidebar = [
     ['Inkling 2 Mini', 'inkling2'],
     ['Neutrino-2', 'neutrino2'],
     ['Muse Glimmer 1.5', 'muse-glimmer'],
+    ['MiniCPM-o 5.5', 'minicpm-o'],
     ['Dexter-1', 'dexter'],
     ['Qwen loop adapters', 'looped-qwen'],
     ['Looped Flash-Next', 'looped-flash'],
