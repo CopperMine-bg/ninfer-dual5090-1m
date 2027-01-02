@@ -91,14 +91,14 @@ struct PinnedRange {
     std::size_t bytes  = 0;
 };
 
-// Overlay Vision residency: the pinned groups a window stages through borrowed device memory. Each
-// range covers exactly its group's parents; staging_bytes is the prelude, the merger and two layer
-// slots of slot_bytes, each 256-aligned. A window merger is one more entry of `layers`, after the
-// block it follows.
+// Overlay residency of the Vision or the audio tower: the pinned groups a window stages through
+// borrowed device memory. Each range covers exactly its group's parents; staging_bytes is the
+// prelude, the merger and two layer slots of slot_bytes, each 256-aligned. A window merger is one
+// more entry of `layers`, after the block it follows.
 struct VisionOverlayLayout {
-    PinnedRange prelude; // patch embedding, its bias, position embedding
+    PinnedRange prelude; // what comes before the blocks: an embedding or convolutions, positions
     std::vector<PinnedRange> layers;
-    PinnedRange merger; // the norms before the merger, fc1, fc2 and biases
+    PinnedRange merger; // what comes after them: the last norms and the projector
     std::size_t slot_bytes    = 0;
     std::size_t staging_bytes = 0;
 };
@@ -291,6 +291,14 @@ struct VisionWeights {
     WeightId merger_fc1, merger_fc1_bias, merger_fc2, merger_fc2_bias;
 };
 
+// Whisper's audio encoder (models/whisper), its blocks as the Vision tower's.
+struct AudioWeights {
+    WeightId conv1, conv1_bias, conv2, conv2_bias, positions;
+    std::vector<VisionBlockWeights> layers;
+    NormWeights final_norm;
+    WeightId projector1, projector1_bias, projector2, projector2_bias;
+};
+
 struct DraftAttentionWeights {
     WeightId query, key, value, context_key, context_value;
     WeightId query_norm, key_norm, output;
@@ -337,6 +345,7 @@ struct ProposalWeights {
 struct ModelWeights {
     TextWeights text;
     std::optional<VisionWeights> vision;
+    std::optional<AudioWeights> audio;
     std::optional<MtpWeights> mtp;
     std::optional<DraftWeights> draft;
     std::optional<ProposalWeights> proposal;

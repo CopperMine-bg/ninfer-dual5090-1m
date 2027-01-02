@@ -65,6 +65,23 @@ private:
     cudaStream_t stream_ = nullptr;
 };
 
+// One workspace for the items of every loaded tower: pictures of at most `max_merged_tokens` prompt
+// positions and whole windows of sound. The handoff lies past general_capacity_bytes.
+[[nodiscard]] VisionWorkspacePlan plan_media_workspace(const Parameters& parameters,
+                                                       std::uint32_t max_merged_tokens,
+                                                       std::size_t general_capacity_bytes);
+// The workspace of one window of sound of `mel_frames`, its handoff likewise.
+[[nodiscard]] VisionWorkspacePlan plan_audio_workspace(const whisper::Config& config,
+                                                       const whisper::Parameters& parameters,
+                                                       std::uint32_t mel_frames,
+                                                       std::size_t general_capacity_bytes);
+// Encodes one item of sound into `output`, the handoff of `plan` (VisionContext::bind_output).
+// weight_stream, when given, brings the tower's weights as the encoder reaches them.
+void encode_audio(const whisper::Config& config, const whisper::Parameters& parameters,
+                  std::span<const std::uint16_t> mel, Tensor& output, DeviceSpan backing,
+                  const VisionWorkspacePlan& plan, cudaStream_t stream,
+                  VisionWeightStream* weight_stream = nullptr);
+
 // CPU residency: no device encode scratch; the plan carries the merged-embedding extent a host
 // result may reach.
 [[nodiscard]] VisionWorkspacePlan plan_cpu_vision_workspace(std::int32_t output_hidden,
@@ -134,10 +151,17 @@ public:
 
 private:
     void validate_plan() const;
+    void encode_resident(const PreparedMediaPayload& payload,
+                         const qwen3_5::VisionItemControl& control, Tensor& output);
     void submit_cpu_item(std::size_t use_index);
     [[nodiscard]] runtime::VisionEmbeddingKey embedding_key(const VisionUseSpan& use) const;
     [[nodiscard]] runtime::VisionEmbeddingLease kept_embeddings(const VisionUseSpan& use) const;
     void keep_embeddings(const VisionUseSpan& use, std::span<const std::byte> encoded);
+    // The rows of an encode that later items take too, and those of it that `control` takes.
+    [[nodiscard]] bool holds(const qwen3_5::VisionItemControl& control) const noexcept;
+    void hold(const qwen3_5::VisionItemControl& control, std::span<const std::byte> encoded);
+    [[nodiscard]] std::span<const std::byte>
+    own_rows(const qwen3_5::VisionItemControl& control, std::span<const std::byte> encoded) const;
 
     DeviceContext& device_;
     const execution::Parameters& parameters_;
@@ -151,6 +175,8 @@ private:
     std::unique_ptr<CpuVisionSession> cpu_;
     DeviceSpan bridge_staging_;
     std::span<const std::byte> host_result_;
+    std::vector<std::byte> held_rows_;
+    std::optional<std::size_t> held_patches_; // The first patch of their encode
     VisionEmbeddings embeddings_;
     // The cached embeddings of the active item and of the submitted one, empty for encoded ones.
     runtime::VisionEmbeddingLease active_lease_, submitted_lease_;

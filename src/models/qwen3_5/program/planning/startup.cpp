@@ -607,11 +607,11 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan, std::uint32_t p
     const auto finish = [](const WorkspaceLayoutBuilder& layout) { return layout.peak_bytes(1); };
 
     const auto text_common_root = [&](WorkspaceLayoutBuilder& layout, std::int32_t tokens) {
-        (void)workspace::text_prefill_roots(layout, config, tokens, plan.features.vision ? 3 : 0,
-                                            plan.features.vision ? tokens : 0,
+        (void)workspace::text_prefill_roots(layout, config, tokens, plan.features.media() ? 3 : 0,
+                                            plan.features.media() ? tokens : 0,
                                             plan.features.host_staged_vision());
         // The pieces' own media positions (TextContext::prompt_pieces).
-        if (plan.features.vision && piece < tokens) { matrix(layout, DType::I32, tokens, 3); }
+        if (plan.features.media() && piece < tokens) { matrix(layout, DType::I32, tokens, 3); }
     };
     const auto linear_scratch = [&](WorkspaceLayoutBuilder& layout,
                                     const execution::LinearParameters& p, int first, int last) {
@@ -1188,11 +1188,11 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan, std::uint32_t p
         target_body(mtp_prefill, 1, piece, qwen3_5::TextPhase::Prefill, GdnWorkspacePath::Prefill,
                     1, 1, piece, prefill_envelope);
         matrix(mtp_prefill, DType::I32, 1, chunk);
-        if (plan.features.vision) {
+        if (plan.features.media()) {
             matrix(mtp_prefill, DType::BF16, dimension(config.hidden_size), chunk);
             (void)workspace::visual_scatter_indices(mtp_prefill, chunk);
         }
-        mtp_prefill_chunk(mtp_prefill, 1, piece, plan.features.vision);
+        mtp_prefill_chunk(mtp_prefill, 1, piece, plan.features.media());
         for (std::int32_t i = 1; i < drafts; ++i) {
             matrix(mtp_prefill, DType::BF16, dimension(config.hidden_size), 1);
             mtp_full_call(mtp_prefill, 1, text_envelope, true);
@@ -1599,9 +1599,9 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan, std::uint32_t p
         }
     }
     out.capacity = out.general_capacity;
-    if (plan.features.vision) {
-        const std::uint32_t merged = vision_item_token_bound(
-            *parameters.model.config().vision, plan.capacity, plan.features);
+    if (plan.features.media()) {
+        const std::uint32_t merged = media_item_token_bound(
+            parameters.model.config(), plan.capacity, plan.features);
         if (plan.features.host_staged_vision()) {
             out.vision_resident = false;
             out.vision =
@@ -1618,9 +1618,8 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan, std::uint32_t p
                                                               out.vision_bridge_bytes,
                                                               "bridge column extent"));
         } else {
-            out.vision = execution::VisionContext::plan_workspace(
-                *parameters.model.config().vision, *parameters.vision, merged,
-                out.general_capacity);
+            out.vision =
+                execution::plan_media_workspace(parameters, merged, out.general_capacity);
             out.capacity = std::max(out.capacity, out.vision->capacity_bytes);
         }
     }
@@ -2165,6 +2164,15 @@ std::uint32_t vision_item_token_bound(const VisionConfig& tower, std::uint32_t c
     const std::uint64_t requested =
         features.vision_max_merged_tokens == 0 ? largest : features.vision_max_merged_tokens;
     return static_cast<std::uint32_t>(std::min<std::uint64_t>({capacity, largest, requested}));
+}
+
+std::uint32_t media_item_token_bound(const Config& config, std::uint32_t capacity,
+                                     const models::LoadOptions& features) {
+    std::uint32_t out = 0;
+    if (config.vision) { out = vision_item_token_bound(*config.vision, capacity, features); }
+    // A window of sound is encoded whole, whatever a context leaves of it.
+    if (config.audio) { out = std::max(out, config.audio->window_tokens()); }
+    return out;
 }
 
 // The rotation past the native window, as every family resolves it (rope_scaling.h); this family

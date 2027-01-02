@@ -381,7 +381,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
       ngram_draft_window(plan.ngram_draft_window), ngram_min_match(plan.ngram_min_match),
       speculative_backend(plan.speculative_backend), kv_storage(plan.kv_storage),
       proposal_head(plan.proposal_head), rope_yarn(plan.rope_yarn),
-      mtp_attention_window(plan.mtp_attention_window), vision_enabled(plan.features.vision),
+      mtp_attention_window(plan.mtp_attention_window), vision_enabled(plan.features.media()),
       use_cuda_graph(plan.use_cuda_graph), allow_eager_on_oom(plan.allow_eager_on_oom),
       causal_scoring(plan.causal_scoring),
       gumbel_sampling(plan.gumbel_sampling), kv_payload_bytes(plan.persistent.kv_payload_bytes),
@@ -454,7 +454,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
     }
     if (plan.features.overlay_vision()) {
         EvictableWeightPool* const pool = parameters.model.weight_pool();
-        if (pool == nullptr || !parameters.model.vision_overlay() || !workspace_plan.vision ||
+        if (pool == nullptr || !workspace_plan.vision ||
             workspace_plan.vision_bridge_bytes == 0 ||
             workspace_plan.vision_bridge_offset + workspace_plan.vision_bridge_bytes >
                 workspace_storage.capacity()) {
@@ -1430,7 +1430,7 @@ MemorySummary ProgramImpl::memory_summary() const noexcept {
             .handoff_capacity_bytes = workspace_plan.vision->handoff_capacity_bytes,
             .handoff_active_bytes   = active_handoff_bytes,
             .handoff_peak_bytes     = vision_handoff_peak_bytes,
-            .residency = parameters.model.cpu_vision()
+            .residency = parameters.model.options().cpu_vision()
                              ? VisionResidency::Cpu
                              : (workspace_plan.vision_resident ? VisionResidency::Resident
                                                                : VisionResidency::Overlay),

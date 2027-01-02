@@ -407,6 +407,12 @@ bool ChatMessage::has_media() const noexcept {
                        [](const ChatPart& part) { return part.kind != ChatPartKind::Text; });
 }
 
+bool ChatMessage::has_pictures() const noexcept {
+    return std::any_of(parts.begin(), parts.end(), [](const ChatPart& part) {
+        return part.kind == ChatPartKind::Image || part.kind == ChatPartKind::Video;
+    });
+}
+
 CompiledChatTemplate CompiledChatTemplate::resolve(std::string_view source, std::string source_name,
                                                    Json special_tokens) {
     CompiledChatTemplate result(text::JinjaTemplate(std::string(source), std::move(source_name)),
@@ -535,9 +541,9 @@ RenderedChat CompiledChatTemplate::render_as(const std::vector<ChatMessage>& mes
     for (std::size_t i = 0; i < messages.size(); ++i) {
         const auto& message = messages[i];
         if (instruction(message.role) &&
-            (message.has_media() || !message.reasoning_content.empty() ||
+            (message.has_pictures() || !message.reasoning_content.empty() ||
              !message.tool_calls.empty() || !message.tool_call_id.empty())) {
-            throw std::invalid_argument("system and developer messages may contain only text");
+            throw std::invalid_argument("system and developer messages may contain only text and sound");
         }
         Json value{{"role", message.role == ChatRole::Developer && developer_as_system
                                 ? role_name(ChatRole::System)
@@ -565,9 +571,14 @@ RenderedChat CompiledChatTemplate::render_as(const std::vector<ChatMessage>& mes
                     origin.part_media.push_back(std::nullopt);
                 } else {
                     const bool image = part.kind == ChatPartKind::Image;
-                    value["content"].push_back({{"type", image ? "image" : "video"}});
+                    const bool audio = part.kind == ChatPartKind::Audio;
+                    value["content"].push_back(
+                        {{"type", image ? "image" : audio ? "audio" : "video"}});
+                    if (part.sound) { value["content"].back()["sound"] = true; }
                     origin.part_media.push_back(media.size());
-                    media.push_back(image ? Modality::Image : Modality::Video);
+                    media.push_back(image   ? Modality::Image
+                                    : audio ? Modality::Audio
+                                            : Modality::Video);
                     origin.part_tags.push_back(0);
                 }
             }

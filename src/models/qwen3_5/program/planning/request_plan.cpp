@@ -159,7 +159,8 @@ runtime::PrefillWork rebuild_work_at_frontier(const PreparedPromptData& prompt,
                 break;
             }
         }
-        if (!fully_consumed) { continue; }
+        // The later parts of a window of sound take rows of its one encode.
+        if (!fully_consumed || item.row_begin != 0) { continue; }
         if (vision_items == std::numeric_limits<std::uint64_t>::max()) {
             throw std::overflow_error("Vision rebuild item count exceeds uint64");
         }
@@ -331,17 +332,13 @@ RequestBasePlan ProgramImpl::plan_request(const PreparedPromptData& prompt,
         prompt.media_payloads.size() != prompt.vision_items.size()) {
         throw std::invalid_argument("prepared prompt media payload is incomplete");
     }
-    const auto& tower = parameters.model.config().vision;
-    const std::uint64_t patch_width = tower ? tower->patch_width() : kPreparedVisionPatchFeatures;
     for (std::size_t i = 0; i < prompt.media_payloads.size(); ++i) {
         if (!prompt.media_payloads[i] ||
             prompt.media_payloads[i]->patch_elements !=
-                prompt.vision_items[i].patch_count * patch_width) {
+                prompt.vision_items[i].patch_count *
+                    item_features(parameters.model.config(), prompt.vision_items[i].modality)) {
             throw std::invalid_argument("prepared prompt media item payload has an invalid shape");
         }
-    }
-    if (prompt.has_media() && !vision_enabled) {
-        throw std::invalid_argument("Vision is disabled for this Engine");
     }
     validate_sampling(options.sampling);
 
@@ -468,8 +465,11 @@ RequestBasePlan ProgramImpl::plan_request(const PreparedPromptData& prompt,
         if (!workspace_plan.vision) {
             throw std::logic_error("Vision prompt has no startup workspace plan");
         }
+        const auto& vision_config = parameters.model.config().vision;
+        const auto& audio_config  = parameters.model.config().audio;
         auto vision = std::make_shared<qwen3_5::VisionControlPlan>(
-            qwen3_5::plan_vision_control(prompt, *parameters.model.config().vision));
+            qwen3_5::plan_vision_control(prompt, vision_config ? &*vision_config : nullptr,
+                                         audio_config ? &*audio_config : nullptr));
         std::uint32_t previous_end = 0;
         for (std::size_t index = 0; index < vision->items.size(); ++index) {
             const qwen3_5::VisionItemControlPlan& item = vision->items[index];
@@ -481,8 +481,9 @@ RequestBasePlan ProgramImpl::plan_request(const PreparedPromptData& prompt,
                 throw std::invalid_argument("vision item consumer spans overlap");
             }
             // The CPU residency encodes on host threads, so only the merged extent binds it.
-            if (item.merged_count > workspace_plan.vision->max_merged_tokens ||
-                (!parameters.model.cpu_vision() &&
+            if (item.encoded_count > workspace_plan.vision->max_merged_tokens ||
+                (prompt.vision_items[index].modality != PromptModality::Audio &&
+                 !parameters.model.cpu_vision() &&
                  execution::VisionContext::workspace_bytes(
                      *parameters.model.config().vision, *parameters.vision,
                      prompt.vision_items[index].patch_count, item.merged_count,
@@ -967,7 +968,7 @@ std::optional<AdmissionCandidate> ProgramImpl::inspect_lane(
                 .end                 = item.token_end,
                 .prepared_item_index = static_cast<std::uint32_t>(index),
             });
-            max_merged = std::max(max_merged, item.merged_count);
+            max_merged = std::max(max_merged, item.encoded_count);
         }
         if (!vision.uses.empty()) {
             vision.max_merged_count = max_merged;
@@ -989,7 +990,10 @@ std::optional<AdmissionCandidate> ProgramImpl::inspect_lane(
             if (use.prepared_item_index >= counted.size()) {
                 throw std::logic_error("Vision cost input references a missing item");
             }
-            if (counted[use.prepared_item_index]) { continue; }
+            if (counted[use.prepared_item_index] ||
+                prompt.vision_items[use.prepared_item_index].row_begin != 0) {
+                continue;
+            }
             counted[use.prepared_item_index] = true;
             if (remaining_vision_items == std::numeric_limits<std::uint64_t>::max()) {
                 throw std::overflow_error("Vision prefill item count exceeds uint64");
@@ -1529,7 +1533,10 @@ void ProgramImpl::select_shared_captures(AdmissionCandidate& candidate,
             if (use.prepared_item_index >= counted.size()) {
                 throw std::logic_error("selected shared capture Vision use is invalid");
             }
-            if (counted[use.prepared_item_index]) { continue; }
+            if (counted[use.prepared_item_index] ||
+                prompt.vision_items[use.prepared_item_index].row_begin != 0) {
+                continue;
+            }
             counted[use.prepared_item_index] = true;
             ++vision_items;
             const std::size_t patches = prompt.vision_items[use.prepared_item_index].patch_count;

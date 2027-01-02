@@ -1,17 +1,24 @@
 {#
 SPDX-License-Identifier: Apache-2.0
 Derived from openbmb/MiniCPM-o-5_5 chat_template.jinja.
-NInfer changes: render a video part, which NInfer expands into its frames and their sound, preserve
-positional system/developer turns, support final-assistant continuation and preserve_thinking, and
-accept tool-result histories whose original user turn was removed.
+NInfer changes: render a video part, which NInfer expands into its frames and their sound (its message
+then has no line breaks between its parts, as in the release's omni mode), preserve
+positional system/developer turns, support final-assistant continuation and preserve_thinking,
+accept tool-result histories whose original user turn was removed, and begin the answer to a
+conversation with sound as a spoken one unless use_tts_template says otherwise, as the release's chat
+does.
 #}
 {%- macro render_content(content, is_system_content=false) -%}
     {%- if content is string -%}
         {{- content -}}
     {%- elif content is iterable and content is not mapping -%}
+        {%- set parts = namespace(joint='\n') -%}
+        {%- for item in content -%}
+            {%- if item.sound -%}{%- set parts.joint = '' -%}{%- endif -%}
+        {%- endfor -%}
         {%- for item in content -%}
             {%- if not loop.first -%}
-                {{- '\n' -}}
+                {{- parts.joint -}}
             {%- endif -%}
             {%- if 'image' in item or 'image_url' in item or item.type == 'image' -%}
                 {%- if is_system_content -%}
@@ -156,7 +163,19 @@ accept tool-result histories whose original user turn was removed.
         {{- '<think>\n' }}
     {%- else %}
         {{- '<think>\n\n</think>\n\n' }}
-        {%- if use_tts_template is defined and use_tts_template %}
+        {%- set spoken = namespace(answer=use_tts_template|default(false)) %}
+        {%- if use_tts_template is not defined %}
+            {%- for message in messages %}
+                {%- if message.content is iterable and message.content is not string %}
+                    {%- for item in message.content %}
+                        {%- if item.sound or item.type == 'audio' or 'audio' in item or 'audio_url' in item or 'input_audio' in item %}
+                            {%- set spoken.answer = true %}
+                        {%- endif %}
+                    {%- endfor %}
+                {%- endif %}
+            {%- endfor %}
+        {%- endif %}
+        {%- if spoken.answer %}
             {{- '<|tts_bos|>' }}
         {%- endif %}
     {%- endif %}

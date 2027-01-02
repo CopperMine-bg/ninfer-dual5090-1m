@@ -568,12 +568,16 @@ std::vector<fi::ChatMessage> convert_messages(std::vector<ChatMessage> messages)
                 media.bytes               = std::move(part.media.bytes);
                 media.image_resize_policy = part.media.image_resize_policy;
                 media.image_detail        = part.media.image_detail;
+                media.use_audio_in_video  = part.media.use_audio_in_video;
                 switch (part.media.kind) {
                 case MediaKind::Image:
                     target.parts.push_back(fi::ChatPart::image(std::move(media)));
                     break;
                 case MediaKind::Video:
                     target.parts.push_back(fi::ChatPart::video(std::move(media)));
+                    break;
+                case MediaKind::Audio:
+                    target.parts.push_back(fi::ChatPart::audio(std::move(media)));
                     break;
                 default:
                     throw std::invalid_argument("frontend media kind is invalid");
@@ -776,8 +780,7 @@ void apply_direct_graft(const PromptGraft& graft, PreparedPromptData& prompt,
 
 VisionItem convert_vision_item(fi::VisionItem item) {
     VisionItem result;
-    result.modality =
-        item.modality == fi::Modality::Image ? PromptModality::Image : PromptModality::Video;
+    result.modality = static_cast<PromptModality>(item.modality);
     result.grid = VisionGrid{.temporal = item.grid.t, .height = item.grid.h, .width = item.grid.w};
     result.patch_begin    = item.patch_begin;
     result.patch_count    = item.patch_count;
@@ -798,15 +801,22 @@ struct VisionUnits {
     std::uint32_t batch_tokens      = 0;
 };
 
+// `count` values of `payload` from the value `first` on.
+std::shared_ptr<const PreparedMediaPayload>
+value_view(const std::shared_ptr<const PreparedMediaPayload>& payload, std::size_t first,
+           std::size_t count) {
+    auto view            = std::make_shared<PreparedMediaPayload>();
+    view->backing        = payload->backing ? payload->backing : payload;
+    view->backing_offset = payload->backing_offset + first;
+    view->patch_elements = count;
+    return view;
+}
+
 // `patches` patches of `payload` from the patch `first` on.
 std::shared_ptr<const PreparedMediaPayload>
 payload_view(const std::shared_ptr<const PreparedMediaPayload>& payload, std::size_t first,
              std::size_t patches, const VisionUnits& units) {
-    auto view            = std::make_shared<PreparedMediaPayload>();
-    view->backing        = payload->backing ? payload->backing : payload;
-    view->backing_offset = payload->backing_offset + first * units.patch_features;
-    view->patch_elements = patches * units.patch_features;
-    return view;
+    return value_view(payload, first * units.patch_features, patches * units.patch_features);
 }
 
 // The item in runs of its temporal groups, which the tower encodes apart.
@@ -855,11 +865,89 @@ void append_vision_groups(PreparedPromptData& result, VisionItem item,
     }
 }
 
+// The towers' items of an input with sound, in the prompt's order: each picture of a video and the
+// sound behind it, or a sound alone, with an item for the part of each window.
+void append_sound_execution_items(PreparedPromptData& result, const fi::VisionItem& input,
+                                  const std::shared_ptr<const PreparedMediaPayload>& payload,
+                                  const VisionUnits& units, const whisper::Config& tower) {
+    const bool pictures       = input.modality != fi::Modality::Audio;
+    const std::size_t patches = std::size_t(input.grid.h) * input.grid.w;
+    const std::size_t frames  = pictures ? std::size_t(input.grid.t) : 0;
+    const std::size_t values  = patches * units.patch_features;
+    if (!payload || input.sound_spans.size() != input.sound.runs.size() ||
+        input.token_spans.size() != frames ||
+        (pictures && (input.sound.runs.size() != frames || input.slices.count() != 0)) ||
+        payload->patch_elements != frames * values + input.sound.frames() * tower.mel_bins) {
+        throw std::logic_error("invalid execution geometry of an input with sound");
+    }
+    std::size_t begin = input.patch_begin;
+    // The window the next part is in: its first patch, the mel values before it, its rows taken.
+    std::size_t window       = 0;
+    std::size_t window_begin = 0;
+    std::size_t window_value = frames * values;
+    std::uint32_t taken      = 0;
+    const auto append        = [&](VisionItem item, std::size_t first, std::size_t count) {
+        item.content_digest = input.content_digest;
+        result.vision_items.push_back(std::move(item));
+        result.media_payloads.push_back(value_view(payload, first, count));
+    };
+    for (std::size_t index = 0; index < input.sound.runs.size(); ++index) {
+        if (pictures) {
+            VisionItem picture;
+            picture.modality    = static_cast<PromptModality>(input.modality);
+            picture.grid        = {.temporal = 1, .height = input.grid.h, .width = input.grid.w};
+            picture.patch_begin = begin;
+            picture.patch_count = patches;
+            if (!input.timestamps.empty()) { picture.timestamps = {input.timestamps.at(index)}; }
+            picture.token_spans = {{.begin = input.token_spans[index].begin,
+                                    .count = input.token_spans[index].count}};
+            append(std::move(picture), index * values, values);
+            begin += patches;
+        }
+        std::size_t position = input.sound_spans[index].begin;
+        for (std::uint32_t left = input.sound.runs[index]; left != 0;) {
+            const std::uint32_t mel_frames = input.sound.windows.at(window);
+            const std::uint32_t rows       = tower.tokens(mel_frames);
+            if (taken == 0) {
+                window_begin = begin;
+                begin += mel_frames;
+            }
+            VisionItem part;
+            part.modality    = PromptModality::Audio;
+            part.grid        = {.temporal = 1,
+                                .height   = 1,
+                                .width    = static_cast<std::int32_t>(mel_frames)};
+            part.patch_begin = window_begin;
+            part.patch_count = mel_frames;
+            part.row_begin   = taken;
+            const std::uint32_t count = std::min(left, rows - taken);
+            part.token_spans          = {{.begin = position, .count = count}};
+            append(std::move(part), window_value, std::size_t{mel_frames} * tower.mel_bins);
+            position += count;
+            left -= count;
+            taken += count;
+            if (taken == rows) {
+                window_value += std::size_t{mel_frames} * tower.mel_bins;
+                taken = 0;
+                ++window;
+            }
+        }
+    }
+    if (window != input.sound.windows.size()) {
+        throw std::logic_error("a prompt leaves a part of its sound out");
+    }
+}
+
 // The tower's items of one input: itself, or a MiniCPM-o picture's thumbnail and then its slices,
 // which share a grid of their own.
 void append_vision_execution_items(PreparedPromptData& result, fi::VisionItem input,
                                    std::shared_ptr<const PreparedMediaPayload> payload,
-                                   const VisionUnits& units) {
+                                   const VisionUnits& units,
+                                   const std::optional<whisper::Config>& tower) {
+    if (!input.sound.empty()) {
+        append_sound_execution_items(result, input, payload, units, tower.value());
+        return;
+    }
     const fi::SliceGrid slices = input.slices;
     VisionItem item            = convert_vision_item(std::move(input));
     if (slices.count() == 0) {
@@ -1387,7 +1475,8 @@ public:
                     : options.architecture == Architecture::Hy4Flash    ? fi::ProcessorOptions{}
                     : options.architecture == Architecture::MuseGlimmer ? fi::ProcessorOptions{}
                                                                         : processor_options(resources)),
-          vision_enabled(options.vision_enabled), max_context(options.max_context),
+          vision_enabled(options.vision_enabled), audio_enabled(options.audio_enabled),
+          max_context(options.max_context),
           message_anchor_limit(options.message_anchor_limit),
           long_anchor_min_spacing_tokens(options.long_anchor_min_spacing_tokens),
           progress_anchor_tokens(options.progress_anchor_tokens),
@@ -1396,6 +1485,14 @@ public:
         if (progress_anchor_tokens != 0 && progress_anchor_tokens < kMinimumProgressAnchorTokens) {
             throw std::invalid_argument("progress anchors need a stride of at least " +
                                         std::to_string(kMinimumProgressAnchorTokens) + " tokens");
+        }
+        if (audio_enabled) {
+            if (!resources.audio) {
+                throw std::invalid_argument("audio is enabled for a model without an audio tower");
+            }
+            processor.audio = resources.audio;
+            // Sound alone takes the placeholders and positions of the pictures' dialect.
+            if (!processor.minicpm) { processor.minicpm.emplace(); }
         }
         const bool gemma_media = options.architecture == Architecture::Gemma4 && vision_enabled;
         const bool deepseek_media =
@@ -1441,7 +1538,7 @@ public:
             }
             g.image_tokens = std::min(g.image_tokens, g.max_tokens);
             g.video_tokens = std::min(g.video_tokens, g.max_tokens);
-        } else if (processor.minicpm) {
+        } else if (processor.minicpm && vision_enabled) {
             fi::MiniCpmMediaOptions& k = *processor.minicpm;
             k.patch_features           = static_cast<int>(resources.vision_patch_features);
             if (options.vision_max_merged_tokens != 0) {
@@ -1507,7 +1604,7 @@ public:
         processor.max_vision_tokens = vision_tokens;
         processor.max_raw_patches =
             vision_tokens * std::max(patches_per_token, muse_video_side * muse_video_side);
-        if (vision_enabled) {
+        if (vision_enabled || audio_enabled) {
             processor.max_patch_bytes = options.media_live_bytes;
             const std::uint64_t token_bytes =
                 patches_per_token * patch_features * sizeof(std::uint16_t);
@@ -1516,7 +1613,7 @@ public:
                                    ? std::uint64_t(processor.minicpm->frame_tokens) *
                                          std::uint64_t(processor.minicpm->frames)
                                    : kMaximumVisionItemTokens);
-            if (item_tokens * token_bytes > options.media_live_bytes) {
+            if (vision_enabled && item_tokens * token_bytes > options.media_live_bytes) {
                 throw std::invalid_argument(
                     "the media live-byte capacity (--media-live-mib) cannot hold one Vision item "
                     "of " + std::to_string(item_tokens) + " merged tokens (" +
@@ -1819,6 +1916,7 @@ public:
     std::vector<TokenId> ngram_think_open, ngram_think_close;
     std::vector<TokenId> ngram_boundaries;
     bool vision_enabled                          = true;
+    bool audio_enabled                           = false;
     std::uint32_t max_context                    = 0;
     // Startup-fixed, published once through Frontend::publish_long_anchor_limit while the Engine
     // is still single-threaded; atomic so the request threads that read it see the published value
@@ -1843,6 +1941,21 @@ public:
 
     // The request's adapter scales and their cache identity; before the prompt's block keys,
     // which carry that identity.
+    // Refuses media whose tower the Engine did not load.
+    void require_towers(std::span<const fi::ChatMessage> messages) const {
+        for (const fi::ChatMessage& message : messages) {
+            if (!vision_enabled && message.has_pictures()) {
+                throw std::invalid_argument("Vision is disabled for this Engine");
+            }
+            if (!audio_enabled && message.has_media() &&
+                std::any_of(message.parts.begin(), message.parts.end(), [](const fi::ChatPart& part) {
+                    return part.kind == fi::ChatPartKind::Audio;
+                })) {
+                throw std::invalid_argument("audio input is disabled for this Engine");
+            }
+        }
+    }
+
     void assign_lora(PreparedPromptData& prompt,
                      const std::optional<std::vector<LoraScale>>& lora) const {
         static const Steering kNone;
@@ -1890,6 +2003,7 @@ PromptPreparationStats PreparedPrompt::preparation_stats() const noexcept {
         .media_bytes                   = stats.media_bytes,
         .raw_patches                   = stats.raw_patches,
         .vision_tokens                 = stats.vision_tokens,
+        .audio_tokens                  = stats.audio_tokens,
         .patch_bytes                   = stats.patch_bytes,
         .media_cache_hits              = stats.media_cache_hits,
         .media_cache_misses            = stats.media_cache_misses,
@@ -2089,9 +2203,7 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
     const bool has_media =
         std::any_of(messages.begin(), messages.end(),
                     [](const fi::ChatMessage& message) { return message.has_media(); });
-    if (has_media && !impl_->vision_enabled) {
-        throw std::invalid_argument("Vision is disabled for this Engine");
-    }
+    impl_->require_towers(messages);
 
     auto prepared              = std::make_unique<PreparedPromptData>();
     PreparedPromptData& result = *prepared;
@@ -2152,12 +2264,14 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
         for (std::size_t i = 0; i < processed.vision_items.size(); ++i) {
             append_vision_execution_items(
                 result, std::move(processed.vision_items[i]),
-                std::move(processed.media_payloads[i]), impl_->vision_units);
+                std::move(processed.media_payloads[i]), impl_->vision_units,
+                impl_->processor.audio);
         }
         result.prepare.media_items              = processed.stats.media_items;
         result.prepare.media_bytes              = processed.stats.media_bytes;
         result.prepare.raw_patches              = processed.stats.raw_patches;
         result.prepare.vision_tokens            = processed.stats.vision_tokens;
+        result.prepare.audio_tokens             = processed.stats.audio_tokens;
         result.prepare.attention_pairs          = processed.stats.attention_pairs;
         result.prepare.patch_bytes              = processed.stats.patch_bytes;
         result.prepare.media_cache_hits         = processed.stats.media_cache_hits;
@@ -2315,9 +2429,7 @@ std::uint32_t Frontend::count_tokens(PromptInput input, const PreparationControl
     const bool has_media =
         std::any_of(messages.begin(), messages.end(),
                     [](const fi::ChatMessage& message) { return message.has_media(); });
-    if (has_media && !impl_->vision_enabled) {
-        throw std::invalid_argument("Vision is disabled for this Engine");
-    }
+    impl_->require_towers(messages);
     if (!has_media) {
         const fi::RenderedChat rendered = impl_->chat_template.render(
             messages, render_options(options, impl_->tool_call_syntax()), control);

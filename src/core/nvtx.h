@@ -29,6 +29,7 @@ enum class Category : std::uint32_t {
     Graph,
     Vision,
     Scoring,
+    Audio,
 };
 
 enum class Name : std::size_t {
@@ -85,6 +86,7 @@ enum class Name : std::size_t {
     VisionAttention,
     VisionMlp,
     VisionMerge,
+    AudioEncode,
     MtpForward,
     MtpProposal,
     DecodeMtpTarget,
@@ -126,6 +128,8 @@ enum class Name : std::size_t {
         return 0xff86bcb6u;
     case Category::Scoring:
         return 0xffff9da7u;
+    case Category::Audio:
+        return 0xffb07aa1u;
     }
     return 0xff9c9c9cu;
 }
@@ -146,6 +150,7 @@ enum class Name : std::size_t {
         nvtxDomainNameCategoryA(out, static_cast<std::uint32_t>(Category::Graph), "cuda-graph");
         nvtxDomainNameCategoryA(out, static_cast<std::uint32_t>(Category::Vision), "vision");
         nvtxDomainNameCategoryA(out, static_cast<std::uint32_t>(Category::Scoring), "scoring");
+        nvtxDomainNameCategoryA(out, static_cast<std::uint32_t>(Category::Audio), "audio");
         return out;
     }();
     return handle;
@@ -206,6 +211,7 @@ enum class Name : std::size_t {
         "vision.attention",
         "vision.mlp",
         "vision.merge",
+        "audio.encode",
         "mtp.forward",
         "mtp.proposal",
         "decode.mtp.target",

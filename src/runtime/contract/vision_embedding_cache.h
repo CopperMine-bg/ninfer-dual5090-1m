@@ -13,7 +13,7 @@ namespace ninfer::runtime {
 
 using VisionDigest = std::array<std::uint8_t, 32>;
 
-enum class VisionEmbeddingModality : std::uint8_t { Image = 1, Video = 2 };
+enum class VisionEmbeddingModality : std::uint8_t { Image = 1, Video = 2, Audio = 3 };
 
 // Both digests must bind exact identities, not approximate media similarity.
 // Encoder: weights, architecture, projector, numeric path and ABI revision.
@@ -29,7 +29,8 @@ struct VisionEmbeddingKey {
 
     [[nodiscard]] std::size_t elements() const noexcept {
         if ((modality != VisionEmbeddingModality::Image &&
-             modality != VisionEmbeddingModality::Video) ||
+             modality != VisionEmbeddingModality::Video &&
+             modality != VisionEmbeddingModality::Audio) ||
             !rows || !width ||
             std::all_of(encoder.begin(), encoder.end(), [](auto b) { return b == 0; }) ||
             std::all_of(input.begin(), input.end(), [](auto b) { return b == 0; })) {

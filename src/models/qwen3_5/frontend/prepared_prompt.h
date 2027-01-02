@@ -54,6 +54,9 @@ struct PreparedMediaPayload {
 enum class PromptModality : std::uint8_t {
     Image = 1,
     Video = 2,
+    // Sound: an item is one window of log-mel frames, which stand for the patches of a picture, on a
+    // grid of one row.
+    Audio = 3,
 };
 
 struct VisionGrid {
@@ -72,6 +75,9 @@ struct VisionItem {
     VisionGrid grid;
     std::size_t patch_begin = 0;
     std::size_t patch_count = 0;
+    // The first of its encode's rows that the item takes. The parts of a window of sound that
+    // pictures come between are items of their own with the same patches, in the rows' order.
+    std::uint32_t row_begin = 0;
     // SHA-256 of the owned encoded media bytes. Grid/modality/span identity is carried
     // separately so this digest binds the content without retaining the request payload.
     std::array<std::uint8_t, 32> content_digest{};
@@ -144,6 +150,7 @@ struct PrepareStats {
     std::size_t media_bytes              = 0;
     std::uint64_t raw_patches            = 0;
     std::uint64_t vision_tokens          = 0;
+    std::uint64_t audio_tokens           = 0;
     std::uint64_t attention_pairs        = 0; // Informational; not enforced against any budget.
     std::size_t patch_bytes              = 0;
     std::size_t media_cache_hits         = 0;

@@ -24,6 +24,7 @@ target_sources(ninfer_model_runtime PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/frontend/processor.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/frontend/canvas_positions.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/frontend/minicpm_media.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/frontend/sound_media.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/frontend/media_cache.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/frontend/tool_call_parser.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/frontend/flint_output.cpp"

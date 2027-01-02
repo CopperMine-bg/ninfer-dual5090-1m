@@ -3,6 +3,7 @@
 #include "media/decode/decode.h"
 #include "models/qwen3_5/frontend/canvas_positions.h"
 #include "models/qwen3_5/frontend/digest.h"
+#include "media/audio/sound.h"
 #include "models/qwen3_5/frontend/media_cache.h"
 #include "models/qwen3_5/frontend/pixel_values.h"
 #include "models/qwen3_5/frontend/prompt_layout.h"
@@ -469,6 +470,8 @@ void append_patch(const std::vector<const media::decode::Image*>& frames, int gr
 }
 
 void add_budget(PreprocessStats& stats, const VisionItem& item, const ProcessorOptions& options);
+std::size_t item_values(const VisionItem& item, const ProcessorOptions& options);
+std::size_t prepared_patch_features(const ProcessorOptions& options);
 void enforce_media_item_resource_limits(const PreprocessStats& stats, bool segmented_video = false);
 void enforce_media_resource_limits(const PreprocessStats& stats, const ProcessorOptions& options);
 
@@ -1267,6 +1270,8 @@ constexpr std::string_view kMiniCpmSliceStart = "<slice>";
 constexpr std::string_view kMiniCpmSliceEnd   = "</slice>";
 constexpr std::string_view kMiniCpmIdStart    = "<image_id>";
 constexpr std::string_view kMiniCpmIdEnd      = "</image_id>";
+constexpr std::string_view kMiniCpmSoundStart = "<|audio_start|>";
+constexpr std::string_view kMiniCpmSoundEnd   = "<|audio_end|>";
 
 // The patches of a prompt position.
 std::uint64_t minicpm_cell(const MiniCpmMediaOptions& k) {
@@ -1288,6 +1293,49 @@ VisionItem minicpm_item(Modality modality, int frames, const MiniCpmPlan& plan) 
     item.grid     = {frames, plan.h, plan.w};
     item.slices   = plan.slices;
     return item;
+}
+
+// A sound part's samples or the track of a video, none for a video without one.
+struct ReadSound {
+    std::vector<float> samples;
+    SoundLayout layout;
+};
+
+ReadSound read_sound(const ChatPart& part, std::span<const double> picture_times,
+                     const ProcessorOptions& options, const media::decode::Policy& policy) {
+    ReadSound out;
+    if (part.kind == ChatPartKind::Audio) {
+        out.samples = media::audio::decode_sound(part.media.bytes, policy, kSoundRate).samples;
+    } else if (part.sound) {
+        out.samples = media::audio::decode_soundtrack(part.media.bytes, policy, kSoundRate)
+                          .value_or(media::audio::Sound{})
+                          .samples;
+    } else {
+        return out;
+    }
+    out.layout = sound_layout(out.samples.size(), picture_times, options.audio.value());
+    return out;
+}
+
+// A sound part's item: one row of mel frames.
+VisionItem sound_item(SoundLayout sound) {
+    VisionItem item;
+    item.modality = Modality::Audio;
+    item.grid     = {1, 1, static_cast<int>(sound.frames())};
+    item.sound    = std::move(sound);
+    return item;
+}
+
+Prepared prepare_sound(const ChatPart& part, const ProcessorOptions& options,
+                       const media::decode::Policy& policy, MediaPreprocessCache& cache,
+                       ConcurrentMediaBudget& request_budget, const PreparationControl& control) {
+    const ReadSound sound = read_sound(part, {}, options, policy);
+    Prepared out;
+    out.item = sound_item(sound.layout);
+    request_budget.claim(out.item);
+    out.payload = cache.allocate_payload(item_values(out.item, options), control);
+    write_sound(sound.samples, sound.layout, *options.audio, out.payload->mutable_span());
+    return out;
 }
 
 Prepared prepare_minicpm_image(const ChatPart& part, const ProcessorOptions& options,
@@ -1335,15 +1383,22 @@ Prepared prepare_minicpm_video(const ChatPart& part, const ProcessorOptions& opt
         throw ProcessorError(ProcessorErrorKind::InvalidMedia, "video contains no decoded frame");
     }
     Prepared out;
-    out.item            = minicpm_item(Modality::Video, static_cast<int>(frames.size()), *plan);
-    out.item.timestamps = video.times;
+    out.item = minicpm_item(Modality::Video, static_cast<int>(frames.size()), *plan);
+    out.item.timestamps   = video.times;
+    const ReadSound sound = read_sound(part, video.times, options, policy);
+    out.item.sound        = sound.layout;
     PreprocessStats item_stats;
     add_budget(item_stats, out.item, options);
     enforce_media_item_resource_limits(item_stats, true);
     request_budget.claim(out.item);
-    out.payload = cache.allocate_payload(frames.size() * frames.front().size(), control);
-    auto to     = out.payload->mutable_span().begin();
-    for (const auto& frame : frames) { to = std::copy(frame.begin(), frame.end(), to); }
+    out.payload = cache.allocate_payload(item_values(out.item, options), control);
+    auto to     = out.payload->mutable_span();
+    for (const auto& frame : frames) {
+        std::copy(frame.begin(), frame.end(), to.begin());
+        to = to.subspan(frame.size());
+    }
+    check_preparation_control(control);
+    if (part.sound) { write_sound(sound.samples, sound.layout, *options.audio, to); }
     return out;
 }
 
@@ -1363,21 +1418,21 @@ VisionItem inspect_minicpm_item(const ChatPart& part, const ProcessorOptions& op
     VisionItem item = minicpm_item(Modality::Video, video.sampled_frames,
                                    minicpm_plan(size, size, k, 1, k.frame_tokens));
     item.timestamps = video.times;
+    item.sound      = read_sound(part, video.times, options, policy).layout;
     return item;
 }
 
 std::vector<ChatPart*> media_parts(std::vector<ChatMessage>& messages) {
     std::vector<ChatPart*> out;
     for (ChatMessage& message : messages) {
-        if (message.role == ChatRole::System || message.role == ChatRole::Developer) {
-            if (message.has_media()) {
-                throw std::invalid_argument(
-                    "system and developer messages cannot contain images or videos");
-            }
-            continue;
+        const bool instructions =
+            message.role == ChatRole::System || message.role == ChatRole::Developer;
+        if (instructions && message.has_pictures()) {
+            throw std::invalid_argument(
+                "system and developer messages cannot contain images or videos");
         }
-        if (message.role != ChatRole::User && message.role != ChatRole::Assistant &&
-            message.role != ChatRole::Tool) {
+        if (!instructions && message.role != ChatRole::User &&
+            message.role != ChatRole::Assistant && message.role != ChatRole::Tool) {
             throw std::invalid_argument("unsupported chat role value");
         }
         for (ChatPart& part : message.parts) {
@@ -1385,6 +1440,15 @@ std::vector<ChatPart*> media_parts(std::vector<ChatMessage>& messages) {
         }
     }
     return out;
+}
+
+// A video brings its sound along where the model reads sound and the track is wanted. The template
+// writes such a message without line breaks between its parts.
+void mark_soundtracks(std::span<ChatPart* const> parts, const ProcessorOptions& options) {
+    for (ChatPart* part : parts) {
+        part->sound = part->kind == ChatPartKind::Video && options.audio &&
+                      part->media.use_audio_in_video && media::audio::has_sound(part->media.bytes);
+    }
 }
 
 std::size_t validate_media_inputs(std::span<ChatPart* const> parts,
@@ -1449,6 +1513,7 @@ Sha256Digest part_digest(const ChatPart& part, const Sha256Digest& bytes_digest,
         keyed.append(reinterpret_cast<const char*>(at_own_size.data()), at_own_size.size());
         return sha256(std::string_view(keyed));
     }
+    if (part.kind == ChatPartKind::Audio) { return bytes_digest; }
     if (options.minicpm) {
         // MiniCPM-o's slices depend on the detail and the budgets the part is seen at.
         const MiniCpmMediaOptions& k = *options.minicpm;
@@ -1459,7 +1524,7 @@ Sha256Digest part_digest(const ChatPart& part, const Sha256Digest& bytes_digest,
                                                                                  : k.max_slices) +
                       " " + std::to_string(k.max_tokens) + "\n"
                 : "ninfer minicpm video v1 " + std::to_string(k.frames) + " " +
-                      std::to_string(k.frame_tokens) + "\n";
+                      std::to_string(k.frame_tokens) + (part.sound ? " sound" : "") + "\n";
         keyed.append(reinterpret_cast<const char*>(bytes_digest.data()), bytes_digest.size());
         return sha256(std::string_view(keyed));
     }
@@ -1735,6 +1800,16 @@ void append_muse_placeholder(std::string& out, const VisionItem& item, std::size
 void append_minicpm_placeholder(std::string& out, const VisionItem& item, std::size_t item_index,
                                 std::size_t image_number, const MiniCpmMediaOptions& k,
                                 std::vector<MediaTokenRunByteSpec>& runs) {
+    const auto sound = [&](std::size_t index) {
+        out += kMiniCpmSoundStart;
+        append_media_token_run(out, kMiniCpmMediaPads.audio, item.sound.runs[index],
+                               Modality::Audio, item_index, index, runs);
+        out += kMiniCpmSoundEnd;
+    };
+    if (item.modality == Modality::Audio) {
+        sound(0);
+        return;
+    }
     std::size_t run = 0;
     const auto tile = [&](std::string_view open, std::string_view close, int h, int w) {
         out += open;
@@ -1749,8 +1824,9 @@ void append_minicpm_placeholder(std::string& out, const VisionItem& item, std::s
         out += kMiniCpmIdEnd;
     }
     for (int frame = 0; frame < item.grid.t; ++frame) {
-        if (frame != 0) { out += '\n'; }
+        if (frame != 0 && item.sound.empty()) { out += '\n'; }
         tile(kMiniCpmImageStart, kMiniCpmImageEnd, item.grid.h, item.grid.w);
+        if (!item.sound.empty()) { sound(static_cast<std::size_t>(frame)); }
     }
     for (int row = 0; row < item.slices.rows; ++row) {
         if (row != 0) { out += '\n'; }
@@ -1817,8 +1893,7 @@ RenderedChat expand_placeholders(RenderedChat rendered, const std::vector<Vision
         // MiniCPM-o's template writes a text in the run's place rather than one of its tokens.
         const std::string_view needle = options.minicpm
                                             ? minicpm_placeholder(item.modality)
-                                        : item.modality == Modality::Image ? pads.image
-                                                                           : pads.video;
+                                            : pads[item.modality];
         const std::string_view written =
             placeholder.bytes.end > source.size() || placeholder.bytes.begin > placeholder.bytes.end
                 ? std::string_view{}
@@ -1891,7 +1966,25 @@ RenderedChat expand_placeholders(RenderedChat rendered, const std::vector<Vision
     return rendered;
 }
 
+// The values of an item's payload: its patches, then its mel frames.
+std::size_t item_values(const VisionItem& item, const ProcessorOptions& options) {
+    std::uint64_t patches = 0;
+    if (item.modality != Modality::Audio) {
+        patches = std::uint64_t(item.grid.t) * std::uint64_t(item.grid.h) * std::uint64_t(item.grid.w) +
+                  std::uint64_t(item.slices.count()) * std::uint64_t(item.slices.h) *
+                      std::uint64_t(item.slices.w);
+    }
+    std::uint64_t values = patches * prepared_patch_features(options);
+    if (!item.sound.empty()) { values += item.sound.frames() * options.audio->mel_bins; }
+    return values;
+}
+
 void add_budget(PreprocessStats& stats, const VisionItem& item, const ProcessorOptions& options) {
+    stats.patch_bytes += item_values(item, options) * sizeof(std::uint16_t);
+    stats.raw_patches += item.sound.frames();
+    stats.vision_tokens += item.sound.tokens();
+    stats.audio_tokens += item.sound.tokens();
+    if (item.modality == Modality::Audio) { return; }
     const std::uint64_t spatial =
         checked_mul(static_cast<std::uint64_t>(item.grid.h), item.grid.w, "vision spatial grid");
     const std::uint64_t slice = std::uint64_t(item.slices.h) * std::uint64_t(item.slices.w);
@@ -1955,9 +2048,16 @@ std::size_t request_patch_bytes(std::span<ChatPart* const> parts, const Processo
             minicpm_cell(k) * std::uint64_t(k.patch_features) * sizeof(std::uint16_t);
         std::uint64_t total = 0;
         for (const ChatPart* part : parts) {
-            total += cell_bytes * (part->kind == ChatPartKind::Image
-                                       ? std::uint64_t(k.max_tokens)
-                                       : std::uint64_t(k.frame_tokens) * std::uint64_t(k.frames));
+            if (part->kind == ChatPartKind::Image) {
+                total += cell_bytes * k.max_tokens;
+            } else if (part->kind == ChatPartKind::Video) {
+                total += cell_bytes * k.frame_tokens * std::uint64_t(k.frames);
+            }
+            // A sound takes at most the prompt's positions, whatever the length of its file.
+            if (part->kind == ChatPartKind::Audio || part->sound) {
+                total += options.max_vision_tokens * 2U * options.audio->pool *
+                         options.audio->mel_bins * sizeof(std::uint16_t);
+            }
             if (total >= options.max_patch_bytes) { return options.max_patch_bytes; }
         }
         return total;
@@ -2022,9 +2122,7 @@ void enforce_media_resource_limits(const PreprocessStats& stats, const Processor
         throw ProcessorError(ProcessorErrorKind::ContextLengthExceeded,
                              "the prompt's media take more Vision tokens than its context holds");
     }
-    const std::uint64_t bytes = checked_mul(stats.raw_patches, prepared_patch_features(options) *
-                                                                   sizeof(std::uint16_t),
-                                            "prepared media bytes");
+    const std::uint64_t bytes = stats.patch_bytes;
     if (bytes > options.max_patch_bytes) {
         throw ProcessorError(
             ProcessorErrorKind::BudgetExceeded,
@@ -2178,6 +2276,17 @@ void assign_canvas(ProcessedInput& output, std::span<const EncodedChat::MediaTok
             throw std::logic_error("encoded media token run references no Vision item");
         }
         VisionItem& item = output.vision_items[run.item_index];
+        std::fill_n(output.token_types.begin() + static_cast<std::ptrdiff_t>(run.tokens.begin),
+                    run.tokens.count, static_cast<std::uint8_t>(run.modality));
+        if (run.modality == Modality::Audio) {
+            if (run.frame_index != item.sound_spans.size() ||
+                run.frame_index >= item.sound.runs.size() ||
+                run.tokens.count != item.sound.runs[run.frame_index]) {
+                throw std::logic_error("encoded media token run does not match its sound");
+            }
+            item.sound_spans.push_back(run.tokens);
+            continue;
+        }
         const bool slice = run.frame_index >= static_cast<std::size_t>(item.grid.t);
         const int h      = (slice ? item.slices.h : item.grid.h) / k.cell;
         const int w      = (slice ? item.slices.w : item.grid.w) / k.cell;
@@ -2186,13 +2295,15 @@ void assign_canvas(ProcessedInput& output, std::span<const EncodedChat::MediaTok
             throw std::logic_error("encoded media token run does not match its picture's tiles");
         }
         item.token_spans.push_back(run.tokens);
-        std::fill_n(output.token_types.begin() + static_cast<std::ptrdiff_t>(run.tokens.begin),
-                    run.tokens.count, static_cast<std::uint8_t>(run.modality));
         tiles.push_back({run.tokens.begin, h, w, slice});
     }
     for (const VisionItem& item : output.vision_items) {
-        if (item.token_spans.size() !=
-            static_cast<std::size_t>(item.grid.t) + static_cast<std::size_t>(item.slices.count())) {
+        const std::size_t pictures =
+            item.modality == Modality::Audio
+                ? 0
+                : static_cast<std::size_t>(item.grid.t) +
+                      static_cast<std::size_t>(item.slices.count());
+        if (item.token_spans.size() != pictures || item.sound_spans.size() != item.sound.runs.size()) {
             throw std::invalid_argument("media grid count does not match placeholder runs");
         }
     }
@@ -2617,8 +2728,7 @@ EncodedChat encode_rendered_chat(const Tokenizer& tokenizer, const RenderedChat&
         }
         const std::size_t token_begin = *begin.exact_frontier;
         const std::size_t token_end   = *end.exact_frontier;
-        const int expected_token =
-            media_token_id(tokenizer, run.modality == Modality::Image ? pads.image : pads.video);
+        const int expected_token = media_token_id(tokenizer, pads[run.modality]);
         if (!std::all_of(encoded.input_ids.begin() + static_cast<std::ptrdiff_t>(token_begin),
                          encoded.input_ids.begin() + static_cast<std::ptrdiff_t>(token_end),
                          [expected_token](int token) { return token == expected_token; })) {
@@ -2734,6 +2844,7 @@ std::size_t Processor::count_tokens(std::vector<ChatMessage> messages,
     const std::vector<ChatPart*> parts = media_parts(messages);
     refuse_image_only_video(parts, options_);
     (void)validate_media_inputs(parts, options_);
+    mark_soundtracks(parts, options_);
     RenderedChat rendered = chat_template_.render(messages, std::move(render_options), control);
     MediaPreparationPermit request_permit =
         media_cache_->acquire_request(control, request_patch_bytes(parts, options_));
@@ -2753,7 +2864,9 @@ std::size_t Processor::count_tokens(std::vector<ChatMessage> messages,
             check_preparation_control(control);
             const ProcessorOptions options = part_options(*part, options_);
             enforce_image_resize_policy(*part, options, policy);
-            VisionItem item = options.minicpm      ? inspect_minicpm_item(*part, options, policy)
+            VisionItem item = part->kind == ChatPartKind::Audio
+                                  ? sound_item(read_sound(*part, {}, options, policy).layout)
+                              : options.minicpm    ? inspect_minicpm_item(*part, options, policy)
                               : options.muse       ? inspect_muse_item(*part, options, policy)
                               : options.image_grid ? inspect_grid_item(*part, options, policy)
                               : options.deepseek   ? inspect_deepseek_item(*part, options, policy)
@@ -2799,6 +2912,7 @@ ProcessedInput Processor::process(std::vector<ChatMessage> messages,
     const std::vector<ChatPart*> parts = media_parts(messages);
     refuse_image_only_video(parts, options_);
     const std::size_t media_bytes      = validate_media_inputs(parts, options_);
+    mark_soundtracks(parts, options_);
     RenderedChat rendered = chat_template_.render(messages, std::move(render_options), control);
     const std::size_t encode_limit =
         maximum_prompt_tokens == std::numeric_limits<std::size_t>::max()
@@ -2872,14 +2986,19 @@ ProcessedInput Processor::process(std::vector<ChatMessage> messages,
             const ChatPartKind kind = part->kind;
             const MediaCacheKey key{
                 .digest   = digest,
-                .modality = kind == ChatPartKind::Image ? Modality::Image : Modality::Video,
+                .modality = kind == ChatPartKind::Image   ? Modality::Image
+                            : kind == ChatPartKind::Audio ? Modality::Audio
+                                                          : Modality::Video,
             };
             PendingMedia pending = media_cache_->begin_prepare(
                 key, worker_control,
                 [this, part, kind, digest, options = part_options(*part, options_), &policy,
                  &request_budget, &worker_control]() {
                     Prepared built;
-                    if (options.minicpm) {
+                    if (kind == ChatPartKind::Audio) {
+                        built = prepare_sound(*part, options, policy, *media_cache_, request_budget,
+                                              worker_control);
+                    } else if (options.minicpm) {
                         built = kind == ChatPartKind::Image
                                     ? prepare_minicpm_image(*part, options, policy, *media_cache_,
                                                             request_budget, worker_control)
@@ -2937,7 +3056,6 @@ ProcessedInput Processor::process(std::vector<ChatMessage> messages,
     }
     MediaCacheRequestStats cache_stats;
     std::size_t patch_cursor           = 0;
-    const std::size_t patch_features = prepared_patch_features(options_);
     for (PendingMedia& pending : pending_items) {
         PreparedMedia media;
         try {
@@ -2955,15 +3073,18 @@ ProcessedInput Processor::process(std::vector<ChatMessage> messages,
             continue;
         }
         if (preparation_error) { continue; }
-        if (!media.payload || media.payload->patch_elements % patch_features != 0) {
+        if (!media.payload ||
+            media.payload->patch_elements != item_values(media.item, options_)) {
             preparation_error = std::make_exception_ptr(
-                std::logic_error("preprocessed patch buffer is not row aligned"));
+                std::logic_error("a preprocessed payload does not hold its item"));
             stop_preparation.store(true, std::memory_order_relaxed);
             continue;
         }
         VisionItem item  = media.item;
+        PreprocessStats own;
+        add_budget(own, item, options_);
         item.patch_begin = patch_cursor;
-        item.patch_count = media.payload->patch_elements / patch_features;
+        item.patch_count = own.raw_patches;
         patch_cursor += item.patch_count;
         try {
             PreprocessStats item_stats;
@@ -2976,7 +3097,6 @@ ProcessedInput Processor::process(std::vector<ChatMessage> messages,
             stop_preparation.store(true, std::memory_order_relaxed);
             continue;
         }
-        stats.patch_bytes += media.payload->patch_elements * sizeof(std::uint16_t);
         items.push_back(std::move(item));
         output.media_payloads.push_back(std::move(media.payload));
     }

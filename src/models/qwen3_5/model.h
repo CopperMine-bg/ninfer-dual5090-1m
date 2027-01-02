@@ -17,6 +17,10 @@
 #include <string>
 #include <vector>
 
+namespace ninfer::models::whisper {
+struct CpuWeights;
+}
+
 namespace ninfer::models::qwen3_5 {
 
 struct CpuVisionWeights;
@@ -83,11 +87,14 @@ public:
         return backing_.stats();
     }
 
-    // Overlay Vision residency only: the pinned tower groups, the pinned block that holds them and
+    // Overlay Vision residency only: the towers' pinned groups, the pinned block that holds them and
     // the eviction pool behind the weight arena. The pool is shared mutable device state; its
     // single window is arbitrated by the one Program that executes this Model.
     [[nodiscard]] const std::optional<VisionOverlayLayout>& vision_overlay() const noexcept {
-        return vision_overlay_;
+        return vision_host_.overlay;
+    }
+    [[nodiscard]] const std::optional<VisionOverlayLayout>& audio_overlay() const noexcept {
+        return audio_host_.overlay;
     }
 
     [[nodiscard]] std::span<const std::byte> pinned_weights() const noexcept {
@@ -138,12 +145,22 @@ public:
         return stats;
     }
 
-    // CPU Vision residency only: the tower decoded to host FP32, shared with every encode session.
+    // CPU residency only: the towers decoded to host FP32, shared with every encode session.
     [[nodiscard]] const std::shared_ptr<const CpuVisionWeights>& cpu_vision() const noexcept {
-        return cpu_vision_;
+        return vision_host_.cpu;
+    }
+    [[nodiscard]] const std::shared_ptr<const whisper::CpuWeights>& cpu_audio() const noexcept {
+        return audio_host_.cpu;
     }
 
 private:
+    // A tower that is not resident: the groups of its pinned weights, or its weights on the host.
+    template <class Weights>
+    struct HostTower {
+        std::optional<VisionOverlayLayout> overlay;
+        std::shared_ptr<const Weights> cpu;
+    };
+
     friend std::unique_ptr<Model> materialize_model(LoadPlan&&, DeviceContext&,
                                                     const StartupObserver*,
                                                     const DiagnosticObserver*,
@@ -151,8 +168,7 @@ private:
     Model(Config config, LoadOptions options, ModelWeights weights, std::vector<BoundWeight> bound,
           AuxiliaryReplicas replicas, FrontendResources resources, InstanceInfo info,
           artifact::MaterializedArtifact backing,
-          std::optional<VisionOverlayLayout> vision_overlay,
-          std::shared_ptr<const CpuVisionWeights> cpu_vision,
+          HostTower<CpuVisionWeights> vision_host, HostTower<whisper::CpuWeights> audio_host,
           NativeExpertSources experts);
 
     // Destroy all borrowers before backing. The caller keeps DeviceContext alive through cleanup.
@@ -164,8 +180,8 @@ private:
     AuxiliaryReplicas replicas_;
     FrontendResources resources_;
     InstanceInfo info_;
-    std::optional<VisionOverlayLayout> vision_overlay_;
-    std::shared_ptr<const CpuVisionWeights> cpu_vision_;
+    HostTower<CpuVisionWeights> vision_host_;
+    HostTower<whisper::CpuWeights> audio_host_;
     NativeExpertSources experts_;
     std::unique_ptr<dspine::Model> dspine_;
 };

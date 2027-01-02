@@ -841,14 +841,11 @@ std::size_t prepare_vision_overlay(const execution::Parameters& parameters, Devi
         throw std::invalid_argument("loaded components do not match the requested execution options");
     }
     EvictableWeightPool* const pool = parameters.model.weight_pool();
-    const auto& layout              = parameters.model.vision_overlay();
-    if (pool == nullptr || !layout || !parameters.vision) {
-        throw std::logic_error("overlay Vision model has no pinned tower or weight pool");
-    }
+    if (pool == nullptr) { throw std::logic_error("an overlay tower has no weight pool"); }
     const detail::VisionWorkspacePlan window_plan = execution::plan_vision_window_workspace(
-        parameters, detail::vision_item_token_bound(*parameters.model.config().vision,
-                                                    options.max_context, features));
-    const std::size_t window = execution::vision_window_bytes(*layout, window_plan);
+        parameters, detail::media_item_token_bound(parameters.model.config(), options.max_context,
+                                                   features));
+    const std::size_t window = execution::vision_window_bytes(parameters, window_plan);
     constexpr std::size_t chunk = EvictableWeightPool::kChunkBytes;
     const std::size_t aligned   = (window + chunk - 1) / chunk * chunk;
     if (aligned > pool->evictable_tail_bytes()) {

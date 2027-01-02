@@ -499,6 +499,78 @@ void VisionContext::encode(const VisionItemView& item, Tensor& output, DeviceSpa
     }
 }
 
+VisionWorkspacePlan plan_audio_workspace(const whisper::Config& config,
+                                         const whisper::Parameters& parameters,
+                                         std::uint32_t mel_frames,
+                                         std::size_t general_capacity_bytes) {
+    VisionWorkspacePlan out;
+    out.output_hidden          = dimension(config.output_hidden);
+    out.max_merged_tokens      = config.tokens(mel_frames);
+    out.general_capacity_bytes = general_capacity_bytes;
+    out.handoff_offset_bytes =
+        align_up(std::max(general_capacity_bytes,
+                          whisper::Encoder::output_floor_bytes(config, mel_frames)),
+                 kWorkspaceAlignment, "audio handoff offset");
+    out.handoff_capacity_bytes = output_handoff_bytes(out.output_hidden, out.max_merged_tokens);
+    out.encode_peak_bytes = whisper::Encoder::workspace_bytes(config, parameters, mel_frames);
+    out.capacity_bytes    = std::max(
+        out.encode_peak_bytes, checked_add(out.handoff_offset_bytes, out.handoff_capacity_bytes,
+                                              "audio workspace capacity"));
+    return out;
+}
+
+VisionWorkspacePlan plan_media_workspace(const Parameters& parameters,
+                                         std::uint32_t max_merged_tokens,
+                                         std::size_t general_capacity_bytes) {
+    const auto& config = parameters.model.config();
+    if (!config.audio) {
+        return VisionContext::plan_workspace(config.vision.value(), parameters.vision.value(),
+                                             max_merged_tokens, general_capacity_bytes);
+    }
+    VisionWorkspacePlan out =
+        plan_audio_workspace(*config.audio, parameters.audio.value(), config.audio->window_frames(),
+                             general_capacity_bytes);
+    if (!config.vision) { return out; }
+    // Both handoffs start where the later one may.
+    const VisionWorkspacePlan pictures =
+        VisionContext::plan_workspace(*config.vision, parameters.vision.value(), max_merged_tokens,
+                                      std::max(general_capacity_bytes, out.handoff_offset_bytes));
+    out.max_merged_tokens      = std::max(out.max_merged_tokens, pictures.max_merged_tokens);
+    out.handoff_offset_bytes   = pictures.handoff_offset_bytes;
+    out.handoff_capacity_bytes = std::max(out.handoff_capacity_bytes, pictures.handoff_capacity_bytes);
+    out.encode_peak_bytes      = std::max(out.encode_peak_bytes, pictures.encode_peak_bytes);
+    out.capacity_bytes         = std::max(
+        out.encode_peak_bytes, checked_add(out.handoff_offset_bytes, out.handoff_capacity_bytes,
+                                                   "media workspace capacity"));
+    return out;
+}
+
+void encode_audio(const whisper::Config& config, const whisper::Parameters& parameters,
+                  std::span<const std::uint16_t> mel, Tensor& output, DeviceSpan backing,
+                  const VisionWorkspacePlan& plan, cudaStream_t stream,
+                  VisionWeightStream* weight_stream) {
+    class Arrival final : public whisper::WeightArrival {
+    public:
+        explicit Arrival(VisionWeightStream& weights) : weights_(weights) {}
+        void stem(cudaStream_t stream) override { weights_.prelude_ready(stream); }
+        void layer(std::uint32_t index, cudaStream_t stream) override {
+            weights_.arrive(index, stream);
+        }
+        void head(cudaStream_t stream) override { weights_.merger_ready(stream); }
+
+    private:
+        VisionWeightStream& weights_;
+    };
+    const auto frames = static_cast<std::uint32_t>(mel.size() / config.mel_bins);
+    if (plan.handoff_offset_bytes < whisper::Encoder::output_floor_bytes(config, frames)) {
+        throw std::logic_error("the audio handoff overlaps what its encode still reads");
+    }
+    const whisper::Encoder encoder(config, parameters);
+    std::optional<Arrival> arrival;
+    if (weight_stream != nullptr) { arrival.emplace(*weight_stream); }
+    encoder.encode(mel, output, backing, stream, arrival ? &*arrival : nullptr);
+}
+
 VisionWorkspacePlan plan_cpu_vision_workspace(std::int32_t output_hidden,
                                               std::uint32_t max_merged_tokens) {
     if (output_hidden <= 0 || max_merged_tokens == 0) {
@@ -518,7 +590,7 @@ VisionPrefillSession::VisionPrefillSession(
     : device_(device), parameters_(parameters), workspace_(workspace),
       workspace_plan_(workspace_plan), prompt_(prompt), plan_(plan),
       handoff_peak_bytes_(handoff_peak_bytes) {
-    context_.emplace(device, parameters);
+    if (parameters.vision) { context_.emplace(device, parameters); }
     if (workspace_.data == nullptr || workspace_.bytes < workspace_plan_.capacity_bytes) {
         throw std::invalid_argument("Vision prefill workspace plan is invalid");
     }
@@ -537,8 +609,7 @@ VisionPrefillSession::VisionPrefillSession(
       bridge_staging_(bridge_staging) {
     overlay_ = std::make_unique<VisionOverlaySession>(device, broker, parameters, window_plan,
                                                       std::move(result));
-    const std::size_t column_bytes =
-        static_cast<std::size_t>(parameters.vision.value().merger_fc2.weight.n) * 2;
+    const std::size_t column_bytes = static_cast<std::size_t>(window_plan.output_hidden) * 2;
     if (bridge_staging_.data == nullptr || bridge_staging_.bytes < column_bytes) {
         throw std::invalid_argument("Vision overlay bridge staging is too small");
     }
@@ -553,7 +624,8 @@ VisionPrefillSession::VisionPrefillSession(
     : device_(device), parameters_(parameters), workspace_{}, workspace_plan_(cpu_plan),
       prompt_(prompt), plan_(plan), handoff_peak_bytes_(handoff_peak_bytes),
       bridge_staging_(bridge_staging) {
-    cpu_ = std::make_unique<CpuVisionSession>(parameters.model.cpu_vision());
+    cpu_ = std::make_unique<CpuVisionSession>(parameters.model.cpu_vision(),
+                                              parameters.model.cpu_audio());
     const std::size_t column_bytes = static_cast<std::size_t>(cpu_plan.output_hidden) * 2;
     if (bridge_staging_.data == nullptr || bridge_staging_.bytes < column_bytes) {
         throw std::invalid_argument("CPU Vision bridge staging is too small");
@@ -594,20 +666,21 @@ void VisionPrefillSession::validate_plan() const {
             source.modality != control.modality || source.grid.temporal != control.grid.temporal ||
             source.grid.height != control.grid.height || source.grid.width != control.grid.width ||
             source.patch_begin != control.patch_begin ||
-            source.patch_count != control.patch_count) {
+            source.patch_count != control.patch_count || source.row_begin != control.row_begin ||
+            control.row_begin + control.merged_count > control.encoded_count) {
             throw std::invalid_argument("Vision suffix plan does not describe the prepared item");
         }
-        if (control.merged_count > plan_.max_merged_count) {
+        if (control.encoded_count > plan_.max_merged_count) {
             throw std::invalid_argument("Vision suffix item exceeds its request workspace extent");
         }
         const std::size_t output_bytes =
-            checked_mul(checked_mul(control.merged_count,
+            checked_mul(checked_mul(control.encoded_count,
                                     static_cast<std::size_t>(workspace_plan_.output_hidden),
                                     "item handoff elements"),
                         2, "item handoff bytes");
         const std::size_t patch_elements = checked_mul(
             control.patch_count,
-            static_cast<std::size_t>(parameters_.model.config().vision.value().patch_width()),
+            static_cast<std::size_t>(item_features(parameters_.model.config(), control.modality)),
             "item patch elements");
         const auto& payload = prompt_.media_payloads[use.prepared_item_index];
         if (output_bytes > workspace_plan_.handoff_capacity_bytes || !payload ||
@@ -620,7 +693,7 @@ void VisionPrefillSession::validate_plan() const {
     if (plan_.max_merged_count != 0 &&
         std::none_of(plan_.control->items.begin(), plan_.control->items.end(),
                      [&](const qwen3_5::VisionItemControl& item) {
-                         return item.merged_count == plan_.max_merged_count;
+                         return item.encoded_count == plan_.max_merged_count;
                      })) {
         throw std::invalid_argument("Vision request workspace extent has no matching suffix item");
     }
@@ -650,9 +723,13 @@ VisionChunk VisionPrefillSession::prepare_chunk(std::uint32_t begin, std::uint32
         if (!active_item_ || *active_item_ != active->prepared_item_index) {
             const bool submitted =
                 submitted_item_ && *submitted_item_ == active->prepared_item_index;
-            active_lease_ =
-                submitted ? std::exchange(submitted_lease_, {}) : kept_embeddings(*active);
-            if (active_lease_) {
+            const bool held = !submitted && holds(control);
+            active_lease_   = submitted ? std::exchange(submitted_lease_, {})
+                              : held    ? runtime::VisionEmbeddingLease{}
+                                        : kept_embeddings(*active);
+            if (held) {
+                host_result_ = held_rows_;
+            } else if (active_lease_) {
                 host_result_ = std::as_bytes(active_lease_.span());
             } else {
                 const auto& payload = prompt_.media_payloads[active->prepared_item_index];
@@ -664,6 +741,8 @@ VisionChunk VisionPrefillSession::prepare_chunk(std::uint32_t begin, std::uint32
                                           : cpu_->encode_item(payload, control);
                 keep_embeddings(*active, host_result_);
             }
+            if (!held) { hold(control, host_result_); }
+            host_result_ = own_rows(control, host_result_);
             if (submitted) { submitted_item_.reset(); }
             active_use_end_ = active->end;
             // The following item encodes on CPU threads while this one's chunks prefill.
@@ -673,34 +752,61 @@ VisionChunk VisionPrefillSession::prepare_chunk(std::uint32_t begin, std::uint32
         }
         return VisionChunk{static_cast<std::int32_t>(end - begin), &control, {}, host_result_};
     }
-    Tensor output = VisionContext::bind_output(workspace_, workspace_plan_, control.merged_count);
+    Tensor encoded = VisionContext::bind_output(workspace_, workspace_plan_, control.encoded_count);
+    const Tensor output = encoded.slice(1, static_cast<std::int32_t>(control.row_begin),
+                                        static_cast<std::int32_t>(control.merged_count));
 
     if (!active_item_ || *active_item_ != active->prepared_item_index) {
-        if (const runtime::VisionEmbeddingLease kept = kept_embeddings(*active)) {
-            CUDA_CHECK(cudaMemcpyAsync(output.data, kept.data.get(), output.bytes(),
+        const auto upload = [&](std::span<const std::byte> rows) {
+            CUDA_CHECK(cudaMemcpyAsync(output.data, own_rows(control, rows).data(), output.bytes(),
                                        cudaMemcpyHostToDevice, device_.stream));
+        };
+        if (holds(control)) {
+            upload(held_rows_);
+        } else if (const runtime::VisionEmbeddingLease kept = kept_embeddings(*active)) {
+            hold(control, std::as_bytes(kept.span()));
+            upload(std::as_bytes(kept.span()));
         } else {
             const auto& payload = prompt_.media_payloads[active->prepared_item_index];
             timers_.emplace_back(device_);
             timers_.back().start();
-            context_->encode(VisionItemView{payload->span(), &control}, output, workspace_,
-                             workspace_plan_);
+            encode_resident(*payload, control, encoded);
             timers_.back().record_stop();
-            if (embeddings_.cache != nullptr) {
-                embeddings_.cache->capture(
-                    embedding_key(*active), [&](std::span<std::uint16_t> host) {
-                        CUDA_CHECK(cudaMemcpyAsync(host.data(), output.data, host.size_bytes(),
-                                                   cudaMemcpyDeviceToHost, device_.stream));
-                        CUDA_CHECK(ninfer::wait_for_stream(device_.stream));
-                    });
+            const auto download = [&](std::span<std::byte> host) {
+                CUDA_CHECK(cudaMemcpyAsync(host.data(), encoded.data, host.size_bytes(),
+                                           cudaMemcpyDeviceToHost, device_.stream));
+                CUDA_CHECK(ninfer::wait_for_stream(device_.stream));
+            };
+            if (control.encoded_count != control.merged_count) {
+                std::vector<std::byte> rows(encoded.bytes());
+                download(rows);
+                hold(control, rows);
+                keep_embeddings(*active, rows);
+            } else if (embeddings_.cache != nullptr) {
+                embeddings_.cache->capture(embedding_key(*active),
+                                           [&](std::span<std::uint16_t> host) {
+                                               download(std::as_writable_bytes(host));
+                                           });
             }
         }
         active_item_          = active->prepared_item_index;
-        active_handoff_bytes_ = output.bytes();
+        active_handoff_bytes_ = encoded.bytes();
         handoff_peak_bytes_   = std::max(handoff_peak_bytes_, active_handoff_bytes_);
         encoded_payloads_pending_release_.push_back(active->prepared_item_index);
     }
     return VisionChunk{static_cast<std::int32_t>(end - begin), &control, output, {}};
+}
+
+void VisionPrefillSession::encode_resident(const PreparedMediaPayload& payload,
+                                           const qwen3_5::VisionItemControl& control,
+                                           Tensor& output) {
+    if (control.modality == PromptModality::Audio) {
+        encode_audio(parameters_.model.config().audio.value(), parameters_.audio.value(),
+                     payload.span(), output, workspace_, workspace_plan_, device_.stream);
+        return;
+    }
+    context_.value().encode(VisionItemView{payload.span(), &control}, output, workspace_,
+                            workspace_plan_);
 }
 
 bool VisionPrefillSession::touches_item(std::uint32_t begin,
@@ -742,7 +848,8 @@ void VisionPrefillSession::submit_next_item() {
         return;
     }
     const VisionUseSpan& use = plan_.uses[next_use_];
-    submitted_lease_         = kept_embeddings(use);
+    if (holds(plan_.control->items[use.control_index])) { return; }
+    submitted_lease_ = kept_embeddings(use);
     if (submitted_lease_) {
         submitted_item_ = use.prepared_item_index;
         return;
@@ -758,7 +865,10 @@ void VisionPrefillSession::submit_cpu_item(std::size_t use_index) {
     if (cpu_->pending() || submitted_item_ || use_index >= plan_.uses.size()) { return; }
     const VisionUseSpan& use = plan_.uses[use_index];
     const auto& payload      = prompt_.media_payloads[use.prepared_item_index];
-    if (!payload || (active_item_ && *active_item_ == use.prepared_item_index)) { return; }
+    if (!payload || (active_item_ && *active_item_ == use.prepared_item_index) ||
+        holds(plan_.control->items[use.control_index])) {
+        return;
+    }
     submitted_lease_ = kept_embeddings(use);
     if (!submitted_lease_) { cpu_->submit_item(payload, plan_.control->items[use.control_index]); }
     submitted_item_ = use.prepared_item_index;
@@ -768,7 +878,7 @@ runtime::VisionEmbeddingKey VisionPrefillSession::embedding_key(const VisionUseS
     const auto& payload = prompt_.media_payloads[use.prepared_item_index];
     if (!payload) { return {}; }
     return embeddings_.key(prompt_.vision_items[use.prepared_item_index], *payload, 0,
-                           plan_.control->items[use.control_index].merged_count,
+                           plan_.control->items[use.control_index].encoded_count,
                            static_cast<std::uint64_t>(workspace_plan_.output_hidden));
 }
 
@@ -787,6 +897,30 @@ void VisionPrefillSession::keep_embeddings(const VisionUseSpan& use,
         }
         std::memcpy(host.data(), encoded.data(), host.size_bytes());
     });
+}
+
+bool VisionPrefillSession::holds(const qwen3_5::VisionItemControl& control) const noexcept {
+    return held_patches_ && *held_patches_ == control.patch_begin;
+}
+
+void VisionPrefillSession::hold(const qwen3_5::VisionItemControl& control,
+                                std::span<const std::byte> encoded) {
+    if (control.encoded_count == control.merged_count) { return; }
+    const std::size_t bytes =
+        control.encoded_count * static_cast<std::size_t>(workspace_plan_.output_hidden) * 2;
+    if (encoded.size() < bytes) {
+        throw std::logic_error("an encode gave fewer rows than its items take");
+    }
+    held_rows_.assign(encoded.begin(), encoded.begin() + static_cast<std::ptrdiff_t>(bytes));
+    held_patches_ = control.patch_begin;
+}
+
+std::span<const std::byte>
+VisionPrefillSession::own_rows(const qwen3_5::VisionItemControl& control,
+                               std::span<const std::byte> encoded) const {
+    if (control.encoded_count == control.merged_count) { return encoded; }
+    const std::size_t row = static_cast<std::size_t>(workspace_plan_.output_hidden) * 2;
+    return encoded.subspan(control.row_begin * row, control.merged_count * row);
 }
 
 bool VisionPrefillSession::vision_pending() const {

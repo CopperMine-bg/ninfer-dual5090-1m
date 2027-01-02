@@ -2,6 +2,7 @@
 
 #include "models/qwen3_5/frontend/chat_template.h"
 #include "models/qwen3_5/frontend/minicpm_media.h"
+#include "models/qwen3_5/frontend/sound_media.h"
 #include "models/qwen3_5/frontend/tokenizer.h"
 
 #include "models/qwen3_5/frontend/prepared_prompt.h"
@@ -56,18 +57,23 @@ struct VisionItem {
     // The slices of a MiniCPM-o picture, whose thumbnail `grid` is: their patches follow its own,
     // and their token spans follow its span.
     SliceGrid slices;
+    // A sound, whose mel frames `grid` counts, or the one behind a video's frames. The mel frames
+    // follow the patches in the payload.
+    SoundLayout sound;
     std::size_t patch_begin = 0;
     std::size_t patch_count = 0;
     std::array<std::uint8_t, 32> content_digest{};
     std::vector<double> timestamps;
     std::vector<TokenSpan> token_spans;
+    std::vector<TokenSpan> sound_spans; // One a run of the sound
 };
 
 struct PreprocessStats {
     std::size_t media_items              = 0;
     std::size_t media_bytes              = 0;
     std::uint64_t raw_patches            = 0;
-    std::uint64_t vision_tokens          = 0;
+    std::uint64_t vision_tokens          = 0; // of every tower, the sounds' included
+    std::uint64_t audio_tokens           = 0;
     std::uint64_t attention_pairs        = 0;
     std::size_t prompt_tokens            = 0;
     std::size_t patch_bytes              = 0;
@@ -244,6 +250,8 @@ struct ProcessorOptions {
     std::optional<ImageGridOptions> image_grid;
     // Present for MiniCPM-o 5.5, likewise.
     std::optional<MiniCpmMediaOptions> minicpm;
+    // Present where the model reads sound: its tower.
+    std::optional<whisper::Config> audio;
     // Nonzero: an image of fewer merged tokens is enlarged, aspect kept, to about this many within
     // its bounds (--vision-min-merged). Low-detail images and videos keep the release's size, and
     // Gemma 4 has its budgets instead (GemmaMediaOptions::image_tokens).
@@ -322,6 +330,11 @@ struct EncodedChat {
 struct MediaPads {
     std::string_view image;
     std::string_view video;
+    std::string_view audio = {};
+
+    [[nodiscard]] std::string_view operator[](Modality modality) const noexcept {
+        return modality == Modality::Image ? image : modality == Modality::Video ? video : audio;
+    }
 };
 inline constexpr MediaPads kQwenMediaPads{"<|image_pad|>", "<|video_pad|>"};
 inline constexpr MediaPads kGemmaMediaPads{"<|image|>", "<|video|>"};
@@ -334,7 +347,7 @@ inline constexpr MediaPads kInklingMediaPads{"<|unused_200054|>", "<|unused_2000
 inline constexpr MediaPads kHyMediaPads{"<｜hy_image▁pad:opensource｜>",
                                         "<｜hy_image▁pad:opensource｜>"};
 inline constexpr MediaPads kMuseMediaPads{"<|patch|>", "<|video|>"};
-inline constexpr MediaPads kMiniCpmMediaPads{"<unk>", "<unk>"};
+inline constexpr MediaPads kMiniCpmMediaPads{"<unk>", "<unk>", "<unk>"};
 
 EncodedChat
 encode_rendered_chat(const Tokenizer& tokenizer, const RenderedChat& rendered,

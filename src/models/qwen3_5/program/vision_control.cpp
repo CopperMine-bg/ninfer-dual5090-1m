@@ -31,29 +31,46 @@ std::size_t checked_mul(std::size_t left, std::size_t right, const char* label) 
 
 } // namespace
 
-VisionControlPlan plan_vision_control(const PreparedPromptData& prompt,
-                                      const VisionConfig& config) {
-    const auto merge         = checked_i32(config.patches_per_side(), "merge size");
-    const auto position_side = checked_i32(config.position_grid_side, "position grid side");
-    if (merge <= 0 || position_side <= 0) {
-        throw std::invalid_argument("Vision control geometry must be positive");
+std::uint64_t item_features(const Config& config, PromptModality modality) {
+    if (modality == PromptModality::Audio) {
+        if (!config.audio) { throw std::invalid_argument("audio is disabled for this Engine"); }
+        return config.audio->mel_bins;
     }
+    if (!config.vision) { throw std::invalid_argument("Vision is disabled for this Engine"); }
+    return config.vision->patch_width();
+}
+
+VisionControlPlan plan_vision_control(const PreparedPromptData& prompt, const VisionConfig* vision,
+                                      const whisper::Config* audio) {
     if (prompt.token_ids.size() != prompt.token_types.size()) {
         throw std::invalid_argument("vision control token types must cover the prompt");
     }
-    VisionControlPlan plan{
-        .token_side         = merge,
-        .square_side        = merge / (config.window_merger ? 2 : 1),
-        .position_grid_side = position_side,
-        .positions          = config.positions};
+    VisionControlPlan plan;
+    if (vision != nullptr) {
+        plan.token_side         = checked_i32(vision->patches_per_side(), "merge size");
+        plan.square_side        = plan.token_side / (vision->window_merger ? 2 : 1);
+        plan.position_grid_side = checked_i32(vision->position_grid_side, "position grid side");
+        plan.positions          = vision->positions;
+        if (plan.token_side <= 0 || plan.position_grid_side <= 0) {
+            throw std::invalid_argument("Vision control geometry must be positive");
+        }
+    }
     plan.items.reserve(prompt.vision_items.size());
     std::size_t patch_cursor    = 0;
     std::size_t token_cursor    = 0;
     std::size_t next_span_begin = 0;
+    // The window of sound whose rows the items take, and how many they took.
+    const VisionItem* window = nullptr;
+    std::size_t window_rows  = 0;
     for (const VisionItem& item : prompt.vision_items) {
         const std::int32_t t = item.grid.temporal;
         const std::int32_t h = item.grid.height;
         const std::int32_t w = item.grid.width;
+        const bool sound     = item.modality == PromptModality::Audio;
+        const auto merge     = sound ? 1 : plan.token_side;
+        if (sound ? audio == nullptr : vision == nullptr) {
+            throw std::invalid_argument("the prompt holds media whose tower is not loaded");
+        }
         if (t <= 0 || h <= 0 || w <= 0 || h % merge != 0 || w % merge != 0) {
             throw std::invalid_argument(
                 "vision control grid must be positive and merge-aligned: " + std::to_string(t) +
@@ -63,7 +80,13 @@ VisionControlPlan plan_vision_control(const PreparedPromptData& prompt,
             checked_mul(checked_mul(static_cast<std::size_t>(t), static_cast<std::size_t>(h),
                                     "temporal/spatial patch product"),
                         static_cast<std::size_t>(w), "patch product");
-        if (item.patch_begin != patch_cursor || item.patch_count != item_patches) {
+        const bool continues = item.row_begin != 0;
+        if (continues && (!sound || window == nullptr || item.row_begin != window_rows ||
+                          item.grid.width != window->grid.width)) {
+            throw std::invalid_argument("vision control rows do not continue their encode");
+        }
+        if (item.patch_begin != (continues ? window->patch_begin : patch_cursor) ||
+            item.patch_count != item_patches) {
             throw std::invalid_argument("vision control patch ranges are not canonical");
         }
         // A frame group of a video, or a slice of a picture, has a span of its own.
@@ -85,8 +108,16 @@ VisionControlPlan plan_vision_control(const PreparedPromptData& prompt,
             item_tokens += span.count;
             next_span_begin = span.begin + span.count;
         }
-        if (item_tokens != item_patches / static_cast<std::size_t>(merge * merge)) {
+        const std::size_t encoded =
+            sound ? (t != 1 || h != 1 ? 0 : audio->tokens(static_cast<std::uint32_t>(w)))
+                  : item_patches / static_cast<std::size_t>(merge * merge);
+        if (sound ? item_tokens > encoded - std::min<std::size_t>(encoded, item.row_begin)
+                  : item_tokens != encoded) {
             throw std::invalid_argument("vision control token spans do not cover merged patches");
+        }
+        if (sound) {
+            window_rows = item.row_begin + item_tokens;
+            window      = window_rows == encoded ? nullptr : &item;
         }
         if (item.token_spans.front().begin > std::numeric_limits<std::uint32_t>::max() ||
             item.token_spans.back().begin + item.token_spans.back().count >
@@ -97,12 +128,13 @@ VisionControlPlan plan_vision_control(const PreparedPromptData& prompt,
             .token_begin  = static_cast<std::uint32_t>(item.token_spans.front().begin),
             .token_end    = static_cast<std::uint32_t>(item.token_spans.back().begin +
                                                        item.token_spans.back().count),
-            .merged_count = item_tokens,
+            .merged_count  = item_tokens,
+            .encoded_count = encoded,
         });
         token_cursor += item_tokens;
-        patch_cursor += item_patches;
+        if (!continues) { patch_cursor += item_patches; }
     }
-    if (static_cast<std::uint64_t>(patch_cursor) != prompt.prepare.raw_patches ||
+    if (window != nullptr || static_cast<std::uint64_t>(patch_cursor) != prompt.prepare.raw_patches ||
         static_cast<std::uint64_t>(token_cursor) != prompt.prepare.vision_tokens ||
         plan.items.size() != prompt.vision_items.size()) {
         throw std::invalid_argument("vision control metadata does not cover prepared prompt");
@@ -152,9 +184,6 @@ VisionControl build_vision_control(const PreparedPromptData& prompt, const Visio
     const auto merge         = plan.token_side;
     const auto square        = plan.square_side;
     const auto position_side = plan.position_grid_side;
-    if (merge <= 0 || square <= 0 || merge % square != 0 || position_side <= 0) {
-        throw std::invalid_argument("Vision control plan has no geometry");
-    }
     VisionControl out;
     out.prepared_item_begin = prepared_item_begin;
     out.items.reserve(prepared_item_end - prepared_item_begin);
@@ -173,15 +202,12 @@ VisionControl build_vision_control(const PreparedPromptData& prompt, const Visio
         control.patch_begin    = item.patch_begin;
         control.patch_count    = item.patch_count;
         control.merged_count   = input.merged_count;
+        control.encoded_count  = input.encoded_count;
+        control.row_begin      = item.row_begin;
         control.segment_length = checked_i32(
             checked_mul(static_cast<std::size_t>(h), static_cast<std::size_t>(w), "segment length"),
             "segment length");
         control.segment_count = t;
-        control.position_ids.resize(checked_mul(item_patches, 2, "position id count"));
-        control.position_table_indices.reserve(
-            checked_mul(item_patches, 4, "position table index count"));
-        control.position_table_weights.reserve(
-            checked_mul(item_patches, 4, "position table weight count"));
         const auto expected = static_cast<std::uint8_t>(item.modality);
         for (const TokenSpan& span : item.token_spans) {
             if (!std::all_of(prompt.token_types.begin() + static_cast<std::ptrdiff_t>(span.begin),
@@ -194,6 +220,22 @@ VisionControl build_vision_control(const PreparedPromptData& prompt, const Visio
                 control.scatter_indices.push_back(checked_i32(span.begin + i, "scatter index"));
             }
         }
+
+        if (control.scatter_indices.size() != input.merged_count) {
+            throw std::invalid_argument("vision item control metadata is incomplete");
+        }
+        if (item.modality == PromptModality::Audio) {
+            out.items.push_back(std::move(control));
+            continue;
+        }
+        if (merge <= 0 || square <= 0 || merge % square != 0 || position_side <= 0) {
+            throw std::invalid_argument("Vision control plan has no geometry");
+        }
+        control.position_ids.resize(checked_mul(item_patches, 2, "position id count"));
+        control.position_table_indices.reserve(
+            checked_mul(item_patches, 4, "position table index count"));
+        control.position_table_weights.reserve(
+            checked_mul(item_patches, 4, "position table weight count"));
 
         std::size_t position_cursor = 0;
         for (std::int32_t temporal = 0; temporal < t; ++temporal) {
@@ -248,7 +290,6 @@ VisionControl build_vision_control(const PreparedPromptData& prompt, const Visio
         if (position_cursor != item_patches || control.position_ids.size() != item_patches * 2 ||
             control.position_table_indices.size() != item_patches * 4 ||
             control.position_table_weights.size() != item_patches * 4 ||
-            control.scatter_indices.size() != input.merged_count ||
             checked_mul(static_cast<std::size_t>(control.segment_length),
                         static_cast<std::size_t>(control.segment_count),
                         "segmented patch count") != item_patches) {

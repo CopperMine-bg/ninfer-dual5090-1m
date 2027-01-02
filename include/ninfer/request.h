@@ -281,6 +281,7 @@ struct RequestOptions {
 enum class MediaKind : std::uint8_t {
     Image,
     Video,
+    Audio,
 };
 
 enum class ImageResizePolicy : std::uint8_t {
@@ -304,6 +305,8 @@ struct OwnedMedia {
     std::string source_name;
     ImageResizePolicy image_resize_policy = ImageResizePolicy::Downsize;
     ImageDetail image_detail              = ImageDetail::Auto;
+    // A video's sound track goes into the prompt behind its frames, where the Engine reads sound.
+    bool use_audio_in_video = true;
 };
 
 struct ToolCall {
@@ -645,7 +648,8 @@ struct PromptPreparationStats {
     std::size_t media_items              = 0;
     std::size_t media_bytes              = 0;
     std::uint64_t raw_patches            = 0;
-    std::uint64_t vision_tokens          = 0;
+    std::uint64_t vision_tokens          = 0; // media tokens, the sounds' included
+    std::uint64_t audio_tokens           = 0; // the sounds' share of them
     std::size_t patch_bytes              = 0;
     std::size_t media_cache_hits         = 0;
     std::size_t media_cache_misses       = 0;

@@ -3,7 +3,9 @@
 #include "core/device_buffer.h"
 #include "core/qtype.h"
 #include "models/qwen3_5/model.h"
+#include "models/tower_block.h"
 #include "models/weight_read_ahead.h"
+#include "models/whisper/encoder.h"
 #include "ninfer/ops/loop.h"
 #include "ninfer/ops/moe_experts.h"
 #include "ninfer/ops/weight_input.h"
@@ -308,17 +310,8 @@ struct MtpParameters {
     HeadShares output_head_shares;
 };
 
-struct NormParameters {
-    Tensor weight, bias;
-};
-
-struct VisionBlockParameters {
-    NormParameters norm1, norm2;
-    LinearParameters qkv;
-    Tensor qkv_bias;
-    LinearParameters output, fc1, fc2;
-    Tensor output_bias, fc1_bias, fc2_bias;
-};
+using NormParameters        = models::TowerNorm;
+using VisionBlockParameters = models::TowerBlock;
 
 // The window merger as a block: its norm2, fc1 and fc2 read the four patches of a square.
 struct VisionWindowMergerParameters {
@@ -387,6 +380,7 @@ public:
     TextParameters text;
     std::optional<MtpParameters> mtp;
     std::optional<VisionParameters> vision;
+    std::optional<whisper::Parameters> audio;
     std::optional<DraftParameters> draft;
     std::optional<ProposalParameters> proposal;
     // --spec dspine: the standalone drafter's operands (Model::dspine()); null otherwise.

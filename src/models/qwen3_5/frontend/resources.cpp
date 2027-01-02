@@ -20,6 +20,7 @@ void parse_resources(FrontendResources& resources, const Config& config) {
             throw artifact::ArtifactError("stop token is outside the public token domain");
         }
     }
+    resources.audio = config.audio;
     if (config.vision) {
         resources.vision_patch_features =
             static_cast<std::uint32_t>(config.vision->patch_width());

@@ -1236,7 +1236,7 @@ StartResult ProgramImpl::hybrid_activate(HybridMaterializationTransaction& trans
                     .end                 = item.token_end,
                     .prepared_item_index = static_cast<std::uint32_t>(index_item),
                 });
-                max_merged = std::max(max_merged, item.merged_count);
+                max_merged = std::max(max_merged, item.encoded_count);
             }
             if (!plan.uses.empty()) {
                 plan.max_merged_count = max_merged;
