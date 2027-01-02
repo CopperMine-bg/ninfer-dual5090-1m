@@ -176,6 +176,36 @@ def verify(artifact):
             pass
 
 
+def equal_tensors(artifact):
+    """Map the id of each tensor whose bytes an earlier one of the same format, shape and layout
+    holds to the id of that one. The stored digests tell them apart, so a v3 file has none to
+    compare."""
+    if not artifact.hashes:
+        raise ArtifactError("sharing equal tensors reads the digests of a v4 artifact")
+    first, found = {}, {}
+    for i, obj in enumerate(artifact.objects):
+        if isinstance(obj, ResourceObject):
+            continue
+        at = 64 + 32 * i
+        key = (obj.format, obj.shape, obj.layout, obj.divisors, artifact.hashes[at : at + 32])
+        kept = first.setdefault(key, obj.id)
+        if kept != obj.id:
+            found[obj.id] = kept
+    return found
+
+
+def _rebound(value, shared):
+    """Bindings or Uses with every reference to a shared tensor on the one that stays."""
+    if isinstance(value, dict):
+        return {
+            k: shared.get(v, v) if k == "object" else _rebound(v, shared)
+            for k, v in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [_rebound(v, shared) for v in value]
+    return value
+
+
 def _replacements(directory, objects, resources):
     """Map `[COMPONENT/]ROLE` (text by default) to new bytes of that role's resource object."""
     by_id = {obj.id: obj for obj in objects}
@@ -259,24 +289,28 @@ def repack(
     max_file_bytes=None,
     resources=None,
     expert_layout=None,
+    share_equal=False,
 ):
     """Rewrite `source` into `output`. `resources` maps `[COMPONENT/]ROLE` to new bytes for that
     resource, for example `{"chat_template.jinja": b"..."}`. `expert_layout` ("tiles" or "rows")
-    stores Mistral 5 Nano's w2 experts in column_tiles_m64_v1 or gguf_blocks_v1. Every other object
-    is copied as stored.
+    stores Mistral 5 Nano's w2 experts in column_tiles_m64_v1 or gguf_blocks_v1. `share_equal`
+    stores tensors of equal bytes once: a checkpoint that repeats its blocks then takes the place
+    of the distinct ones, in the file and in memory. Every other object is copied as stored.
     """
     with Artifact(source) as a:
         d = a.directory
         replaced = _replacements(d, a.objects, resources or {})
         layout = EXPERT_LAYOUTS[expert_layout] if expert_layout else None
         moved = _down_experts(d, a.by_id, layout) if layout else set()
+        shared = equal_tensors(a) if share_equal else {}
+        kept = [(i, obj) for i, obj in enumerate(a.objects) if obj.id not in shared]
         specs = [
             ResourceSpec(obj.id, len(replaced[obj.id]), obj.encoding)
             if obj.id in replaced
             else TensorSpec(obj.id, obj.shape, obj.format, layout.name)
             if obj.id in moved
             else _spec(obj)
-            for obj in a.objects
+            for _, obj in kept
         ]
         counts = a.profile
         if profile is not None:
@@ -312,6 +346,8 @@ def repack(
             raise ArtifactError("v3 cannot preserve embedded expert profile")
         if order is not None:
             group = True
+        if group and shared:
+            raise ArtifactError("group the experts of an artifact before it shares equal tensors")
         storage = plan_storage(
             d, plan_objects(specs), group=group, pages=pages, order=order
         )
@@ -319,8 +355,8 @@ def repack(
             output,
             specs,
             components=d.components,
-            bindings=d.bindings,
-            uses=d.uses,
+            bindings=_rebound(d.bindings, shared),
+            uses=_rebound(d.uses, shared),
             metadata=d.metadata,
             provenance=d.provenance,
             version=version,
@@ -328,7 +364,7 @@ def repack(
             profile=counts,
             max_file_bytes=max_file_bytes,
         ) as writer:
-            for i, obj in enumerate(a.objects):
+            for i, obj in kept:
                 if obj.id in replaced:
                     writer.write_object(obj.id, replaced[obj.id])
                     continue
@@ -361,6 +397,12 @@ def main():
         "columns with inputs other than zero, or in rows, which releases before 2026-12-24.3 need",
     )
     p.add_argument(
+        "--share-equal",
+        action="store_true",
+        help="store tensors of equal bytes once, such as the blocks that Agnes-3.1 repeats; not "
+        "with --group-experts",
+    )
+    p.add_argument(
         "--resource",
         action="append",
         default=[],
@@ -388,6 +430,7 @@ def main():
             max_file_bytes=args.max_file_bytes,
             resources=_resource_args(args.resource),
             expert_layout=args.expert_layout,
+            share_equal=args.share_equal,
         )
 
 

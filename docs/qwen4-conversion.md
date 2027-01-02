@@ -106,8 +106,8 @@ python3 -m tools.convert --model models/Agnes-3.1-Flash \
 - The artifact takes 23.6 GiB. A 24 GB card needs `--expert-residency host`.
 - The release's n-gram table is Qwen4-35B-A3B's, so its [published tables](https://iamwavecut.github.io/ninfer-all/docs/qwen4-35b-a3b.html#the-n-gram-tables)
   serve as `--ngram-table`.
-- Blocks 16 to 27 are one group of four blocks stored three times. The artifact stores and loads
-  each copy.
+- Blocks 16 to 27 are one group of four blocks [stored three times](#repeated-blocks). A GGUF may
+  quantize each copy in its own way, and the artifact then keeps all of them.
 - The chat template puts Agnes's own system message before the request's. Reasoning efforts are
   `low`, `medium` and `xhigh`, the default.
 
@@ -165,8 +165,8 @@ python3 -m tools.convert --model models/Agnes-3.1-Pro \
   `mtp` component. `--lookup-ngram` drafts by context lookup.
 - The configuration sets YaRN at factor 4, and the engine runs it at every position without an
   option. `--rope-yarn-factor` sets another factor above 1.
-- Blocks 20 to 31 are one group of four blocks stored three times. The artifact stores and loads
-  each copy.
+- Blocks 20 to 31 are one group of four blocks [stored three times](#repeated-blocks), except for the
+  three scores of the shared expert, which each copy has for itself.
 - With `--expert-residency host` the engine serves one request at a time with this recipe's experts.
   `qwen3_8_flash_next_q8` stores them in 8 bits for disk residency and tensor parallelism. It was not
   run on this checkpoint.
@@ -183,6 +183,23 @@ Flash-Next's published IQ4_NL table. It decoded
 13.8 tokens per second and read those prompts at 447 and 395 (1 January 2027, one run each). The
 routed experts take 81 GB of pinned RAM. Its perplexity and its decoded text have not been
 compared with the release's own code.
+
+### Repeated blocks
+
+Both Agnes-3.1 models run four of their blocks three times with the same weights, and their checkpoints
+hold every copy. An artifact converted from the safetensors holds the copies as equal tensors, and the repacker
+stores those once:
+
+```bash
+python3.11 -m tools.artifact.pack repack agnes.ninfer agnes-shared.ninfer --share-equal
+```
+
+The model then takes a sixth less for Agnes-3.1-Flash and a seventh less for Agnes-3.1-Pro, in the
+file, in GPU memory and in the host memory of its experts. The engine reads each binding as before
+and computes the same results. An adapter merged into the weights keeps the copies equal only if it edits them
+alike ([`--repeated`](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#a-control-vector-that-projects)).
+Over several GPUs as pipeline stages the repeated blocks stay on one device. Tensor parallelism
+cuts each copy into its own pieces and saves no device memory.
 
 ### From TernaryNet's GGUFs
 

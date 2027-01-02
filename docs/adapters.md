@@ -300,6 +300,9 @@ python3.11 -m tools.convert.control_vector_lora \
   [while the checkpoint converts](https://iamwavecut.github.io/ninfer-all/docs/custom-conversion.html#merge-a-lora-adapter).
 - `--strength 1` removes the directions from each output, and a larger value reverses them (1.5 by
   default). A request scales the direction file further with `"lora": [{"id": 0, "scale": 0.5}]`.
+- `--repeated START:PERIOD:TIMES` gives the copies of a group of blocks that the checkpoint repeats
+  the middle copy's edit, so that [an artifact can store them once](https://iamwavecut.github.io/ninfer-all/docs/qwen4-conversion.html#repeated-blocks).
+  Agnes-3.1-Flash takes `16:4:3`.
 - The vectors must have one length, which `--strength` replaces. The converter refuses a file whose
   vectors differ in length: it holds a vector that adds, or a strength per layer.
 
@@ -319,6 +322,7 @@ adapter did what the projection itself does in a test build that repeats Tundra'
 | Perplexity, `ninfer-ppl-1m-v1 --quick` | 4.375 | 4.423 | 4.432 |
 | Decode, one request, tok/s: default drafts / `--spec none` | 206.1 / 140.4 | 192.9 / 132.2 | not measured |
 
+With `--repeated 16:4:3` the same prompts gave 0, 0 and 0 refusals. Leaving blocks 16 to 27 unedited gave 0, 6 and 0.
 A refusal is an answer whose first 64 tokens decline by their wording, with reasoning those of the
 final answer. The LoRA merged during the conversion of the release's safetensors gave 1, 2 and 0
 refusals on the same prompts:

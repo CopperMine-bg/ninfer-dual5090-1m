@@ -70,6 +70,40 @@ def test_replace_resource(tmp_path):
         assert not (tmp_path / "bad").exists()
 
 
+def test_share_equal(tmp_path):
+    src, dst = tmp_path / "copies", tmp_path / "once"
+    specs = [
+        TensorSpec(k, (32, 256), "gguf_q4_0", "gguf_blocks_v1") for k in ("a", "b", "c")
+    ] + [TensorSpec("d", (16, 512), "gguf_q4_0", "gguf_blocks_v1")]
+    bindings = {f"text/layers/{i}/x": {"object": k} for i, k in enumerate("abcd")}
+    bindings["text/layers/4/x"] = {"parts": [{"object": "b", "range": [256, 1024]}]}
+    uses = [
+        {"parameter": "text/layers/1/x", "input": "y", "activation_policy": "AllowA8"}
+    ]
+    data = {k: bytes([7 if k == "c" else 1]) * 4608 for k in "abcd"}
+    with ArtifactWriter(
+        src, specs, components={"text": {"config": {}}}, bindings=bindings, uses=uses
+    ) as w:
+        for k in "abcd":
+            w.write_object(k, data[k])
+    repack(src, dst, share_equal=True)
+    with Artifact(src) as old, Artifact(dst) as new:
+        verify(new)
+        # Equal bytes of another shape stay, and so do other bytes of an equal shape.
+        assert [obj.id for obj in new.objects] == ["a", "c", "d"]
+        assert new.directory.bindings["text/layers/1/x"] == {"object": "a"}
+        assert new.directory.bindings["text/layers/4/x"]["parts"][0] == {
+            "object": "a",
+            "range": [256, 1024],
+        }
+        assert list(new.directory.uses) == list(old.directory.uses)
+        assert new.read_object("d") == old.read_object("d")
+    v3 = tmp_path / "v3"
+    repack(src, v3, version=3)
+    with pytest.raises(ArtifactError, match="v4"):
+        repack(v3, tmp_path / "bad", share_equal=True)
+
+
 def test_paged_and_grouped(tmp_path):
     specs = [
         TensorSpec(k, (32, 256), "gguf_q4_0", "gguf_blocks_v1")

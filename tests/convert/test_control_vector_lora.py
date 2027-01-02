@@ -97,6 +97,13 @@ def test_a_repeated_direction_counts_once() -> None:
             edits[layer], torch.stack(expected, 1).float() if expected else torch.zeros(WIDTH, 0))
 
 
+def test_edits_repeated_blocks_alike() -> None:
+    edits = [torch.full((WIDTH, 1), float(i)) for i in range(7)]
+    assert [int(e[0, 0]) for e in cv.alike(edits, 1, 2, 3)] == [0, 3, 4, 3, 4, 3, 4]
+    with pytest.raises(ValueError, match="outside"):
+        cv.alike(edits, 2, 2, 3)
+
+
 def test_writes_neither_file_when_the_weights_are_missing(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setitem(cv.MODELS, (LAYERS, WIDTH, EXPERTS), "toy")
     write_base(tmp_path)

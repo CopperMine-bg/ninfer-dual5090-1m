@@ -85,6 +85,17 @@ def bases(directions: dict[int, torch.Tensor], layers: int, span: int) -> list[t
     return out
 
 
+def alike(edits: list[torch.Tensor], start: int, period: int, times: int) -> list[torch.Tensor]:
+    """One edit for all copies of a block that the checkpoint repeats, the middle copy's, so that
+    the copies stay equal and an artifact can store them once."""
+    if min(start, period - 1, times - 2) < 0 or start + period * times > len(edits):
+        raise ValueError("--repeated START:PERIOD:TIMES lies outside the layers")
+    out = list(edits)
+    for i in range(start, start + period * times):
+        out[i] = edits[start + (i - start) % period + period * (times // 2)]
+    return out
+
+
 def write_direction(path: Path, architecture: str, edits: list[torch.Tensor],
                     strength: float) -> None:
     tensors = []
@@ -134,7 +145,8 @@ def lora_factors(source: SafetensorsSource, edits: list[torch.Tensor], strength:
 
 
 def convert(vector: Path, model: Path, strength: float, span: int, out_lora: Path | None,
-            out_direction: Path | None, base: str | None = None) -> None:
+            out_direction: Path | None, base: str | None = None,
+            repeated: tuple[int, int, int] | None = None) -> None:
     if not 1 <= span <= MAXIMUM_SPAN or not 0 < strength < float("inf"):
         raise ValueError(f"use a positive strength and a span of 1 to {MAXIMUM_SPAN}")
     if out_direction is not None and (out_direction.suffix != ".gguf" or
@@ -144,6 +156,8 @@ def convert(vector: Path, model: Path, strength: float, span: int, out_lora: Pat
     text = config.get("text_config", config)
     layers, width = text["num_hidden_layers"], text["hidden_size"]
     edits = bases(read_directions(vector, layers, width), layers, span)
+    if repeated is not None:
+        edits = alike(edits, *repeated)
     architecture = MODELS.get((layers, width, text.get("num_experts")))
     if out_direction is not None and architecture is None:
         raise ValueError(f"{model}: the engine has no direction adapter for this geometry")
@@ -176,6 +190,10 @@ if __name__ == "__main__":
                         help="1 removes the directions from each output, more reverses them")
     parser.add_argument("--span", type=int, default=3,
                         help="how many of the directions ahead of it each output loses")
+    parser.add_argument("--repeated", metavar="START:PERIOD:TIMES",
+                        type=lambda text: tuple(map(int, text.split(":"))),
+                        help="edit the copies of a repeated group of blocks alike, so that an "
+                             "artifact can store them once (Agnes-3.1-Flash: 16:4:3)")
     parser.add_argument("--out-lora", type=Path, help="directory of the PEFT LoRA")
     parser.add_argument("--base", help="the base model's repository, for the LoRA's config")
     parser.add_argument("--out-direction", type=Path, help="NInfer-all GGUF for --lora")

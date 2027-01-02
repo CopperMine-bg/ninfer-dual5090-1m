@@ -83,6 +83,9 @@ copies into it, and any wrong value disables peer access for that direction. Ref
   (`Bindings::place`, recorded for rank 0 as well so an object shared between a rank-0 layer and a
   later stage's layer is refused as a conflicting placement). The embedding, final norm and head stay
   on rank 0.
+  A Flash-Next artifact may store repeated blocks once (`tools.artifact.pack repack --share-equal`).
+  Its split then takes the run from the first of them to the last as one item, and a
+  `--stage-layers` cut inside the run is refused (`joined_layers`, `models/qwen4_exp/model.cpp`).
 - **The head stays on rank 0.** The last stage sends the residual back; rank 0 then runs the final
   norm, head and sampling exactly as on one GPU. That costs one extra ~20 us hop per forward pass and
   keeps the round buffers, prefill buffers and every other head-side structure where they are.
