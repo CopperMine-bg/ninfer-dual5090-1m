@@ -13,8 +13,9 @@ own K/V objects, as in the official recipe, and the drafter invokes the target's
 the activation contract the target declares for its own final hidden state. The component's config
 is the release's ``config.json``, checked against the target's text geometry, with the feature the
 drafter reads at its taps (``--target-feature``): the mean of a tapped layer's streams for a GGUF
-release (incoai's Flash-Next drafter), the next layer's attention read of them for an SGLang
-release (as SGLang serves RadixArk's Qwen4-35B-A3B drafter).
+release (incoai's Flash-Next drafter) or a configuration that sets ``stream_mean`` (Dyluhn's
+Agnes-3.1-Pro drafter), the next layer's attention read of them for another SGLang release (as
+SGLang serves RadixArk's Qwen4-35B-A3B drafter).
 """
 import argparse
 import contextlib
@@ -263,7 +264,8 @@ def plan(base, encoded, raw_config, target_feature=None):
     text = base.components.get("text", {}).get("config", {})
     if text.get("architectures") != ["Qwen4ExpForCausalLM"]:
         raise ValueError("expected the Flash-Next architecture")
-    feature = target_feature or ("stream_mean" if isinstance(encoded, Encoded) else "attention_read")
+    mean = isinstance(encoded, Encoded) or raw_config.get("dflash_config", {}).get("stream_mean")
+    feature = target_feature or ("stream_mean" if mean else "attention_read")
     raw_config = json.loads(json.dumps(raw_config))
     if feature != "stream_mean":
         raw_config.setdefault("dflash_config", {})["target_feature"] = feature
@@ -390,7 +392,8 @@ def main():
     parser.add_argument("--config", type=Path, required=True, help="the drafter's config.json")
     parser.add_argument("--target-feature", choices=("stream_mean", "attention_read"),
                         help="what the drafter reads at its taps (default: stream_mean from "
-                             "--gguf, attention_read from --safetensors)")
+                             "--gguf or where the configuration sets stream_mean, otherwise "
+                             "attention_read)")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--source", action="append", default=[], metavar="KEY=VALUE",
                         help="provenance recorded with the attachment (repeatable)")

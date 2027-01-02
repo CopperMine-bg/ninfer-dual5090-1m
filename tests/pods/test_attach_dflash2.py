@@ -302,6 +302,18 @@ def test_target_feature(tmp_path, feature):
                                                else feature)
 
 
+@pytest.mark.parametrize("feature", [None, "attention_read"])
+def test_target_feature_of_the_configuration(tmp_path, feature):
+    path, base_path, _ = radix_inputs(tmp_path)
+    out = tmp_path / "result.ninfer"
+    raw = {**RADIX, "dflash_config": {**RADIX["dflash_config"], "stream_mean": 1}}
+    with Artifact(base_path) as base:
+        attach(base, SafetensorsEncoded(path), raw, out, target_feature=feature)
+    with Artifact(out) as result:
+        draft = result.directory.components["dflash2"]["config"]["dflash_config"]
+        assert draft.get("target_feature") == feature
+
+
 def test_target_feature_refused(tmp_path):
     gguf_path, base_path = inputs(tmp_path)
     raw = {**RAW, "dflash_config": {**RAW["dflash_config"], "target_feature": "final"}}
