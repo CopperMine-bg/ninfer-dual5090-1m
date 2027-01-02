@@ -36,10 +36,10 @@ On Qwen3.5-core models (including Qwen3.6 and Qwen3.8-27B), concurrent prefill i
 Waiting requests can enter free lanes while other prompts prefill. This can change the order of
 first tokens and when requests leave the queue. Use `--no-concurrent-prefill` to delay admission
 until every staged prompt finishes or has only a last chunk that can share a pass. Qwen4 and
-Flash-Next have a separate scheduler that fills free slots regardless of this switch.
+Flash-Next have a separate scheduler that admits requests regardless of this switch.
 
 Whenever admission is open, every waiting request a free lane can take is admitted at
-once. Each prefill unit advances one chunk of the staged lane with the shortest remaining prompt,
+once, except a [long prompt whose turn has not come](#long-prompts-and-free-slots). Each prefill unit advances one chunk of the staged lane with the shortest remaining prompt,
 so a short or prefix-cached request is not held behind a long prompt for its whole prefill; a lane
 passed over eight times runs next, so a long prompt is not starved. Over
 [pipeline stages](https://iamwavecut.github.io/ninfer-all/docs/maintainer/pipeline-stages.html#overlapped-prompt-chunks)
@@ -54,6 +54,25 @@ these passes as `shared_prefill_passes`. Requests that arrive together share the
 `submit_group` puts several requests in the queue at once, so the first does not start alone before
 the others arrive. A branched read, the decision and rerank endpoints' reads of one request, runs
 its state's last chunk and its branches as blocks of these passes, up to 64 blocks a pass.
+
+### Long prompts and free slots
+
+A prompt with more than four chunks (`--prefill-chunk`) left to compute takes a slot only when its turn to
+compute comes. Every model family computes the shortest remaining prompt first, so beside a shorter
+one the long prompt would only hold the slot. Until then it stays in the queue, and a short request
+or a continuation of a cached conversation behind it can take the slot and start at once. The long
+prompt takes the next free slot when:
+
+- No running prompt with less left to compute has more than one step to go.
+- A running prompt shares more than a chunk of tokens with it that no slot or cache holds yet, so that
+  both start from one state.
+- Half of its time in the queue (`--pending-timeout-ms`) has passed.
+
+If short requests hold every slot when its turn comes, it takes the first slot that becomes free.
+`/stats` counts it among the waiting requests although a slot is free. One slot
+(`--max-concurrency 1`) works in arrival order.
+
+### Shared prompt passes
 
 Gemma 4, Flint, Inkling 2, DeepSeek-V4.1, Hy4-Flash, Mistral 5 Nano and Muse Glimmer share prompt passes too. The prompt step of the
 request with the shortest remaining prompt takes the next steps of other text prompts that are
@@ -76,7 +95,8 @@ On a Qwen3.5-core model the waiting one-token requests (decision reads) are orde
 work, as PrefillOnly (arXiv 2505.07203) schedules prefill-only jobs: they trade the queue positions
 they hold, the fewest prompt tokens (branches included) first, less 4,096 tokens per second waited,
 so a long read is not starved. Other requests keep their positions, and while the scheduler protects
-a blocked head nothing moves. Gemma 4 and Flash-Next admit in arrival order.
+a blocked head nothing moves. Every other model family admits in arrival order but for the long
+prompts that wait for their turn.
 
 `--max-pending-requests` bounds the requests waiting behind the active set. The total generation
 request lifetime capacity is `max_concurrency + max_pending_requests`, including requests still in

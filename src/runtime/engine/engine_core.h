@@ -2678,6 +2678,58 @@ private:
         }
     }
 
+    // Puts the first queued request whose turn has come before the long prompts ahead of it
+    // (waits_for_turn); false when every one of them waits. A head that the scheduler protects gives
+    // its place away too once a running prompt has less left than it: nothing overtakes a blocked
+    // head, so short requests would wait until the long one finds its KV pages.
+    [[nodiscard]] bool seat_next_request() {
+        if (max_concurrency_ < 2) { return true; }
+        std::vector<std::size_t> running;
+        for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
+            if (slots_[lane] && slots_[lane]->is_prefilling()) {
+                running.push_back(remaining_prompt(lane));
+            }
+        }
+        if (running.empty()) { return true; }
+        const FifoSnapshot queued = pending_snapshot();
+        const auto now            = Clock::now();
+        for (const std::shared_ptr<Request>& request : queued.requests()) {
+            // A rewound or parked request goes on first: its client's stream has begun.
+            const bool resumes = request->requeue && request->requeue->requeues != 0;
+            if (!resumes && may_wait_for_turn(*request, now) &&
+                waits_for_turn(running, request->prompt_summary.prompt_tokens, prefill_chunk_,
+                               prefill_chunk_, [&] { return waiting_prefix(request); })) {
+                continue;
+            }
+            std::lock_guard lock(queue_mutex_);
+            const auto at = std::find(pending_.begin(), pending_.end(), request);
+            if (at != pending_.end()) { std::rotate(pending_.begin(), at, std::next(at)); }
+            return true;
+        }
+        return queued.empty();
+    }
+
+    // What a queued request could start from now. One whose prefix a running prompt is still to
+    // keep, or a file still to give, does not wait for its turn: admission decides.
+    // While every lane is busy the cache alone tells, so that a long prompt does not become the
+    // head that the scheduler keeps the next lane for.
+    [[nodiscard]] WaitingPrefix waiting_prefix(const std::shared_ptr<Request>& request) {
+        try {
+            ensure_base_plan(request);
+            const auto lanes = std::span(slots_).first(max_concurrency_);
+            if (std::none_of(lanes.begin(), lanes.end(), [](const auto& lane) { return !lane; })) {
+                return {.kept = resources_.reusable_tokens(*instance_.program, request->prompt,
+                                                           *request->base_plan)};
+            }
+            const ResourceInspection found = inspect_admission(request, false);
+            if (found.choice) {
+                return {.kept = found.choice->summary().reusable_prompt_tokens};
+            }
+            if (found.kept) { return {.kept = *found.kept}; }
+        } catch (const std::exception&) {} // admission meets the same error and reports it
+        return {.shared = UINT32_MAX};
+    }
+
     [[nodiscard]] FifoSnapshot pending_snapshot() const {
         std::lock_guard lock(queue_mutex_);
         return Scheduling::fifo_snapshot(pending_);
@@ -2980,6 +3032,10 @@ private:
         bool control_progress = false;
         for (;;) {
             order_prefill_reads();
+            if (!seat_next_request()) {
+                return control_progress ? AdmissionProgress::ControlProgress
+                                        : AdmissionProgress::None;
+            }
             const FifoSnapshot queued = pending_snapshot();
             if (queued.empty()) {
                 scheduler_.observe_fifo_head(std::nullopt);

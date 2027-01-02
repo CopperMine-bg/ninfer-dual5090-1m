@@ -137,6 +137,7 @@ public:
     struct Inspection {
         Readiness readiness = Readiness::TemporarilyBlocked;
         std::optional<Choice> choice;
+        std::optional<std::uint32_t> kept; // HybridAdmissionQuote::kept
     };
 
     explicit HybridResourceManager(std::uint32_t lane_count) : lane_count_(lane_count) {
@@ -167,8 +168,20 @@ public:
         if (!destination) { return {.readiness = Readiness::TemporarilyBlocked}; }
         Quote quote = program.hybrid_quote(prompt, base, *destination, may_wait);
         quote.publication_order = publication_order;
-        if (quote.readiness != Readiness::Ready) { return {.readiness = quote.readiness}; }
+        if (quote.readiness != Readiness::Ready) {
+            return {.readiness = quote.readiness, .kept = quote.kept};
+        }
         return {.readiness = Readiness::Ready, .choice = Choice(std::move(quote))};
+    }
+
+    // The tokens of a waiting prompt that the cache could give back now, whether or not a lane is
+    // free; 0 while it cannot tell.
+    [[nodiscard]] std::uint32_t reusable_tokens(Program& program, const PreparedPrompt& prompt,
+                                                const RequestBasePlan& base) {
+        if (open_lane_ || program.has_context_transaction()) { return 0; }
+        const Quote quote = program.hybrid_quote(prompt, base, LaneId{0}, false);
+        return quote.readiness == Readiness::Ready ? quote.summary.reusable_prompt_tokens
+                                                   : quote.kept.value_or(0);
     }
 
     // Backfill past a blocked head needs a persistent feasibility proof; the hybrid mode does
