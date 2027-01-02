@@ -23,10 +23,14 @@ STD_QWEN_SPLIT_PATTERN = (
     r"|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
 )
 
-# Qwen3.5 tokenizer_config.json invariants the runtime frontend hard-requires
-# (src/models/qwen3_5/frontend/frontend.cpp validate_tokenizer_config): a missing
-# field defaults to the failing value, so each must be present and set to the
-# official Qwen3.5 value.
+# kQwen2SplitPattern there: a combining mark is no part of a word.
+QWEN2_SPLIT_PATTERN = (
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+"
+    r"|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+)
+
+# Qwen3.5 tokenizer_config.json invariants the runtime frontend requires
+# (src/models/qwen3_5/frontend/frontend.cpp validate_tokenizer_config).
 KQWEN35_PAD_TOKEN = "<|endoftext|>"
 
 
@@ -82,14 +86,12 @@ def _dump_json(value: dict) -> bytes:
 
 
 def _normalize_qwen_split(tokenizer: dict) -> bool:
-    """Normalize a drifted pre-tokenizer split pattern to the standard Qwen one.
+    """Normalize a drifted pre-tokenizer split pattern to the standard Qwen3.5 one.
 
-    The runtime tokenizer pre-tokenizes with its own hardcoded \\p{L}\\p{M} logic
-    (not the JSON regex) but validates the stored Split pattern for exact equality
-    against kQwenSplitPattern, so a drifted pattern (some third-party Qwen
-    checkpoints drop \\p{M}) makes the artifact unloadable without changing
-    tokenization. Rewriting it to the standard pattern is safe. Returns True if the
-    pattern changed.
+    Third-party Qwen3.5 checkpoints that were saved through Qwen2's tokenizer class carry its
+    pattern or a spelling of it, which drops \\p{M}, though the model was trained with the standard
+    one. A release whose own tokenizer splits as Qwen2's keeps its pattern (load_resources'
+    qwen2_split). Returns True if the pattern changed.
     """
     pre = tokenizer.get("pre_tokenizer")
     if not isinstance(pre, dict) or pre.get("type") != "Sequence":
@@ -221,11 +223,19 @@ def load_resources(
     vocab_size: int,
     vision_config: Mapping[str, int] | None = None,
     overrides: Mapping[str, str | Path] | None = None,
+    qwen2_split: bool = False,
 ) -> tuple[dict[str, dict[str, str]], dict[str, bytes], int, tuple[int, ...]]:
     overrides = {} if overrides is None else dict(overrides)
     roles = {"text": TEXT_RESOURCES}
+    # The fields an image or video processor shares with the tower. MiniCPM-o's processor sees a
+    # video as pictures and has one file.
+    shared = {"patch_size": "patch_size"}
     if vision_config is not None:
         roles["vision"] = VISION_RESOURCES
+        if "window_kernel_size" in vision_config:
+            roles["vision"] = VISION_RESOURCES[:1]
+        else:
+            shared.update(temporal_patch_size="temporal_patch_size", merge_size="spatial_merge_size")
     allowed = {role for names in roles.values() for role in names}
     if overrides.keys() - allowed:
         raise ValueError(
@@ -254,11 +264,7 @@ def load_resources(
                     raise ValueError(f"{path}: resource must contain a JSON object")
                 parsed[role] = value
                 if component == "vision":
-                    for field, config_field in (
-                        ("patch_size", "patch_size"),
-                        ("temporal_patch_size", "temporal_patch_size"),
-                        ("merge_size", "spatial_merge_size"),
-                    ):
+                    for field, config_field in shared.items():
                         if (
                             type(value.get(field)) is not int
                             or value[field] != vision_config[config_field]
@@ -271,7 +277,7 @@ def load_resources(
     tokenizer_json = parsed["tokenizer.json"]
     tokenizer_config = parsed["tokenizer_config.json"]
     tokenizer_changed = False
-    if _normalize_qwen_split(tokenizer_json):
+    if not qwen2_split and _normalize_qwen_split(tokenizer_json):
         print(
             "normalized tokenizer.json split pattern to the standard Qwen pattern",
             flush=True,

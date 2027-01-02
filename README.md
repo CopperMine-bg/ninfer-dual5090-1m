@@ -157,7 +157,7 @@ The [examples by card](https://iamwavecut.github.io/ninfer-all/docs/gpus.html#wh
 
 NInfer-all supports the Qwen3.5 family from 0.8B up, including Qwen3.6, Qwen3.8 and Ternary Bonsai,
 as well as Flash-Next, Qwen4, Edge0, Gemma 4, Flint, [Mistral 5 Nano and Flash](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html), DeepSeek-V4.1-Flash, Hy4-Flash,
-Inkling 2 Mini, [Neutrino-2](https://iamwavecut.github.io/ninfer-all/docs/neutrino2.html) and [Muse Glimmer 1.5](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html). It also serves [Dexter-1](https://iamwavecut.github.io/ninfer-all/docs/dexter.html) for mouse control.
+Inkling 2 Mini, [Neutrino-2](https://iamwavecut.github.io/ninfer-all/docs/neutrino2.html), [Muse Glimmer 1.5](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html) and [MiniCPM-o 5.5](https://iamwavecut.github.io/ninfer-all/docs/minicpm-o.html). It also serves [Dexter-1](https://iamwavecut.github.io/ninfer-all/docs/dexter.html) for mouse control.
 
 [Launch recipes](https://iamwavecut.github.io/ninfer-all/docs/recipes.html) · [Download catalog](https://iamwavecut.github.io/ninfer-all/docs/models.html) · [Model guides](https://iamwavecut.github.io/ninfer-all/docs/#model-artifacts)
 

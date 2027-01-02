@@ -1,14 +1,14 @@
 """Qwen3.5 architecture adapter: mathematical config, source axes, and packing groups.
 
 Dense/MoE text, Vision, MTP, DFlash, DFlash2 and a recurrent-depth loop adapter share this
-explicit mapping.
+explicit mapping. MiniCPM-o 5.5 is Qwen3.5 MoE text under names of its own, with a SigLIP tower.
 Official checkpoint names and quantization assignments live in official_recipes.
 """
 
 from __future__ import annotations
 
 from dataclasses import replace
-from math import isqrt
+from math import isqrt, prod
 from pathlib import Path
 from typing import Mapping
 
@@ -18,7 +18,7 @@ from .loop_adapter import write_entry as write_loop_entry, write_lora as write_l
 from .loop_adapter import write_mixer as write_loop_mixer
 from .model import Model, Parameter
 from .resources import load_resources
-from .sources.logical import LogicalSource, select_rows, transpose_source
+from .sources.logical import LogicalSource, pad_source, select_rows, transpose_source
 from .sources.safetensors import SafetensorsSource, tensor_source
 from .sources.compressed_tensors import matrix_source
 
@@ -30,14 +30,39 @@ _TEXT_ARCHITECTURES = {
 }
 
 
+# MiniCPM-o's text by its config's text_model_type.
+_MINICPM_ARCHITECTURE = "MiniCPMO"
+_MINICPM_TEXTS = {
+    "qwen3_5_text": "Qwen3_5ForCausalLM",
+    "qwen3_5_moe_text": "Qwen3_5MoeForCausalLM",
+}
+MINICPM_VISION = "minicpmv4_7_vision"
+# The rows of Qwen3.5's vocabulary matrices. MiniCPM-o's are cut at its last token; rows of zeros
+# restore the base model's width, which its drafters and head layouts have.
+_QWEN3_5_VOCABULARY = 248_320
+
+
+def is_minicpm(config: dict) -> bool:
+    return config.get("architectures") == [_MINICPM_ARCHITECTURE]
+
+
+def _text_names(config: dict) -> tuple[str, str]:
+    """The prefix of a checkpoint's text blocks and the name of its output head."""
+    if is_minicpm(config):
+        return "llm.model.", "llm.lm_head.weight"
+    return "model.language_model." if "text_config" in config else "model.", "lm_head.weight"
+
+
 def text_config(source: dict, *, mtp: bool) -> dict:
     architectures = source.get("architectures")
+    if is_minicpm(source):
+        architectures = [_MINICPM_TEXTS.get(source.get("text_model_type"))]
     if (
         not isinstance(architectures, list)
         or len(architectures) != 1
         or architectures[0] not in _TEXT_ARCHITECTURES
     ):
-        raise ValueError(f"unsupported Qwen text architecture {architectures!r}")
+        raise ValueError(f"unsupported Qwen text architecture {source.get('architectures')!r}")
     moe = _TEXT_ARCHITECTURES[architectures[0]]
     raw = source.get("text_config", source)
     _fixed(raw, "hidden_act", "silu", "text")
@@ -54,6 +79,8 @@ def text_config(source: dict, *, mtp: bool) -> dict:
         "max_position_embeddings",
     ):
         result[key] = _positive(raw.get(key), "text." + key)
+    if is_minicpm(source):
+        result["vocab_size"] = max(result["vocab_size"], _QWEN3_5_VOCABULARY)
     tied = raw.get("tie_word_embeddings", source.get("tie_word_embeddings", False))
     if type(tied) is not bool:
         raise ValueError("text.tie_word_embeddings must be boolean")
@@ -154,6 +181,8 @@ def vision_config(source: dict, text: dict) -> dict:
     raw = source.get("vision_config")
     if not isinstance(raw, dict):
         raise ValueError("Vision requires vision_config")
+    if raw.get("model_type") == MINICPM_VISION:
+        return _minicpm_vision_config(source, raw)
     _fixed(raw, "in_channels", 3, "vision")
     _fixed(raw, "hidden_act", "gelu_pytorch_tanh", "vision")
     _fixed(raw, "deepstack_visual_indexes", [], "vision")
@@ -183,6 +212,42 @@ def vision_config(source: dict, text: dict) -> dict:
             raise ValueError("Vision direct_format must be bf16 or fp32")
         result["direct_format"] = raw["direct_format"]
     return result
+
+
+def _minicpm_vision_config(source: dict, raw: dict) -> dict:
+    """A SigLIP tower over a grid of learned positions; after layer insert_layer_id a block merges
+    windows of 2 x 2 patches, and the merger joins 2 x 2 of what it leaves."""
+    _fixed(raw, "num_channels", 3, "vision")
+    _fixed(raw, "hidden_act", "gelu_pytorch_tanh", "vision")
+    _fixed(raw, "window_kernel_size", [2, 2], "vision")
+    _fixed(source, "downsample_mode", "16x", "config")
+    _fixed(source, "drop_vision_last_layer", False, "config")
+    value = {
+        key: _positive(raw.get(key), "vision." + key)
+        for key in ("hidden_size", "intermediate_size", "num_attention_heads", "patch_size",
+                    "image_size", "num_hidden_layers")
+    }
+    insert = raw.get("insert_layer_id", source.get("insert_layer_id"))
+    if type(insert) is not int or not 0 <= insert < value["num_hidden_layers"]:
+        raise ValueError("vision.insert_layer_id must name a layer")
+    h, side = value["hidden_size"], value["image_size"] // value["patch_size"]
+    if h % value["num_attention_heads"] or value["image_size"] % value["patch_size"]:
+        raise ValueError("Vision head or square position geometry is invalid")
+    return {
+        "model_type": MINICPM_VISION,
+        "depth": value["num_hidden_layers"],
+        "hidden_size": h,
+        "intermediate_size": value["intermediate_size"],
+        "num_heads": value["num_attention_heads"],
+        "patch_size": value["patch_size"],
+        "num_position_embeddings": side * side,
+        "insert_layer_id": insert,
+        "window_kernel_size": 2,
+        "window_intermediate_size": 4 * value["intermediate_size"],
+        "spatial_merge_size": 2,
+        # The patch projection's inputs, zeros behind a patch's own values.
+        "padded_patch_width": -(-3 * value["patch_size"] ** 2 // 64) * 64,
+    }
 
 
 # A recurrent-depth loop adapter (docs/looped-qwen.md) over Qwen3.5 Dense layers.
@@ -469,6 +534,8 @@ class _Builder:
                 fields.update(("patch_size", "temporal_patch_size"))
             if name.startswith("vision/merger/fc"):
                 fields.add("spatial_merge_size")
+            if name.startswith("vision/vit_merger/"):
+                fields.add("insert_layer_id")
             if "position_embedding" in name:
                 fields.add("num_position_embeddings")
         else:
@@ -525,7 +592,9 @@ class _Builder:
         rows=None,
         transpose=None,
         split_source_name=None,
+        padded=False,
     ):
+        """`padded` reads source_shape as a matrix of its rows, with zeros up to `shape`."""
         shape = tuple(shape)
         original = shape if source_shape is None else tuple(source_shape)
 
@@ -533,10 +602,13 @@ class _Builder:
             self.validate_source(selected, store, name)
             def remap(source_key):
                 if name.startswith("text/") and _has_model_config(selected):
-                    if "text_config" not in selected.config:
-                        return source_key.replace("model.language_model.", "model.", 1)
-                    if "text_config" not in store.config and source_key.startswith("model."):
-                        return source_key.replace("model.", "model.language_model.", 1)
+                    (own, own_head), (other, other_head) = (
+                        _text_names(s.config) for s in (store, selected)
+                    )
+                    if source_key == own_head:
+                        return other_head
+                    if source_key.startswith(own):
+                        return other + source_key[len(own):]
                 return source_key
 
             selected_name = remap(source_name)
@@ -550,6 +622,13 @@ class _Builder:
                     raise ValueError(f"{name}: transpose source requires value access")
                 ref = tensor_source(selected, selected_name, original)
                 return transpose_source(ref, transpose, shape)
+            if padded and (original[0], prod(original[1:])) != shape:
+                if format is not None:
+                    raise ValueError(f"{name}: a padded source requires value access")
+                matrix = (original[0], prod(original[1:]))
+                return pad_source(
+                    tensor_source(selected, selected_name, matrix, source_shape=original), shape
+                )
             if len(selected_shape) == 2 and selected_offset == 0:
                 ref = matrix_source(selected, selected_name, selected_shape, format)
                 return select_rows(ref, rows) if rows is not None else ref
@@ -952,6 +1031,54 @@ class _Builder:
                 inputs=inputs,
             )
 
+    def _linear(self, name, store, source, shape, inputs):
+        self.add(name, store, source + ".weight", shape, inputs=(inputs,))
+        self.add(name + "_bias", store, source + ".bias", shape[:1])
+
+    def _layer_norm(self, name, store, source, width):
+        for kind in ("weight", "bias"):
+            self.add(f"{name}_{kind}", store, f"{source}.{kind}", (width,))
+
+    def _siglip_attention(self, prefix, store, source, h):
+        roles = (("query", "q_proj"), ("key", "k_proj"), ("value", "v_proj"))
+        for role, field in roles:
+            self._linear(prefix + "attention/" + role, store, source + "self_attn." + field, (h, h),
+                         prefix + "attention_input")
+        for suffix in ("", "_bias"):
+            self.group(*(prefix + "attention/" + role + suffix for role, _ in roles))
+        self._linear(prefix + "attention/output", store, source + "self_attn.out_proj", (h, h),
+                     prefix + "attention_output")
+
+    def minicpm_vision(self, store, config, output_width):
+        h, ffn, patch = (
+            config[key] for key in ("hidden_size", "intermediate_size", "patch_size")
+        )
+        self.add("vision/patch_embedding", store, "vpm.embeddings.patch_embedding.weight",
+                 (h, config["padded_patch_width"]), source_shape=(h, 3, patch, patch), padded=True,
+                 inputs=("vision/patch_input",))
+        self.add("vision/patch_embedding_bias", store, "vpm.embeddings.patch_embedding.bias", (h,))
+        self.add("vision/position_embedding", store, "vpm.embeddings.position_embedding.weight",
+                 (config["num_position_embeddings"], h))
+        for i in range(config["depth"]):
+            p, sp = f"vision/layers/{i}/", f"vpm.encoder.layers.{i}."
+            self._layer_norm(p + "norm1", store, sp + "layer_norm1", h)
+            self._layer_norm(p + "norm2", store, sp + "layer_norm2", h)
+            self._siglip_attention(p, store, sp, h)
+            self._linear(p + "mlp/fc1", store, sp + "mlp.fc1", (ffn, h), p + "mlp_input")
+            self._linear(p + "mlp/fc2", store, sp + "mlp.fc2", (h, ffn), p + "mlp_activation")
+        p, sp = "vision/vit_merger/", "vpm.vit_merger."
+        window, width = 4 * h, config["window_intermediate_size"]
+        self._layer_norm(p + "norm1", store, sp + "layer_norm1", h)
+        self._siglip_attention(p, store, sp, h)
+        self._layer_norm(p + "pre_norm", store, sp + "pre_norm", window)
+        self._linear(p + "fc1", store, sp + "linear_1", (width, window), p + "mlp_input")
+        self._linear(p + "fc2", store, sp + "linear_2", (h, width), p + "mlp_activation")
+        self._layer_norm("vision/post_layernorm", store, "vpm.post_layernorm", h)
+        p, sp = "vision/merger/", "resampler.mlp.0."
+        self._layer_norm(p + "norm", store, sp + "pre_norm", window)
+        self._linear(p + "fc1", store, sp + "linear_1", (window, window), p + "input")
+        self._linear(p + "fc2", store, sp + "linear_2", (output_width, window), p + "activation")
+
     def draft(self, store, config, target, backend):
         h, d = target["hidden_size"], config["head_dim"]
         q, k = config["num_attention_heads"] * d, config["num_key_value_heads"] * d
@@ -1156,6 +1283,7 @@ def build_model(
         vocab_size=config["vocab_size"],
         vision_config=records["vision"]["config"] if "vision" in selected else None,
         overrides=resource_overrides,
+        qwen2_split=is_minicpm(base.config),
     )
     for component, resource_refs in refs.items():
         records[component]["resources"] = resource_refs
@@ -1163,19 +1291,17 @@ def build_model(
         records, resources=resources, token_count=count, special_token_ids=special
     )
     builder = _Builder(model)
-    text_prefix = "model.language_model." if "text_config" in base.config else "model."
-    builder.add(
-        "text/token_embedding", base, text_prefix + "embed_tokens.weight", (r, h)
-    )
-    head_source = (
-        text_prefix + "embed_tokens.weight"
-        if config["tie_word_embeddings"]
-        else "lm_head.weight"
-    )
+    text_prefix, head_source = _text_names(base.config)
+    stored = base.config.get("text_config", base.config)["vocab_size"]
+    builder.add("text/token_embedding", base, text_prefix + "embed_tokens.weight", (r, h),
+                source_shape=(stored, h), padded=True)
+    if config["tie_word_embeddings"]:
+        head_source = text_prefix + "embed_tokens.weight"
     head_inputs = ("text/final_hidden",) + tuple(
         c + "/final_hidden" for c in ("mtp", "dflash", "dflash2") if c in selected
     )
-    builder.add("text/output_head", base, head_source, (r, h), inputs=head_inputs)
+    builder.add("text/output_head", base, head_source, (r, h), source_shape=(stored, h),
+                padded=True, inputs=head_inputs)
     builder.add("text/final_norm", base, text_prefix + "norm.weight", (h,))
     for i, kind in enumerate(config["layer_types"]):
         builder.block(
@@ -1184,7 +1310,9 @@ def build_model(
     if "mtp" in selected:
         builder.mtp(companions.get("mtp", base), config, companion="mtp" in companions)
     if "vision" in selected:
-        builder.vision(base, records["vision"]["config"], h)
+        vision = records["vision"]["config"]
+        tower = builder.minicpm_vision if vision["model_type"] == MINICPM_VISION else builder.vision
+        tower(base, vision, h)
     if "loop" in selected:
         builder.loop(adapter, records["loop"]["config"], config)
     for backend in ("dflash", "dflash2"):
