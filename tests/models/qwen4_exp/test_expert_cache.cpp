@@ -131,7 +131,7 @@ struct Bank {
         table.copy_from_host(homes.data(), homes.size() * sizeof(void*));
     }
 
-    [[nodiscard]] ExpertBank view() const {
+    [[nodiscard]] ExpertBank view() {
         if (settled.p != nullptr) {
             return {.expert_bytes = bytes,
                     .host         = pointers,
@@ -180,7 +180,7 @@ struct Model {
     Bank g0{4096, random}, u0{4096, random}, d0{2048, random};
     Bank g1{1536, random}, u1{3072, random}, d1{1024, random};
 
-    std::vector<ExpertCacheLayer> layers(const DeviceContext& device) const {
+    std::vector<ExpertCacheLayer> layers(const DeviceContext& device) {
         return {
             {.rank = 0, .stream = device.stream, .gate = g0.view(), .up = u0.view(), .down = d0.view()},
             {.rank = 0, .stream = device.stream, .gate = g1.view(), .up = u1.view(), .down = d1.view()},
@@ -803,6 +803,178 @@ void located(DeviceContext& device) {
     require(routed[0] == 0 && routed[8] == 0, "and leaves the tier's counts to the conversation");
 }
 
+// A pinned block that holds a third of the experts: with the exchange the slots and the block hold
+// different ones, and both hold what the files do. The misses' part is played here: a miss enters a
+// slot, or the CPU reads it. Returns how many misses only the files could serve.
+int exchange_passes(DeviceContext& device, bool exchanged, bool lent) {
+    const auto path = std::filesystem::current_path() /
+                      ("ninfer_expert_exchange_" + std::to_string(std::random_device{}()) + ".experts");
+    struct Remove {
+        std::filesystem::path path;
+        ~Remove() {
+            std::error_code error;
+            std::filesystem::remove(path, error);
+        }
+    } remove{path};
+    Model model;
+    // Of one size, so that the two layers take each other's places.
+    for (auto [to, bytes] : {std::pair{&model.g1, 4096}, {&model.u1, 4096}, {&model.d1, 2048}}) {
+        *to = Bank(bytes, model.random);
+    }
+    Bank* banks[2][3] = {{&model.g0, &model.u0, &model.d0}, {&model.g1, &model.u1, &model.d1}};
+    std::vector<std::vector<std::uint8_t>> bytes; // [layer * 3 + k]: what the files hold
+    {
+        std::ofstream file(path, std::ios::binary);
+        std::uint64_t offset = 0;
+        for (auto& layer : banks) {
+            for (Bank* bank : layer) {
+                const auto* at = static_cast<const std::uint8_t*>(bank->host->data());
+                bytes.emplace_back(at, at + bank->bytes * kExperts);
+                bank->spill(file, offset);
+            }
+        }
+        require(bool(file), "write the experts' file");
+    }
+    const std::vector<std::filesystem::path> paths{path};
+    ExpertFiles files(device, paths, {});
+    ExpertCache cache(device, model.layers(device), std::vector<std::uint64_t>{2 * 12 * 10496}, nullptr,
+                      false, ExpertTierOptions{}, &files);
+    DeviceBuffer buffer(8 * 10496);
+    cudaStream_t transfer = nullptr;
+    require(cudaStreamCreateWithFlags(&transfer, cudaStreamNonBlocking) == cudaSuccess, "a stream");
+    if (lent) {
+        cache.lend(
+            std::vector<ExpertCache::Loan>{{.rank = 0, .base = buffer.p, .bytes = buffer.bytes}});
+    }
+    cache.hand_over(0);
+    cache.hand_over(1);
+    if (exchanged) { cache.exchange(); }
+    const auto source = [&](std::size_t l, int k, int e) {
+        return bytes[l * 3 + std::size_t(k)].data() + std::int64_t(e) * banks[l][k]->bytes;
+    };
+    // The expert's pinned bytes, all three projections or none, are its own.
+    const auto pinned = [&](std::size_t l, int e, const std::string& label) {
+        int held = 0;
+        for (int k = 0; k < 3; ++k) {
+            const void* at = cache.pinned(l, k, e);
+            held += at != nullptr;
+            require(at == banks[l][k]->located[std::size_t(e)].pinned,
+                    label + ": the location names the same bytes");
+            require(at == nullptr ||
+                        std::memcmp(at, source(l, k, e), std::size_t(banks[l][k]->bytes)) == 0,
+                    label + ": a pinned place holds another expert's bytes");
+        }
+        require(held == 0 || held == 3, label + ": a place holds whole experts");
+        return held == 3;
+    };
+    const auto check = [&](const std::string& label) {
+        require(cudaDeviceSynchronize() == cudaSuccess, label + ": the device failed");
+        int total = 0;
+        for (std::size_t l = 0; l < 2; ++l) {
+            for (int e = 0; e < kExperts; ++e) {
+                total += pinned(l, e, label);
+                for (int k = 0; k < 3; ++k) {
+                    const void* at = cache.cached(l, k, e);
+                    if (at == nullptr) { continue; }
+                    std::vector<std::uint8_t> read(std::size_t(banks[l][k]->bytes));
+                    require(cudaMemcpy(read.data(), at, read.size(), cudaMemcpyDeviceToHost) ==
+                                    cudaSuccess &&
+                                std::memcmp(read.data(), source(l, k, e), read.size()) == 0,
+                            label + ": a slot holds another expert's bytes");
+                }
+            }
+        }
+        return total;
+    };
+    std::mt19937 random{77U};
+    int from_files = 0;
+    for (int pass = 0; pass < 300; ++pass) {
+        if (lent && pass % 50 == 49) {
+            cache.reclaim(0, transfer);
+            cache.hold_places();
+            require(cudaMemsetAsync(buffer.p, 0xab, buffer.bytes, transfer) == cudaSuccess,
+                    "a wide pass writes the buffer");
+            cache.give_back(0, transfer);
+        }
+        for (std::size_t l = 0; l < 2; ++l) {
+            // Three experts of a window of 30 that moves by one each ten passes.
+            std::vector<std::int32_t> ids;
+            std::vector<unsigned char> in_use(kExperts, 0);
+            while (ids.size() < 3) {
+                const int e = (pass / 10 + int(random() % 30)) % kExperts;
+                if (in_use[std::size_t(e)]) { continue; }
+                in_use[std::size_t(e)] = 1;
+                ids.push_back(e);
+            }
+            // The device's misses enter first and their copies run last, as they may beside the CPU's
+            // reads: no place they copy from goes to another expert meanwhile.
+            struct Copy {
+                void* to;
+                const void* from;
+                std::size_t bytes;
+            };
+            std::vector<Copy> copies;
+            for (const std::size_t i : {1, 2, 0}) {
+                const int e = ids[i];
+                if (cache.cached(l, 0, e) != nullptr) { continue; }
+                const bool held = pinned(l, e, "a miss");
+                from_files += !held;
+                if (i == 0) { // the CPU's
+                    std::array<std::byte*, 3> to{};
+                    if (!cache.keep(l, e, in_use, to)) { continue; }
+                    require(!held, "the CPU keeps what host memory lacks");
+                    const bool read = pass > 250 || random() % 8 != 0;
+                    for (int k = 0; k < 3; ++k) {
+                        std::memcpy(to[std::size_t(k)], source(l, k, e),
+                                    std::size_t(banks[l][k]->bytes) / (read ? 1 : 2));
+                    }
+                    cache.kept(read);
+                    require(pinned(l, e, "kept") == read, "a failed read leaves the expert in the files");
+                    continue;
+                }
+                ExpertCache::Admitted out;
+                if (!cache.admit(l, e, in_use, out)) { continue; }
+                for (int k = 0; k < 3; ++k) {
+                    copies.push_back({out.slot[std::size_t(k)],
+                                      held ? cache.pinned(l, k, e) : source(l, k, e),
+                                      std::size_t(banks[l][k]->bytes)});
+                }
+            }
+            for (const Copy& copy : copies) {
+                require(cudaMemcpy(copy.to, copy.from, copy.bytes, cudaMemcpyHostToDevice) ==
+                            cudaSuccess,
+                        "copy an admitted expert");
+            }
+            cache.observe(l, ids, true);
+        }
+        cache.adapt();
+        if (pass % 20 == 0) { check("pass " + std::to_string(pass)); }
+    }
+    // Without misses the rounds come to rest; the last one's expert may still be on its way.
+    int held = 0;
+    for (int pass = 0; pass < 48 && (pass < 40 || held != 44); ++pass) {
+        require(cudaDeviceSynchronize() == cudaSuccess, "the last copies");
+        cache.adapt();
+        held = check("the end");
+    }
+    const auto stats = cache.stats();
+    std::cout << "experts exchanged=" << exchanged << " lent=" << lent << " files=" << from_files
+              << " returned=" << stats.returned << " kept=" << stats.kept << " pinned=" << held << '\n';
+    require(held == 44, "the pinned block keeps its experts");
+    require(exchanged == (stats.returned != 0) && exchanged == (stats.kept != 0),
+            "experts leave for host memory with the exchange alone");
+    cudaStreamDestroy(transfer);
+    return from_files;
+}
+
+void exchanged(DeviceContext& device) {
+    for (const bool lent : {false, true}) {
+        const int apart = exchange_passes(device, false, lent);
+        const int both  = exchange_passes(device, true, lent);
+        require(4 * both < 3 * apart, "the exchange spares more than a quarter of the reads");
+    }
+}
+
 void admissions(DeviceContext& device) {
     Model model;
     ExpertCache cache(device, model.layers(device), std::vector<std::uint64_t>{2 * 102400});
@@ -1179,6 +1351,7 @@ int main() {
         free_admissions(device);
         profile(device);
         located(device);
+        exchanged(device);
         loans(device);
         three_loans(device);
         elastic(device);

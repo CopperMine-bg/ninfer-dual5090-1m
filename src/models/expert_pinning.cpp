@@ -56,14 +56,17 @@ ExpertBlob stored_expert_blob(const artifact::Reader& reader,
     ExpertBlob blob;
     blob.bytes     = run.bytes;
     blob.zero_tail = zero_tail;
+    const std::uint64_t offset = artifact::object_offset(reader.directory().object(run.object));
     if (const std::byte* pinned = backing.pinned_bytes(run.object, run.begin, run.bytes)) {
         blob.pinned        = pinned;
         blob.pinned_device = backing.pinned_device_alias(pinned, std::size_t(run.bytes));
         blob.pinned_region =
             reinterpret_cast<std::uintptr_t>(backing.pinned_registration(pinned));
+        for (const auto& segment : reader.segments(offset + run.begin, run.bytes)) {
+            blob.stored.push_back({segment.file_index, segment.file_offset, segment.bytes});
+        }
         return blob;
     }
-    const std::uint64_t offset = artifact::object_offset(reader.directory().object(run.object));
     const std::byte* memory    = backing.locked_bytes(run.object, run.begin, run.bytes);
     for (const auto& segment : reader.segments(offset + run.begin, run.bytes)) {
         blob.extents.push_back({segment.file_index, segment.file_offset, segment.bytes, memory});

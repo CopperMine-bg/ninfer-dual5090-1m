@@ -427,7 +427,8 @@ An expert outside the block is copied from the locked block, or read from the
 artifact's files through the OS page cache past it, when a call needs it and no cache slot holds it. The expert profile
 (`--expert-profile`, embedded v4 counts or the built-in counts) keeps such reads rare: the block takes first the most
 routed experts past those the device cache will hold, since a miss falls on them, then the cached
-ones, and the rarest stay in the files. Without a profile the block holds the first experts in the
+ones, and the rarest stay in the files. From there on experts
+[trade places](#each-expert-in-the-cache-or-in-pinned-memory) between the cache and the block. Without a profile the block holds the first experts in the
 artifact's order. The results equal a run with every expert pinned and a disk run. Qwen3.8-Flash-Next
 UD-IQ3_XXS with its IQ4_NL table on an RTX 3090 (350 W, PCIe 4.0 x16, 24 GB, EPYC 7B12, automatic
 cache, DFlash2 with four drafts, equal tokens), prompt then decode speed; the two partial rows are
@@ -480,6 +481,36 @@ support a separate copy limit, the engine uses this path if either
 (`CUDA_DEVICE_MAX_CONNECTIONS` or `CUDA_DEVICE_MAX_COPY_CONNECTIONS`) is below eight.
 Ranks that share a service use mapped copies if any of them needs that path.
 The same rule applies to host and disk experts in other families that wait for copies inside a graph.
+
+### Each expert in the cache or in pinned memory
+
+Where the files hold some of the experts, the expert cache and the pinned block hold different
+ones. An expert from the files that leaves the cache is copied into the pinned place of one that the
+cache holds, or of the coldest one outside it. One that the CPU reads from the files is read into
+such a place. So the two memories together hold the experts in use, and the files are read only for
+those that neither has. Each pool of eight slots or more keeps a few free, so that misses seldom wait
+for an expert to leave. A miss that finds none free takes a slot at once, and the expert it held goes
+back to the files. The copies to the host run on a stream of their own, in the bus direction the
+misses leave idle. The places an expert can take are those of experts of its size on the same device.
+
+This needs no option and covers the host experts of every family. Experts in ordinary host memory
+stay there, since a miss on them reads no file: as `--expert-locked-mib` by default takes what the
+available memory holds, experts move only where RAM cannot hold them all. Flash-Next's MTP experts
+and its native (non-GGUF) banks keep their places. Nothing moves with `--expert-residency disk`,
+which pins no experts, or where the block holds them all. The results are those of a run with every
+expert pinned.
+
+An RTX 3090 (350 W, PCIe 4.0 x16, Ryzen 9 5900, 84 GB of RAM), `--expert-locked-mib 0`, one request,
+six greedy answers of 400 tokens. Decode speed in tok/s, the harmonic mean over the answers of two
+runs (Flash-Next from the page cache: of one, after a run that filled it); every run gave the same
+text:
+
+| Model, pinned experts | The files are in | Places fixed | Places shared | Every expert pinned |
+|---|---|---:|---:|---:|
+| Mistral 5 Nano, 25,600 MiB | page cache | 84.3 | 92.0 | 109.2 |
+| | SSD | 52.3 | 83.1 | |
+| Qwen3.8-Flash-Next Q2_0, 16,384 MiB | page cache | 142.0 | 145.5 | 156.3 |
+| | SSD | 97.2 | 133.7 | |
 
 ## The CPU share
 

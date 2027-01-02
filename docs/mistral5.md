@@ -26,7 +26,10 @@ starts the API server. Choose the expert placement for your machine.
 
 - `--expert-residency host` keeps 44.6 GiB of routed text experts in pinned RAM. Use
   `--expert-host-mib N` to cap pinned experts. The experts routed most often are pinned first; the
-  rarest stay in locked host memory (`--expert-locked-mib`) or are read from the file.
+  rarest stay in locked host memory (`--expert-locked-mib`) or are read from the file. An expert the
+  file holds that leaves the GPU's cache goes to
+  [pinned RAM](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#each-expert-in-the-cache-or-in-pinned-memory),
+  so the GPU and the RAM together need to hold the experts once.
 - `--expert-residency disk` reads selected experts from the file into bounded buffers, [through the
   system's page cache](https://iamwavecut.github.io/ninfer-all/docs/expert-disk-reads.html#how-the-experts-are-read).
   Use a fast local SSD, or a machine with about 60 GiB of free RAM for the file.

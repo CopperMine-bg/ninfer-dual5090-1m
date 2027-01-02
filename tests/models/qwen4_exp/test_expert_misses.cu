@@ -1110,9 +1110,19 @@ void failed_read(DeviceContext& device, cudaStream_t stream, const std::string& 
     std::array<const void*, kExperts> table{};
     f.tables[0].copy_to_host(table.data(), sizeof(table));
     for (int e = 0; e < kExperts; ++e) {
-        if (f.locations[0][std::size_t(e)].pinned != nullptr) { continue; }
-        expect(f.cache->cached(0, 0, e) == nullptr && table[std::size_t(e)] == nullptr,
-               label + ": an expert whose read failed is out of the cache");
+        for (int k = 0; k < 3; ++k) {
+            const auto& at    = f.locations[std::size_t(k)][std::size_t(e)];
+            const void* entry = f.cache->cached(0, k, e);
+            if (at.pinned == nullptr) {
+                expect(entry == nullptr && (k != 0 || table[std::size_t(e)] == nullptr),
+                       label + ": an expert whose read failed is out of the cache");
+            } else if (entry != nullptr) {
+                std::vector<std::byte> held(at.bytes);
+                CUDA_CHECK(cudaMemcpy(held.data(), entry, held.size(), cudaMemcpyDeviceToHost));
+                expect(std::memcmp(held.data(), at.pinned, held.size()) == 0,
+                       label + ": an expert that stays in the cache has its bytes");
+            }
+        }
     }
 }
 

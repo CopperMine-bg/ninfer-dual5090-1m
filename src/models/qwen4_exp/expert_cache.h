@@ -27,6 +27,13 @@
 // them. Such an expert has no host bytes and a null table entry while no slot holds it, which no
 // kernel may read.
 //
+// Once startup is over such a cache shares the experts out between its slots and the pinned block
+// (exchange): an expert the files hold that leaves a text layer's slot is copied into the pinned
+// bytes of one a slot holds, or of the coldest one outside the cache, and one that the CPU reads from
+// the files is read there. So each expert of the two memories is in one of them, and a later miss on
+// it reads pinned memory. An expert leaves ahead of the misses that need its slot, beside the next
+// pass. The draft may run while a round ends, so the MTP block's experts stay out of this.
+//
 // An expert may live in device memory for good (ExpertBank::fixed: TernaryNet's experts whose gate
 // and up are P5_1, beside a layer's T3_2 ones). It counts as cached and takes no slot. The other
 // experts' down matrices may still be of both formats (ExpertBank::p51).
@@ -63,7 +70,8 @@ struct ExpertBank {
     void* table = nullptr;         // the device table the kernels read
     std::vector<const void*> device; // device aliases for host entries, if distinct
     // Where the experts with a null `host` lie in the files; empty when the block holds them all.
-    std::span<const ExpertLocation> located;
+    // exchange() keeps the pinned bytes they name current.
+    std::span<ExpertLocation> located;
     P51Experts p51; // the experts with longer rows; `device` holds their marked entries
 
     [[nodiscard]] std::int64_t bytes_of(std::size_t expert) const {
@@ -100,6 +108,8 @@ struct ExpertCacheStats {
     std::uint64_t cache_read_bytes     = 0;
     std::uint64_t cache_grown_bytes    = 0;
     std::uint64_t cache_released_bytes = 0;
+    std::uint64_t returned = 0; // experts that left their slots for pinned memory (exchange)
+    std::uint64_t kept     = 0; // and those the CPU's reads left there
 };
 
 class ExpertCache {
@@ -227,6 +237,22 @@ public:
     // The device tables (gate, up, down) of `layer`.
     [[nodiscard]] std::array<void*, 3> tables(std::size_t layer) const;
 
+    // After startup, when the pinned block holds some of the experts: adapt() and keep() move
+    // experts of the handed-over text layers into pinned places from now on.
+    void exchange();
+    // Projection k of `expert` in pinned memory now; null for one in the files.
+    [[nodiscard]] const void* pinned(std::size_t layer, int k, std::int32_t expert) const;
+    // A prompt's calls copy from pinned memory, maybe past their pass: no place changes hands until
+    // the next adapt(), before which the caller waits for those copies.
+    void hold_places();
+    [[nodiscard]] bool places_held() const;
+    // Pinned places for an expert only the files hold, which the call of `layer` (its routes
+    // `in_use`) reads on the CPU: the caller reads the projections into `to`, then reports with
+    // kept() whether every such read since the last report succeeded. False: no place.
+    bool keep(std::size_t layer, std::int32_t expert, std::span<const unsigned char> in_use,
+              std::array<std::byte*, 3>& to);
+    void kept(bool read);
+
 private:
     struct Layer;
     void upload(Layer& layer, cudaStream_t stream);
@@ -288,6 +314,55 @@ private:
     void wait_side(std::size_t rank);
     // The slot of `expert` is free again and the expert out of the cache.
     void drop(Layer& layer, std::size_t index, std::int32_t expert);
+
+    // The pinned bytes of an expert's three projections, which another expert of its sizes may take
+    // over. STQ experts have no up bank: its place is the gate's.
+    struct Place {
+        std::array<std::byte*, 3> host{};
+        std::array<const std::byte*, 3> device{}; // the aliases kernels read, if distinct
+    };
+
+    // An expert on its way to `place`: from slot `from`, which is free again afterwards with `frees`,
+    // or from the files by the CPU (from < 0).
+    struct Leaving {
+        std::size_t layer   = 0;
+        std::int32_t expert = -1, from = -1;
+        bool frees          = false;
+        Place place;
+        cudaEvent_t landed = nullptr;
+    };
+
+    [[nodiscard]] bool in_files(const Layer& layer, std::int32_t expert) const;
+    [[nodiscard]] bool gives(std::size_t index, std::int32_t expert) const;
+    void offer(std::size_t index, std::int32_t expert); // lists one that gives its place
+    // A place for `expert` of layer `index`, whose former expert lies in the files from now on: a
+    // spare one, else that of the expert that entered a slot last, whose own leaving is the furthest
+    // away, else that of the coldest one outside the cache, if it is colder than `expert` or the call
+    // that runs routes that one (`in_use`, its layer's routes).
+    std::optional<Place> take_place(std::size_t index, std::int32_t expert,
+                                    std::span<const unsigned char> in_use);
+    // The coldest experts of the text layers leave until each layer has the free slots that the
+    // misses of a pass take.
+    void make_room();
+    // Queues the copies of leaving_ that are not on their way, and has each rank's side stream wait
+    // for them.
+    void send_leaving();
+    // Those that have landed lie in their places, their slots free; with `rank`, whose copies the
+    // caller has waited for, all of it.
+    void land_leaving(std::optional<std::size_t> rank = std::nullopt);
+    void finish_leaving(std::size_t rank);
+    void settle(const Leaving& leaving);
+
+    bool exchange_ = false, places_held_ = false;
+    std::vector<cudaStream_t> back_; // by rank: the copies to host memory
+    std::vector<Leaving> leaving_, keeping_;
+    std::vector<std::vector<std::uint32_t>> group_; // [layer][expert]: who can take whose place
+    // By group: experts in slots whose places may go, the last admitted last, and places without an
+    // expert. entered_: admitted since the last adapt, whose copies may still read their places.
+    std::vector<std::vector<std::pair<std::uint32_t, std::int32_t>>> givers_;
+    std::vector<std::vector<unsigned char>> listed_; // [layer][expert]: whether givers_ has it
+    std::vector<std::vector<Place>> spare_places_;
+    std::vector<std::pair<std::uint32_t, std::int32_t>> entered_;
 
     std::vector<Copy> copies_;          // a round's copies in flight
     // The last round's swaps that no pass has started yet, best gain first, and how many of them a

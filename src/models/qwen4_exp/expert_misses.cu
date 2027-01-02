@@ -351,9 +351,9 @@ struct ExpertMisses::Impl {
     std::vector<FileRead> file_reads;
     std::vector<FileCopy> file_copies;
     // The layer's experts the request put into cache slots whose bytes are still to be read; with
-    // the stream, every admission since the last reads (a copy from pinned memory may wait for
-    // the request's copy kernel, which a failed read never publishes), whose entries the stream's
-    // next table upload would otherwise name.
+    // the stream or the copy kernel, every admission of the request: a copy from pinned memory waits
+    // for the kernel, which a failed read never publishes, and the next table upload would
+    // otherwise name its slot.
     std::vector<std::int32_t> file_admissions;
     // Whether some disk expert lies in host memory, in the pinned or the locked block.
     bool partly_pinned = false;
@@ -750,7 +750,10 @@ struct ExpertMisses::Impl {
     // more requests than there may be workers, and a wide call's, which overlap the workers'
     // products. A failed read leaves the request's admissions out of the cache.
     void read_files(std::uint32_t layer, Rank& rank, bool wide = false) {
-        if (file_reads.empty()) { return; }
+        if (file_reads.empty()) {
+            file_admissions.clear();
+            return;
+        }
         const auto started = now_ns();
         try {
             if (pool && !wide && !read_pool->from_drive()) {
@@ -1435,7 +1438,7 @@ struct ExpertMisses::Impl {
             tables[std::size_t(k) * kMaxExperts + std::size_t(e)] = entry[std::size_t(k)];
             bytes += matrix;
         }
-        if (!pinned || stream) { file_admissions.push_back(e); }
+        if (!pinned || stream || kernel) { file_admissions.push_back(e); }
         const auto own = tables_of(layer_index);
         patches[patch_count++] =
             TablePatch{{own[0], own[1], own[2]}, e, {entry[0], entry[1], entry[2]}};
@@ -1623,6 +1626,7 @@ struct ExpertMisses::Impl {
             cpu_until.store(now_ns() + kCpuSpinNs, std::memory_order_relaxed);
             if (disk) { choose(); }
             cpu_experts.resize(cpu_count);
+            bool keeping = false;
             for (std::size_t i = 0; i < cpu_count; ++i) {
                 CpuExpert& job = cpu_experts[i];
                 job.expert     = order[gpu_count + i].second;
@@ -1637,16 +1641,33 @@ struct ExpertMisses::Impl {
                 cpu_pairs += job.pairs.size();
                 cpu_work_done += ExpertSplit::cpu_work(expert_megabytes(layer, job.expert),
                                                        int(job.pairs.size()));
+                // One that only the files hold is read into pinned memory to stay, if it gets a
+                // place there.
+                std::array<std::byte*, 3> place{};
+                const bool kept = cache && disk && cache->keep(layer_index, job.expert, in_use, place);
+                keeping         = keeping || kept;
                 for (int k = 0; k < 3; ++k) {
                     const auto& proj = layer.projections[std::size_t(k)];
                     const void* bytes = cpu_source(proj, job.expert);
                     if (bytes == nullptr && proj.bytes_of(job.expert) != 0) {
-                        bytes = fetch(proj, job.expert, file_staging, file_used);
+                        if (kept) {
+                            bytes = place[std::size_t(k)];
+                            reader->plan(proj.located[std::size_t(job.expert)],
+                                         place[std::size_t(k)], file_reads);
+                        } else {
+                            bytes = fetch(proj, job.expert, file_staging, file_used);
+                        }
                     }
                     job.bytes[std::size_t(k)] = static_cast<const std::uint8_t*>(bytes);
                 }
             }
-            read_files(layer_index, rank);
+            try {
+                read_files(layer_index, rank);
+            } catch (...) {
+                if (keeping) { cache->kept(false); }
+                throw;
+            }
+            if (keeping) { cache->kept(true); }
             const double microseconds = compute(layer, rank, tokens, [&] {
                 if (!disk) { choose(); }
                 publish();
