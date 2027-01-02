@@ -143,10 +143,10 @@ EXPECTED_HEADER = {
     "qwen4exp.embedding_length_per_layer_input": NGRAM_WIDTH,
 }
 
-# What a tensor may be stored as: a ggml block matrix or BF16 ("matrix"), or a direct vector.
+# What a tensor may be stored as: a ggml block matrix or BF16 ("matrix"), or "direct" words. A
+# direct vector may also be blocks, whose values it takes: genomechan's GSQ-RCO builds quantize the
+# shared expert's gates and the MTP block's norms.
 MATRIX = "matrix"
-# The shared expert's gate, a vector: words, or blocks (GSQ-RCO's builds), whose values it takes.
-SHARED_GATE = "shared gate"
 DIRECT = (TYPE_F32, TYPE_F16, TYPE_BF16)
 
 # The MTP block of an MTP GGUF (Unsloth's `MTP/mtp-Qwen3.8-Flash-Next-shared-*.gguf`): the trailing
@@ -356,7 +356,7 @@ def expected_tensors(
             n_exp, e_w, s_w = g["experts"], g["expert_width"], g["shared_width"]
             out |= {
                 p + "ffn_gate_inp.weight": ((n_exp, hidden), MATRIX),
-                p + "ffn_gate_inp_shexp.weight": ((hidden,), SHARED_GATE),
+                p + "ffn_gate_inp_shexp.weight": ((hidden,), "direct"),
                 p + "ffn_gate_shexp.weight": ((s_w, hidden), MATRIX),
                 p + "ffn_up_shexp.weight": ((s_w, hidden), MATRIX),
                 p + "ffn_down_shexp.weight": ((hidden, s_w), MATRIX),
@@ -461,7 +461,7 @@ def _qsa_layer(p: str, experts: int, g: dict | None = None,
         p + "indexer.q_norm.weight": ((idx_dim,), "direct"),
         p + "indexer.k_norm.weight": ((idx_dim,), "direct"),
         p + "ffn_gate_inp.weight": ((experts, hidden), MATRIX),
-        p + "ffn_gate_inp_shexp.weight": ((hidden,), SHARED_GATE),
+        p + "ffn_gate_inp_shexp.weight": ((hidden,), "direct"),
         p + "ffn_gate_exps.weight": ((experts, expert_width, hidden), MATRIX),
         p + "ffn_up_exps.weight": ((experts, expert_width, hidden), MATRIX),
         p + "ffn_down_exps.weight": ((experts, hidden, expert_width), MATRIX),
@@ -492,10 +492,10 @@ def expected_mtp_tensors(experts: int = EXPERTS, *, config: dict | None = None,
     }
 
 
-def _stored(info, kind: str) -> bool:
+def _stored(info, kind: str, shape: tuple[int, ...]) -> bool:
     if kind == "words":
         return info.type_id == TYPE_I32
-    if kind in (MATRIX, SHARED_GATE):
+    if kind == MATRIX or len(shape) == 1:
         return info.type_id in GGUF_FORMATS_BY_TYPE or info.type_id in DIRECT
     return info.type_id in DIRECT
 
@@ -630,8 +630,8 @@ def validate(gguf: GGUFFile, config: dict, source_layers: tuple[int, ...] | None
     for name, (shape, kind) in expected.items():
         info = gguf.tensors[name]
         # A vector may be stored as a one-row matrix (Strata's skeleton keeps ffn_gate_inp_shexp so).
-        vector = kind != MATRIX and len(shape) == 1 and info.shape == (1, *shape)
-        if (info.shape != shape and not vector) or not _stored(info, kind):
+        vector = kind == "direct" and len(shape) == 1 and info.shape == (1, *shape)
+        if (info.shape != shape and not vector) or not _stored(info, kind, shape):
             raise ValueError(f"{gguf.path}: {name} is {info.type_name} {info.shape}")
     rotations = read_rotations(gguf)
     if _rotation_config(rotations) != {key: config[key] for key in ROTATION_FIELDS if key in config
@@ -702,8 +702,8 @@ def validate_mtp(gguf: GGUFFile, experts: int, config: dict | None = None) -> No
         info = gguf.tensors[name]
         # A vector may be stored as a one-row matrix, as in the text layers (Unsloth's UD-Q8_K_XL
         # stores the MTP block's ffn_gate_inp_shexp so).
-        vector = kind != MATRIX and len(shape) == 1 and info.shape == (1, *shape)
-        if (info.shape != shape and not vector) or not _stored(info, kind):
+        vector = kind == "direct" and len(shape) == 1 and info.shape == (1, *shape)
+        if (info.shape != shape and not vector) or not _stored(info, kind, shape):
             raise ValueError(f"{gguf.path}: {name} is {info.type_name} {info.shape}")
     if gguf.truncated():
         raise ValueError(f"{gguf.path}: the data section is truncated")
@@ -741,22 +741,18 @@ def rotation_signs(gguf: GGUFFile, layers: int, hidden: int, width: int) -> dict
 
 
 def _words(gguf: GGUFFile, tensor: str) -> np.ndarray:
-    """A direct tensor's values as float32, row-major."""
+    """A direct tensor's values as float32, row-major; a vector's may be stored in blocks."""
 
-    return gguf.read_direct(tensor)
+    info = gguf.info(tensor)
+    if info.type_id in DIRECT:
+        return gguf.read_direct(tensor)
+    refuse_rotated(gguf.kv, tensor)
+    blocks = gguf.tensor_bytes(tensor).reshape(1, -1)
+    return dequantize_blocks(info.type_id, blocks).numpy().reshape(info.shape)
 
 
 def _direct(values: np.ndarray, dtype: torch.dtype, label: str) -> LogicalSource:
     return array_source(torch.from_numpy(np.array(values, copy=True)).to(dtype), label)
-
-
-def _shared_gate(gguf: GGUFFile, tensor: str, hidden: int) -> np.ndarray:
-    """The shared expert's gate as one row: its words, or the values of its blocks."""
-
-    if gguf.info(tensor).type_id in DIRECT:
-        return _words(gguf, tensor).reshape(1, hidden)
-    refuse_rotated(gguf.kv, tensor)
-    return dequantize_blocks(gguf.info(tensor).type_id, gguf.tensor_bytes(tensor).reshape(1, -1)).numpy()
 
 
 def _norm(gguf: GGUFFile, tensor: str, zero_centred: bool) -> LogicalSource:
@@ -944,7 +940,7 @@ def _moe_sources(out: dict, gguf: GGUFFile, g: str, m: str, experts: int,
                  rotations: Rotations | None = None) -> None:
     out[m + "router"] = matrix_source(gguf, g + "ffn_gate_inp.weight", (experts, hidden), rows())
     out[m + "shared_score"] = (
-        _direct(_shared_gate(gguf, g + "ffn_gate_inp_shexp.weight", hidden),
+        _direct(_words(gguf, g + "ffn_gate_inp_shexp.weight").reshape(1, hidden),
                 torch.bfloat16, g + "ffn_gate_inp_shexp.weight"),
         False,
     )

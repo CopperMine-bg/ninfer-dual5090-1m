@@ -412,13 +412,13 @@ def _a3b_like_config():
 
 def _a3b_like_gguf(path, config, fused: bool, row_vectors: bool = False, extra=None,
                    stored=lambda name, shape: None, divide=lambda values: values,
-                   stored_vectors=None):
+                   block_vectors=None):
     """The model's two layers and its MTP block (block 2) in one GGUF, as Unsloth's Qwen4 releases
     store them; `fused` writes llama.cpp's concatenated matrices from the same values, and
     `row_vectors` the shared-expert gate vectors as one-row matrices (as UD-Q8_K_XL stores them).
     `extra` adds metadata, `stored` gives a tensor's type and bytes in place of BF16 words,
-    `divide` returns the tensors by name as the file has them, and `stored_vectors` holds Q8_0
-    bytes of direct vectors."""
+    `divide` returns the tensors by name as the file has them, and `block_vectors` holds the
+    Q8_0 bytes of direct tensors."""
 
     kv = {
         "general.architecture": "qwen4exp", "qwen4exp.block_count": 3,
@@ -463,8 +463,8 @@ def _a3b_like_gguf(path, config, fused: bool, row_vectors: bool = False, extra=N
     values = divide(values)
     tensors = []
     for name, array in values.items():
-        if name in (stored_vectors or {}):
-            tensors.append((name, array.shape, TYPE_Q8_0, stored_vectors[name]))
+        if name in (block_vectors or {}):
+            tensors.append((name, array.shape, TYPE_Q8_0, block_vectors[name]))
         elif name.endswith("ssm_a") or expected.get(name, (None, "matrix"))[1] == "direct":
             tensors.append((name, array.shape, qwen4_exp_gguf.TYPE_F32, array.tobytes()))
         elif (given := stored(name, array.shape)) is not None:
@@ -504,32 +504,40 @@ def test_shared_gate_vectors_stored_as_one_row_matrices(tmp_path):
         assert torch.equal(found[True][name], expected), name
 
 
-def test_shared_gate_vectors_stored_in_blocks(tmp_path):
-    # GSQ-RCO's builds quantize the shared expert's gate, the MTP block's too: both validators take
-    # the blocks and the parameter holds their values in BF16. Any other vector stays words.
+def test_vectors_stored_in_blocks(tmp_path):
+    # genomechan's GSQ-RCO builds quantize the shared expert's gates and the MTP block's norms: both
+    # validators take the blocks, and the parameters hold their values. A convolution stays words.
     config = _a3b_like_config()
-    gates = {f"blk.{block}.ffn_gate_inp_shexp.weight" for block in range(3)}
-    blocks = {name: np.random.default_rng(index).integers(0, 256, size=(1, 34), dtype=np.uint8)
-              for index, name in enumerate(sorted(gates))}
-    for value in blocks.values():
-        value[:, :2] = np.array([0.01], dtype="<f2").view(np.uint8)
-    path = tmp_path / "gates.gguf"
-    _a3b_like_gguf(path, config, False, stored=lambda name, shape: (
-        (TYPE_Q8_0, blocks[name].tobytes()) if name in gates else None))
+    gates = {f"blk.{block}.ffn_gate_inp_shexp.weight": 32 for block in range(3)}
+    norms = {"blk.2.hc_attn_norm.weight": 64, "blk.2.nextn.hc_head_norm.weight": 64}
+    generator = np.random.default_rng(6)
+    blocks = {}
+    for name, count in (gates | norms).items():
+        value = generator.integers(0, 256, size=(count // 32, 34), dtype=np.uint8)
+        value[:, :2] = np.full((count // 32, 1), 0.01, dtype="<f2").view(np.uint8)
+        blocks[name] = value.reshape(1, -1)
+    path = tmp_path / "vectors.gguf"
+    raw = {name: value.tobytes() for name, value in blocks.items()}
+    _a3b_like_gguf(path, config, False, block_vectors=raw)
     with GGUFFile(path) as gguf:
         qwen4_exp_gguf.validate(gguf, config)
         qwen4_exp_gguf.validate_mtp(gguf, 4, config)
         found = (qwen4_exp_gguf.text_sources(gguf, config)
                  | qwen4_exp_gguf.mtp_sources(gguf, 4, config=config))
-        for block, name in enumerate(("text/layers/0/", "text/layers/1/", "mtp/layer/")):
-            source, encoded = found[name + "moe/shared_score"]
-            expected = torch.from_numpy(gguf_blocks.dequantize_q8_0(
-                blocks[f"blk.{block}.ffn_gate_inp_shexp.weight"]))
-            assert not encoded and source.shape == (1, 32)
-            assert torch.equal(source.values(0, 32).reshape(1, 32), expected.to(torch.bfloat16))
-    norm = bytes(2 * 34)  # the two streams' 64 values
-    _a3b_like_gguf(path, config, False, stored_vectors={"blk.0.hc_attn_norm.weight": norm})
-    with GGUFFile(path) as gguf, pytest.raises(ValueError, match="hc_attn_norm.weight is Q8_0"):
+        places = {"blk.0.ffn_gate_inp_shexp.weight": "text/layers/0/moe/shared_score",
+                  "blk.1.ffn_gate_inp_shexp.weight": "text/layers/1/moe/shared_score",
+                  "blk.2.ffn_gate_inp_shexp.weight": "mtp/layer/moe/shared_score",
+                  "blk.2.hc_attn_norm.weight": "mtp/layer/attn_hc/norm",
+                  "blk.2.nextn.hc_head_norm.weight": "mtp/final_mixer/norm"}
+        for tensor, name in places.items():
+            source, encoded = found[name]
+            values = torch.from_numpy(gguf_blocks.dequantize_q8_0(blocks[tensor])).reshape(-1)
+            # llama.cpp stores a zero-centred norm as 1 + w.
+            expected = (values - 1 if tensor in norms else values).to(torch.bfloat16)
+            assert not encoded
+            assert torch.equal(source.values(0, values.numel()).reshape(-1), expected), name
+    _a3b_like_gguf(path, config, False, block_vectors={"blk.0.ssm_conv1d.weight": bytes(4 * 34)})
+    with GGUFFile(path) as gguf, pytest.raises(ValueError, match="ssm_conv1d.weight is Q8_0"):
         qwen4_exp_gguf.validate(gguf, config)
 
 
