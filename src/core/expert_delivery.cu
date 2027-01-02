@@ -29,6 +29,7 @@
 #include <exception>
 #include <functional>
 #include <limits>
+#include <map>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -595,6 +596,7 @@ struct ExpertDelivery::Impl {
         // Some expert lies only in the files; some pinned place may take another expert.
         bool filed = false, givable = false;
         std::vector<std::uint64_t> largest, largest_tail;
+        keep_shared_places(specs);
         for (const auto& layer : specs) {
             expert_count += layer.experts.size();
             if (layer.experts.empty() || layer.aliases.empty()) {
@@ -1167,6 +1169,24 @@ struct ExpertDelivery::Impl {
         return std::ranges::all_of(expert, [](const ExpertBlob& blob) {
             return blob.pinned != nullptr && !blob.stored.empty();
         });
+    }
+
+    // A pinned place that several experts read (an artifact may store equal layers once) keeps its
+    // bytes: in the cache for one layer, the expert may still miss in another.
+    static void keep_shared_places(std::vector<ExpertDeliveryLayer>& specs) {
+        std::map<const void*, std::vector<ExpertBlob>*> readers;
+        for (auto& layer : specs) {
+            for (auto& expert : layer.experts) {
+                for (std::size_t b = 0; b < expert.size(); ++b) {
+                    if (expert[b].pinned == nullptr) { continue; }
+                    auto* first = readers.try_emplace(expert[b].pinned, &expert).first->second;
+                    if (first == &expert) { continue; }
+                    for (auto* reader : {first, &expert}) {
+                        for (auto& blob : *reader) { blob.stored.clear(); }
+                    }
+                }
+            }
+        }
     }
 
     // What a miss on the expert costs, by where its bytes lie.

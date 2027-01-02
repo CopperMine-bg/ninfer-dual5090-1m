@@ -6,6 +6,8 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <set>
+#include <utility>
 
 namespace ninfer::models {
 
@@ -44,9 +46,13 @@ void order_pinned_experts(artifact::MaterializationPlan& plan, DeviceContext& de
         cache += free > weights ? (free - weights) / 2 : 0;
     }
     cache = std::min(cache, options.cache_bytes.value_or(cache));
+    std::set<std::pair<std::size_t, std::uint64_t>> taken; // layers may share an object
     for (const auto& [layer, expert] : pinning_order(*profile, cache / (bytes / count))) {
-        const ExpertPieces& pieces = experts[layer][expert];
-        plan.pinned_pieces.insert(plan.pinned_pieces.end(), pieces.begin(), pieces.end());
+        for (const auto& piece : experts[layer][expert]) {
+            if (taken.emplace(piece.object.index, piece.begin).second) {
+                plan.pinned_pieces.push_back(piece);
+            }
+        }
     }
 }
 

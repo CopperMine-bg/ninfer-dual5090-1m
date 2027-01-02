@@ -52,6 +52,11 @@ counts. An older engine still needs to support the model and its numeric formats
 - Use `--expert-layout tiles` or `--expert-layout rows` on a Mistral 5 Nano artifact to store its
   experts' `w2` [by column](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#expert-columns) or by row.
   The values and the file size stay the same.
+- Use `--share-equal` to store tensors of equal bytes once. Agnes-3.1 repeats a group of four blocks
+  three times, so its [artifacts](https://iamwavecut.github.io/ninfer-all/docs/qwen4-conversion.html#repeated-blocks)
+  then hold 40 blocks of 48 or 48 of 56, in the file and in memory. Both parameters name the tensor that
+  stays, and the results do not change. It reads the digests of a v4 input and leaves tensors below
+  64 KiB as they are.
 - To test physical order, use a trace with one JSON object per line. Each record supplies
   `artifact_id`, `layer` (for example `text/layers/0/moe`), `phase` (`prefill`, `decode` or
   `verify`), and the list `experts` or `misses`. Aggregate profile counts alone cannot

@@ -8,6 +8,7 @@
 #include <numeric>
 #include <set>
 #include <stdexcept>
+#include <utility>
 
 namespace ninfer::models {
 
@@ -20,6 +21,24 @@ std::uint64_t stored_bytes(const artifact::Reader& reader,
     }
     std::uint64_t total = 0;
     for (const std::size_t index : objects) {
+        total += artifact::object_bytes(reader.directory().object(artifact::ObjectHandle{index}));
+    }
+    return total;
+}
+
+std::uint64_t layered_bytes(const artifact::Reader& reader,
+                            const std::function<bool(std::string_view)>& picked) {
+    std::set<std::pair<std::size_t, std::string_view>> objects;
+    for (const auto& [name, binding] : reader.directory().bindings) {
+        if (!picked(name)) { continue; }
+        constexpr std::string_view kLayers = "text/layers/";
+        const std::string_view all         = name;
+        const auto layer = all.starts_with(kLayers) ? all.substr(0, all.find('/', kLayers.size()))
+                                                    : std::string_view{};
+        for (const auto& part : binding.parts) { objects.emplace(part.object.index, layer); }
+    }
+    std::uint64_t total = 0;
+    for (const auto& [index, layer] : objects) {
         total += artifact::object_bytes(reader.directory().object(artifact::ObjectHandle{index}));
     }
     return total;
@@ -60,9 +79,9 @@ std::vector<double> default_expert_split(const artifact::Reader& reader,
         throw std::invalid_argument("an expert split needs the free bytes and speed of each rank");
     }
     const std::uint64_t divided =
-        stored_bytes(reader, [&](std::string_view name) { return loaded(name) && expert(name); });
+        layered_bytes(reader, [&](std::string_view name) { return loaded(name) && expert(name); });
     const std::uint64_t first =
-        stored_bytes(reader, [&](std::string_view name) { return loaded(name) && !expert(name); });
+        layered_bytes(reader, [&](std::string_view name) { return loaded(name) && !expert(name); });
     if (divided == 0) { return std::vector<double>(speed.begin(), speed.end()); }
     return fill_shares(speed, expert_capacities(free_bytes, first, divided, reserve));
 }
