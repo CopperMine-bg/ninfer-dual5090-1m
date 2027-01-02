@@ -71,6 +71,9 @@ namespace {
 // an RTX 5090, Gemma 4 26B-A4B and Qwen3.6-35B-A3B up to 2% and 5% on the RTX 5090; one expert a
 // call was as fast as 4 MiB, and disk experts kept their rate (docs/flash-experts.md).
 constexpr std::uint64_t kRoundBytes = 4ULL << 20;
+// The cache slots a pool keeps free at most for the misses of the calls that run while the experts
+// they replace are copied out (ExpertDeliveryOptions::exchange).
+constexpr std::uint32_t kReserve = 32;
 // The experts of a round a replayed call takes along at most, within kRoundBytes.
 constexpr std::size_t kListedRounds = 64;
 // A replayed call's lists of copies take turns in as many parts of the replay staging, or in the
@@ -325,6 +328,7 @@ struct ExpertDelivery::Impl {
         // the bank whose layout they address (-1: none).
         std::vector<std::int32_t> lent_of;
         std::vector<std::int8_t> bank_of;
+        std::vector<unsigned char> listed; // of each expert: whether `givers` has it
     };
     struct Bank {
         std::int64_t layer = -1;
@@ -372,6 +376,22 @@ struct ExpertDelivery::Impl {
         std::size_t layer;
         std::int32_t expert, slot;
         cudaEvent_t landed = nullptr; // a round's copy; null: a promotion, ordered on `copies`
+    };
+    // A blob's pinned bytes, whichever expert's they are (ExpertDeliveryOptions::exchange).
+    struct Place {
+        std::byte* pinned         = nullptr;
+        const void* pinned_device = nullptr;
+        std::uintptr_t region     = 0;
+    };
+    // An expert that left the cache for a pinned place: its slot serves nobody, and misses read the
+    // files, until the copy has landed. `issued`: false until the copy is on its way. Without a slot:
+    // one that the CPU's share of the served call reads from the files into its place.
+    struct Returning {
+        std::size_t layer = 0;
+        std::int32_t expert = -1, slot = -1;
+        std::vector<Place> places; // per blob
+        cudaEvent_t landed = nullptr; // null: a replayed call's list carried it
+        bool issued = false;
     };
     // A host-to-device copy of contiguous bytes from one pinned range or a run of file extents.
     struct Piece {
@@ -432,7 +452,16 @@ struct ExpertDelivery::Impl {
     std::unique_ptr<ExpertTier> tier;
     std::int64_t last_narrow = -1;
     std::vector<Deferred> queued;
-    cudaStream_t rounds = nullptr;
+    // The exchange: whether it runs, the slots each pool keeps free for misses, the experts on
+    // their way to a pinned place, and by pool the cached experts that can give theirs, the last
+    // admitted last, with those a call has admitted since, whose places its copies may still read.
+    bool exchange = false;
+    std::vector<std::uint32_t> reserve;
+    std::vector<Returning> returning;
+    std::vector<std::vector<std::pair<std::uint32_t, std::int32_t>>> givers;
+    std::vector<std::pair<std::uint32_t, std::int32_t>> admitted;
+    bool torn = false; // a call failed: copies to pinned places may not have run
+    cudaStream_t rounds = nullptr, returns = nullptr;
     std::vector<cudaEvent_t> spare_events;
     std::unique_ptr<PinnedHostBuffer> round_staging; // disk experts: a call's round reads
     cudaEvent_t round_staged = nullptr;               // the staging's last copies
@@ -563,6 +592,8 @@ struct ExpertDelivery::Impl {
         }
         // `held`: some extent lies in host memory; `in_memory`: some expert or extent does.
         bool disk = false, held = false, in_memory = false;
+        // Some expert lies only in the files; some pinned place may take another expert.
+        bool filed = false, givable = false;
         std::vector<std::uint64_t> largest, largest_tail;
         for (const auto& layer : specs) {
             expert_count += layer.experts.size();
@@ -602,7 +633,10 @@ struct ExpertDelivery::Impl {
                     largest[b]      = std::max(largest[b], blob.bytes);
                     largest_tail[b] = std::max(largest_tail[b], blob.zero_tail);
                     disk |= !blob.extents.empty();
-                    for (const auto& extent : blob.extents) { held |= extent.memory != nullptr; }
+                    givable |= !blob.stored.empty();
+                    for (const auto& extent : blob.extents) {
+                        (extent.memory != nullptr ? held : filed) = true;
+                    }
                     in_memory |= held || blob.pinned != nullptr;
                 }
                 for (const auto& alias : layer.aliases) {
@@ -635,8 +669,9 @@ struct ExpertDelivery::Impl {
                 std::size_t pieces = 0;
                 for (const auto& blob : expert) {
                     bytes += blob.bytes;
-                    pieces += 1 + std::max<std::size_t>(blob.extents.size(), 1);
-                    for (const auto& extent : blob.extents) {
+                    const auto& extents = file_extents(blob);
+                    pieces += 1 + std::max<std::size_t>(extents.size(), 1);
+                    for (const auto& extent : extents) {
                         cover += direct_cover(extent.offset, extent.bytes);
                     }
                 }
@@ -684,6 +719,7 @@ struct ExpertDelivery::Impl {
             layer.slot_of.assign(count, -1);
             layer.lent_of.assign(count, -1);
             layer.bank_of.assign(count, -1);
+            layer.listed.assign(count, 0);
             const auto bytes = count * spec.aliases.size() * sizeof(void*);
             layer.mirror = std::make_unique<PinnedHostBuffer>(bytes);
             std::memset(layer.mirror->data(), 0, bytes);
@@ -881,6 +917,8 @@ struct ExpertDelivery::Impl {
             }
             reset_free(pool);
         }
+        exchange = options.exchange && filed && givable && cache_slots() != 0;
+        givers.resize(pools.size());
         cache_span = options.elastic ? cache.growable.bytes() : cache.bytes;
         allocation.cache_bytes = cache.backing_bytes();
         allocation.cache_slots = cache_slots();
@@ -905,13 +943,8 @@ struct ExpertDelivery::Impl {
         tier                   = std::make_unique<ExpertTier>(layer_pools, rule);
         for (std::size_t li = 0; li < layers.size(); ++li) {
             for (std::size_t e = 0; e < widths[li]; ++e) {
-                float cost = 1.0F;
-                for (const auto& blob : layers[li].source.experts[e]) {
-                    for (const auto& extent : blob.extents) {
-                        cost = std::max(cost, extent.memory ? kStagedMissCost : kFileMissCost);
-                    }
-                }
-                tier->weigh(li, std::int32_t(e), cost);
+                tier->weigh(li, std::int32_t(e), miss_cost(layers[li].source.experts[e]));
+                tier->keep(li, std::int32_t(e), exchange && gives(layers[li].source.experts[e]));
             }
         }
         set_free();
@@ -950,12 +983,15 @@ struct ExpertDelivery::Impl {
         copies      = create_copy_stream();
         try {
             rounds       = create_copy_stream();
+            returns      = create_copy_stream();
             ahead_copies = create_copy_stream();
             if (copy_kernel) {
                 // A list holds every expert of a layer and a round's, every layer's table, and the
                 // call's ids, lists and ranges.
                 const std::size_t capacity =
-                    (max_experts + kListedRounds) * segments + layers.size() + kListParts + 8;
+                    (max_experts + kListedRounds + (exchange ? kReserve * pools.size() : 0)) *
+                        segments +
+                    layers.size() + kListParts + 8;
                 for (std::size_t i = 0; i < kListParts; ++i) {
                     copy_lists.push_back(std::make_unique<SegmentCopies>(copies, capacity));
                     allocation.pinned_bytes += copy_lists.back()->pinned_bytes();
@@ -972,7 +1008,7 @@ struct ExpertDelivery::Impl {
                                               options.replay_staging_bytes / kListParts, 256));
                     for (auto& layer : layers) {
                         for (const auto& expert : layer.source.experts) {
-                            layer.staged = std::max(layer.staged, staged_bytes(expert));
+                            layer.staged = std::max(layer.staged, staged_bytes(expert, exchange));
                         }
                     }
                     if (!direct) {
@@ -1005,6 +1041,7 @@ struct ExpertDelivery::Impl {
             }
             cudaStreamDestroy(copies);
             if (rounds) { cudaStreamDestroy(rounds); }
+            if (returns) { cudaStreamDestroy(returns); }
             if (ahead_copies) { cudaStreamDestroy(ahead_copies); }
             throw;
         }
@@ -1016,7 +1053,7 @@ struct ExpertDelivery::Impl {
         ninfer::wait_for_stream(rank.stream);
         stopping.store(true, std::memory_order_release);
         if (service.joinable()) { service.join(); }
-        for (auto stream : {copies, rounds, ahead_copies}) { ninfer::wait_for_stream(stream); }
+        for (auto stream : {copies, rounds, returns, ahead_copies}) { ninfer::wait_for_stream(stream); }
         for (auto& part : parts) { cudaEventDestroy(part.copied); }
         for (auto& layer : layers) {
             for (auto event : layer.uploaded) { if (event) { cudaEventDestroy(event); } }
@@ -1027,12 +1064,17 @@ struct ExpertDelivery::Impl {
                 spare_events.push_back(d.landed);
             }
         }
+        for (const auto& r : returning) {
+            if (r.landed && std::ranges::find(spare_events, r.landed) == spare_events.end()) {
+                spare_events.push_back(r.landed);
+            }
+        }
         for (auto event : spare_events) { cudaEventDestroy(event); }
         for (auto event :
              {round_staged, copies_begun, copies_done, ahead.landed[0], ahead.landed[1]}) {
             cudaEventDestroy(event);
         }
-        for (auto stream : {copies, rounds, ahead_copies}) { cudaStreamDestroy(stream); }
+        for (auto stream : {copies, rounds, returns, ahead_copies}) { cudaStreamDestroy(stream); }
     }
 
     void check() const {
@@ -1100,10 +1142,263 @@ struct ExpertDelivery::Impl {
         }
     }
 
+    // A round fills no slot the pool keeps for misses.
     void set_free() {
-        for (std::uint32_t p = 0; p < pools.size(); ++p) {
-            tier->set_free(p, std::uint32_t(pools[p].free.size()));
+        set_reserve();
+        for (std::uint32_t p = 0; p < pools.size(); ++p) { tier->set_free(p, spare_slots(p)); }
+    }
+
+    // The slots each pool keeps free; none where the cache holds every expert.
+    void set_reserve() {
+        reserve.assign(pools.size(), 0);
+        for (std::size_t p = 0; exchange && p < pools.size(); ++p) {
+            const auto& pool = pools[p];
+            if (pool.count >= 8 && pool.count < pool.capacity) {
+                reserve[p] = std::min(kReserve, (pool.count + 63) / 64);
+            }
         }
+    }
+    [[nodiscard]] std::uint32_t spare_slots(std::uint32_t p) const {
+        const auto free = std::uint32_t(pools[p].free.size());
+        return free - std::min(free, reserve[p]);
+    }
+
+    [[nodiscard]] static bool gives(const std::vector<ExpertBlob>& expert) {
+        return std::ranges::all_of(expert, [](const ExpertBlob& blob) {
+            return blob.pinned != nullptr && !blob.stored.empty();
+        });
+    }
+
+    // What a miss on the expert costs, by where its bytes lie.
+    [[nodiscard]] static float miss_cost(const std::vector<ExpertBlob>& expert) {
+        float cost = 1.0F;
+        for (const auto& blob : expert) {
+            for (const auto& extent : blob.extents) {
+                cost = std::max(cost, extent.memory ? kStagedMissCost : kFileMissCost);
+            }
+        }
+        return cost;
+    }
+
+    // Whether only the files hold the expert.
+    [[nodiscard]] static bool in_files(const std::vector<ExpertBlob>& expert) {
+        return miss_cost(expert) == kFileMissCost &&
+               std::ranges::all_of(expert, [](const ExpertBlob& blob) { return !blob.pinned; });
+    }
+
+    // Whether the expert is on its way to a place in host memory: it needs no second one.
+    [[nodiscard]] bool moves(std::size_t li, std::int32_t e) const {
+        return std::ranges::any_of(
+            returning, [&](const Returning& r) { return r.layer == li && r.expert == e; });
+    }
+
+    // The cache holds the expert now. It costs a read of host memory to lose, as it goes there where
+    // a place is found for it, and its own place may go to another one from the next call on.
+    void hold(std::size_t li, std::int32_t e) {
+        if (!exchange) { return; }
+        const auto& expert = layers[li].source.experts[std::size_t(e)];
+        tier->weigh(li, e, miss_cost(expert) == kStagedMissCost ? kStagedMissCost : 1.0F);
+        if (gives(expert)) { admitted.emplace_back(std::uint32_t(li), e); }
+    }
+
+    // The pinned places of expert e of layer li, if each holds the blobs of `expert`. Misses of e
+    // read the files from now on.
+    [[nodiscard]] std::vector<Place> take_from(std::size_t li, std::int32_t e,
+                                               const std::vector<ExpertBlob>& expert) {
+        auto& blobs = layers[li].source.experts[std::size_t(e)];
+        for (std::size_t b = 0; b < blobs.size(); ++b) {
+            if (blobs[b].bytes < expert[b].bytes) { return {}; }
+        }
+        std::vector<Place> places;
+        for (auto& blob : blobs) {
+            places.push_back({const_cast<std::byte*>(static_cast<const std::byte*>(blob.pinned)),
+                              blob.pinned_device, blob.pinned_region});
+            blob.extents = std::move(blob.stored);
+            blob.stored.clear();
+            blob.pinned        = nullptr;
+            blob.pinned_device = nullptr;
+            blob.pinned_region = 0;
+        }
+        tier->keep(li, e, false);
+        return places;
+    }
+
+    // Pinned places of pool p for expert `victim`, which leaves the cache: those of the expert the
+    // cache admitted last, whose own eviction is the furthest away, else those of the coldest expert
+    // outside the cache, if it is colder than the victim or the served call routes that one
+    // (`routed`). Empty: none.
+    [[nodiscard]] std::vector<Place> take_places(std::uint32_t p, ExpertTier::Victim victim,
+                                                 bool routed = false) {
+        const auto& expert = layers[victim.layer].source.experts[std::size_t(victim.expert)];
+        auto& list         = givers[p];
+        for (std::size_t at = list.size(); at-- > 0;) {
+            const auto [li, e] = list[at];
+            // One the served call routes may be on its way from its place to a slot.
+            if (li == call_layer && call_routed[std::size_t(e)]) { continue; }
+            list.erase(list.begin() + std::ptrdiff_t(at));
+            auto& layer                     = layers[li];
+            layer.listed[std::size_t(e)]    = 0;
+            const auto s                    = layer.slot_of[std::size_t(e)];
+            if (s < 0 || slots[std::size_t(s)].pending ||
+                !gives(layer.source.experts[std::size_t(e)])) {
+                continue;
+            }
+            auto places = take_from(li, e, expert);
+            if (!places.empty()) { return places; }
+        }
+        const auto cold = tier->coldest_kept(p, call_layer, call_routed);
+        if (cold.expert < 0 ||
+            (!routed && tier->score(cold.layer, cold.expert) >=
+                            tier->score(victim.layer, victim.expert)) ||
+            !gives(layers[cold.layer].source.experts[std::size_t(cold.expert)])) {
+            return {};
+        }
+        auto places = take_from(cold.layer, cold.expert, expert);
+        if (!places.empty()) { tier->weigh(cold.layer, cold.expert, kFileMissCost); }
+        return places;
+    }
+
+    // The expert of slot s leaves the cache. Its slot is free at once where host memory holds the
+    // expert or has no place for it, else once its copy there has landed.
+    void retire(std::int32_t s, ExpertDeliveryStats& delta) {
+        const ExpertTier::Victim victim{std::uint32_t(slots[std::size_t(s)].layer),
+                                        slots[std::size_t(s)].expert};
+        const auto p       = slots[std::size_t(s)].pool;
+        const auto& expert = layers[victim.layer].source.experts[std::size_t(victim.expert)];
+        auto places        = in_files(expert) && !moves(victim.layer, victim.expert)
+                                 ? take_places(p, victim)
+                                 : std::vector<Place>{};
+        evict(s, delta);
+        if (places.empty()) {
+            pools[p].free.push_back(s);
+            return;
+        }
+        returning.push_back({victim.layer, victim.expert, s, std::move(places)});
+        ++delta.returned;
+    }
+
+    // Frees slots until the pools of layer li have their reserves again: the coldest experts that
+    // the served call does not route leave. Before the call's tables are uploaded, so no later call
+    // reads a slot that left.
+    void keep_reserve(std::size_t li, ExpertDeliveryStats& delta) {
+        if (!exchange) { return; }
+        std::optional<std::uint32_t> seen;
+        for (std::size_t e = 0; e < layers[li].pool.size(); ++e) {
+            const auto p = layers[li].pool[e];
+            if (p == seen) { continue; }
+            seen = p;
+            for (;;) {
+                const auto leaving = std::ranges::count_if(returning, [&](const Returning& r) {
+                    return r.slot >= 0 && slots[std::size_t(r.slot)].pool == p;
+                });
+                if (pools[p].free.size() + std::size_t(leaving) >= reserve[p]) { break; }
+                const auto victim = tier->admission_victim(li, std::int32_t(e), call_routed);
+                if (victim.expert < 0) { break; }
+                const auto s = layers[victim.layer].slot_of[std::size_t(victim.expert)];
+                if (s < 0 || slots[std::size_t(s)].pending) { break; }
+                retire(s, delta);
+            }
+        }
+    }
+
+    // Hands `copy` the copies of the experts that leave for host memory: each place, the blob's
+    // bytes in the slot and their number. `landed`: recorded behind them, or null for a list's.
+    template <typename Copy>
+    void send_returning(cudaEvent_t landed, Copy&& copy) {
+        for (auto& r : returning) {
+            if (r.issued) { continue; }
+            const auto& expert = layers[r.layer].source.experts[std::size_t(r.expert)];
+            for (std::size_t b = 0; b < expert.size(); ++b) {
+                copy(r.places[b], slot_blob(r.slot, b), expert[b].bytes);
+            }
+            r.landed = landed;
+            r.issued = true;
+        }
+    }
+
+    // Post work: they have a stream and a copy engine of their own, so neither the next call's
+    // misses nor a round's copies wait for them.
+    void issue_returning() {
+        if (std::ranges::all_of(returning, &Returning::issued)) { return; }
+        const cudaEvent_t landed = take_event();
+        send_returning(landed, [&](const Place& place, const std::byte* from, std::uint64_t bytes) {
+            transfer(returns, place.pinned, from, bytes, cudaMemcpyDeviceToHost);
+        });
+        record(landed, returns);
+    }
+
+    // The expert's bytes lie in its new places.
+    void settle_in(const Returning& r) {
+        auto& expert = layers[r.layer].source.experts[std::size_t(r.expert)];
+        for (std::size_t b = 0; b < expert.size(); ++b) {
+            auto& blob         = expert[b];
+            blob.stored        = std::move(blob.extents);
+            blob.extents.clear();
+            blob.pinned        = r.places[b].pinned;
+            blob.pinned_device = r.places[b].pinned_device;
+            blob.pinned_region = r.places[b].region;
+        }
+        tier->keep(r.layer, r.expert, true);
+        tier->weigh(r.layer, r.expert, 1.0F);
+    }
+
+    // What changed since the last call: the experts it admitted can give their places, and those
+    // whose copies have landed lie in host memory, their slots free.
+    void land_returning() {
+        for (const auto& [li, e] : admitted) {
+            auto& listed = layers[li].listed[std::size_t(e)];
+            if (!std::exchange(listed, 1)) {
+                givers[layers[li].pool[std::size_t(e)]].emplace_back(li, e);
+            }
+        }
+        admitted.clear();
+        std::vector<cudaEvent_t> done;
+        std::erase_if(returning, [&](const Returning& r) {
+            if (!r.issued) { return false; }
+            if (r.landed && std::ranges::find(done, r.landed) == done.end()) {
+                const cudaError_t status = cudaEventQuery(r.landed);
+                if (status == cudaErrorNotReady) { return false; }
+                CUDA_CHECK(status);
+                done.push_back(r.landed);
+            }
+            settle_in(r);
+            if (layers[r.layer].slot_of[std::size_t(r.expert)] >= 0) { hold(r.layer, r.expert); }
+            if (r.slot >= 0) { pools[slots[std::size_t(r.slot)].pool].free.push_back(r.slot); }
+            return true;
+        });
+        spare_events.insert(spare_events.end(), done.begin(), done.end());
+    }
+
+    // Quiesced, before every slot is freed: no expert is on its way any more. After a failure the
+    // copies may not have run, so the files fill the places again; an expert they cannot fill stays
+    // in the files.
+    void end_returning() {
+        for (auto& r : returning) {
+            if (r.landed && std::ranges::find(spare_events, r.landed) == spare_events.end()) {
+                spare_events.push_back(r.landed);
+            }
+            if (!r.issued || torn) {
+                std::vector<FileRead> reads;
+                const auto& expert = layers[r.layer].source.experts[std::size_t(r.expert)];
+                for (std::size_t b = 0; b < expert.size(); ++b) {
+                    auto* to = reinterpret_cast<std::uint8_t*>(r.places[b].pinned);
+                    for (const auto& extent : expert[b].extents) {
+                        reads.push_back({extent.file, extent.offset, {to, std::size_t(extent.bytes)},
+                                         nullptr});
+                        to += extent.bytes;
+                    }
+                }
+                try {
+                    files->read(on_drives(reads));
+                } catch (const FileReadError&) { continue; }
+            }
+            settle_in(r);
+        }
+        torn = false;
+        returning.clear();
+        admitted.clear();
+        for (auto& list : givers) { list.clear(); }
+        for (auto& layer : layers) { std::fill(layer.listed.begin(), layer.listed.end(), 0); }
     }
 
     // Use the same sample for admission and its diagnostic. CUDA free memory and the local
@@ -1573,12 +1868,19 @@ struct ExpertDelivery::Impl {
         zeroes.clear();
     }
 
-    // The bytes an expert's blobs outside pinned memory take of a replayed call's parts.
-    [[nodiscard]] std::uint64_t staged_bytes(const std::vector<ExpertBlob>& expert) const {
+    // Where the files hold a blob, also one that lies in pinned memory now.
+    [[nodiscard]] static const std::vector<ExpertExtent>& file_extents(const ExpertBlob& blob) {
+        return blob.pinned ? blob.stored : blob.extents;
+    }
+
+    // The bytes an expert's blobs outside pinned memory take of a replayed call's parts; with
+    // `always`, those it takes once it has given its pinned place away.
+    [[nodiscard]] std::uint64_t staged_bytes(const std::vector<ExpertBlob>& expert,
+                                             bool always = false) const {
         std::uint64_t bytes = 0;
         for (const auto& blob : expert) {
-            if (blob.pinned) { continue; }
-            for (const auto& extent : blob.extents) {
+            if (blob.pinned && !always) { continue; }
+            for (const auto& extent : file_extents(blob)) {
                 bytes += direct ? direct_cover(extent.offset, extent.bytes) : extent.bytes;
             }
         }
@@ -1843,6 +2145,10 @@ struct ExpertDelivery::Impl {
         auto& layer = layers[std::size_t(slot.layer)];
         layer.slot_of[std::size_t(slot.expert)] = -1;
         --layer.cached;
+        if (exchange) {
+            tier->weigh(std::size_t(slot.layer), slot.expert,
+                        miss_cost(layer.source.experts[std::size_t(slot.expert)]));
+        }
         point_nowhere(std::size_t(slot.layer), slot.expert);
         tier->set(std::size_t(slot.layer), slot.expert, ExpertTier::State::Out);
         slot.layer = slot.expert = -1;
@@ -1855,11 +2161,18 @@ struct ExpertDelivery::Impl {
     // holds a colder expert.
     std::int32_t admit_slot(std::size_t li, std::int32_t e, std::int32_t lent,
                             ExpertDeliveryStats& delta) {
-        auto& free = pool_of(li, e).free;
-        if (!free.empty()) {
+        auto& free      = pool_of(li, e).free;
+        const auto take = [&] {
             const auto s = free.back();
             free.pop_back();
             return s;
+        };
+        if (spare_slots(layers[li].pool[std::size_t(e)]) != 0) { return take(); }
+        // One that only the files hold takes a slot of the cache whenever one is free: an expert that
+        // leaves a lent slot leaves without a copy, and the cache's coldest, which makes room for the
+        // next, goes to host memory.
+        if (exchange && !free.empty() && in_files(layers[li].source.experts[std::size_t(e)])) {
+            return take();
         }
         const auto* other = lent < 0 ? nullptr : &lent_slots[std::size_t(lent)];
         if (other != nullptr && other->layer < 0) { return -1; }
@@ -1869,6 +2182,7 @@ struct ExpertDelivery::Impl {
                                      tier->score(victim.layer, victim.expert))) {
             return -1;
         }
+        if (!free.empty()) { return take(); } // the victim leaves once the call is served
         const auto s = layers[victim.layer].slot_of[std::size_t(victim.expert)];
         if (s < 0 || slots[std::size_t(s)].pending) { return -1; }
         evict(s, delta);
@@ -1883,6 +2197,7 @@ struct ExpertDelivery::Impl {
         layers[li].slot_of[std::size_t(e)] = s;
         ++layers[li].cached;
         tier->set(li, e, pending ? ExpertTier::State::Pending : ExpertTier::State::Held);
+        if (!pending) { hold(li, e); }
     }
 
     cudaEvent_t take_event() {
@@ -1925,6 +2240,7 @@ struct ExpertDelivery::Impl {
                 slot.pending = false;
                 point_slot(it->layer, it->expert, it->slot);
                 tier->set(it->layer, it->expert, ExpertTier::State::Held);
+                hold(it->layer, it->expert);
             }
             it = deferred.erase(it);
         }
@@ -1950,7 +2266,7 @@ struct ExpertDelivery::Impl {
             std::int32_t s = -1;
             if (swap.out < 0) {
                 auto& free = pool_of(swap.layer, swap.in).free;
-                if (free.empty()) { continue; }
+                if (spare_slots(layers[swap.layer].pool[std::size_t(swap.in)]) == 0) { continue; }
                 s = free.back();
                 free.pop_back();
             } else {
@@ -1959,7 +2275,19 @@ struct ExpertDelivery::Impl {
                     (swap.out_layer == call_layer && call_routed[std::size_t(swap.out)])) {
                     continue;
                 }
-                evict(s, delta);
+                const auto p = layer.pool[std::size_t(swap.in)];
+                if (exchange && reserve[p] != 0 &&
+                    in_files(layers[swap.out_layer].source.experts[std::size_t(swap.out)])) {
+                    // The victim's slot is read until its copy has landed: one kept free serves.
+                    auto& free = pools[p].free;
+                    if (free.empty()) { continue; }
+                    const auto other = free.back();
+                    free.pop_back();
+                    retire(s, delta);
+                    s = other;
+                } else {
+                    evict(s, delta);
+                }
             }
             occupy(s, swap.layer, swap.in, true);
             queued.push_back({swap.layer, swap.in, s, nullptr});
@@ -2175,6 +2503,34 @@ struct ExpertDelivery::Impl {
         const auto& layer = layers[li];
         CpuPart part;
         part.blobs.resize(cpu.size());
+        const auto read = [&part](const ExpertBlob& blob, std::byte* to) {
+            for (const auto& extent : blob.extents) {
+                part.reads.push_back({extent.file,
+                                      extent.offset,
+                                      {reinterpret_cast<std::uint8_t*>(to), std::size_t(extent.bytes)},
+                                      reinterpret_cast<const std::uint8_t*>(extent.memory)});
+                to += extent.bytes;
+            }
+        };
+        // What the files hold is read into a pinned place where there is one, and stays. The last
+        // wide call's copies of the next layer's experts may still read the places of some.
+        if (exchange && !cpu.empty()) {
+            for (const auto event : ahead.landed) {
+                if (event) { CUDA_CHECK(ninfer::wait_for_event(event)); }
+            }
+        }
+        for (std::size_t i = 0; exchange && i < cpu.size(); ++i) {
+            const auto& expert = layer.source.experts[std::size_t(cpu[i])];
+            if (!in_files(expert) || moves(li, cpu[i])) { continue; }
+            auto places = take_places(layer.pool[std::size_t(cpu[i])], {std::uint32_t(li), cpu[i]}, true);
+            if (places.empty()) { continue; }
+            for (std::size_t b = 0; b < expert.size(); ++b) {
+                part.blobs[i].push_back(places[b].pinned);
+                read(expert[b], places[b].pinned);
+                part.file_bytes += expert[b].bytes;
+            }
+            returning.push_back({li, cpu[i], -1, std::move(places), nullptr, true});
+        }
         const auto in_memory = [](const ExpertBlob& blob) -> const std::byte* {
             if (blob.pinned) { return static_cast<const std::byte*>(blob.pinned); }
             if (blob.extents.empty()) { return nullptr; }
@@ -2186,29 +2542,27 @@ struct ExpertDelivery::Impl {
             }
             return start;
         };
-        for (const auto e : cpu) {
-            for (const auto& blob : layer.source.experts[std::size_t(e)]) {
-                part.file_bytes += in_memory(blob) ? 0 : blob.bytes;
+        std::uint64_t staged = 0;
+        for (std::size_t i = 0; i < cpu.size(); ++i) {
+            if (!part.blobs[i].empty()) { continue; }
+            for (const auto& blob : layer.source.experts[std::size_t(cpu[i])]) {
+                staged += in_memory(blob) ? 0 : blob.bytes;
             }
         }
+        part.file_bytes += staged;
         // Grown only: a vector that shrinks and grows again writes zeros over the bytes read next.
-        if (cpu_bytes.size() < part.file_bytes) { cpu_bytes.resize(std::size_t(part.file_bytes)); }
+        if (cpu_bytes.size() < staged) { cpu_bytes.resize(std::size_t(staged)); }
         std::uint64_t at = 0;
         for (std::size_t i = 0; i < cpu.size(); ++i) {
+            if (!part.blobs[i].empty()) { continue; }
             for (const auto& blob : layer.source.experts[std::size_t(cpu[i])]) {
                 if (const std::byte* whole = in_memory(blob)) {
                     part.blobs[i].push_back(whole);
                     continue;
                 }
                 part.blobs[i].push_back(cpu_bytes.data() + at);
-                for (const auto& extent : blob.extents) {
-                    part.reads.push_back({extent.file,
-                                          extent.offset,
-                                          {reinterpret_cast<std::uint8_t*>(cpu_bytes.data() + at),
-                                           std::size_t(extent.bytes)},
-                                          reinterpret_cast<const std::uint8_t*>(extent.memory)});
-                    at += extent.bytes;
-                }
+                read(blob, cpu_bytes.data() + at);
+                at += blob.bytes;
             }
         }
         return part;
@@ -2332,7 +2686,15 @@ struct ExpertDelivery::Impl {
         }
         const auto copied_before = delta.copied_bytes;
         list_pieces(delta);
-        if (!wide) { list_rounds(delta); }
+        if (!wide) {
+            list_rounds(delta);
+            keep_reserve(li, delta);
+            send_returning(nullptr, [&](const Place& place, const std::byte* from,
+                                        std::uint64_t bytes) {
+                void* to = place.pinned_device ? const_cast<void*>(place.pinned_device) : place.pinned;
+                filling_list().queue(to, from, bytes);
+            });
+        }
         list_tables();
         if (options.cpu.balance && !cpu.empty()) {
             replay.megabytes = double(delta.copied_bytes - copied_before) / 1e6;
@@ -2394,6 +2756,7 @@ struct ExpertDelivery::Impl {
         step("serving a replayed call: querying earlier copies' events",
              "serving: querying earlier copies' events");
         land(!wide);
+        land_returning();
         step("serving a replayed call: assigning its experts",
              "serving: assigning the call's experts");
         ++stamp;
@@ -2460,9 +2823,9 @@ struct ExpertDelivery::Impl {
             // A round's candidate whose copy is still in flight is served from the bank. A replayed
             // wide call, whose post work promotes nothing, fills free slots with its misses.
             std::int32_t l = -1;
-            if (s < 0 && (!wide || (call_replayed && !pool_of(li, e).free.empty() &&
-                                    layer.cached < cache_share(li)))) {
-                if (lent && pool_of(li, e).free.empty()) { l = next_lent(li, lent_taken); }
+            const bool spare = spare_slots(layer.pool[std::size_t(e)]) != 0;
+            if (s < 0 && (!wide || (call_replayed && spare && layer.cached < cache_share(li)))) {
+                if (lent && !spare) { l = next_lent(li, lent_taken); }
                 const auto slot = admit_slot(li, e, l, delta);
                 if (slot >= 0) {
                     occupy(slot, li, e, false);
@@ -2541,6 +2904,7 @@ struct ExpertDelivery::Impl {
         } else {
             issue();
         }
+        if (!wide) { keep_reserve(li, delta); }
         handshake->phase("serving: uploading the call's tables");
         upload_ranges();
         upload_tables();
@@ -2588,6 +2952,7 @@ struct ExpertDelivery::Impl {
         const auto started = std::chrono::steady_clock::now();
         ExpertDeliveryStats delta;
         if (!call_wide) {
+            issue_returning();
             if (queued.empty()) { return; }
             issue_rounds(delta);
             delta.service_seconds = std::chrono::duration<double>(
@@ -2613,7 +2978,7 @@ struct ExpertDelivery::Impl {
             for (const auto e : candidates) {
                 if (layer.cached >= share) { break; }
                 auto& free = pool_of(li, e).free;
-                if (free.empty()) { continue; }
+                if (spare_slots(layer.pool[std::size_t(e)]) == 0) { continue; }
                 const auto s = free.back();
                 free.pop_back();
                 occupy(s, li, e, true);
@@ -2718,6 +3083,7 @@ struct ExpertDelivery::Impl {
             std::lock_guard lock(mutex);
             if (!failure) { failure = std::current_exception(); }
         }
+        torn = true;
         discard_transfers();
         ahead.bank = -1;
         if (request && (request->flags & kReplayed)) {
@@ -2785,7 +3151,7 @@ struct ExpertDelivery::Impl {
             std::this_thread::yield();
         }
         settling.store(false, std::memory_order_release);
-        for (auto stream : {copies, rounds, ahead_copies}) {
+        for (auto stream : {copies, rounds, returns, ahead_copies}) {
             CUDA_CHECK(ninfer::wait_for_stream(stream));
         }
         // The service idles until the next request, and a replayed one must ask the driver for
@@ -2794,6 +3160,12 @@ struct ExpertDelivery::Impl {
             const auto event = std::exchange(candidate.landed, nullptr);
             if (event &&
                 std::find(spare_events.begin(), spare_events.end(), event) == spare_events.end()) {
+                spare_events.push_back(event);
+            }
+        }
+        for (auto& r : returning) {
+            const auto event = std::exchange(r.landed, nullptr);
+            if (event && std::ranges::find(spare_events, event) == spare_events.end()) {
                 spare_events.push_back(event);
             }
         }
@@ -2809,7 +3181,7 @@ struct ExpertDelivery::Impl {
             (void)request;
             std::this_thread::yield();
         }
-        for (auto stream : {copies, rounds, ahead_copies}) {
+        for (auto stream : {copies, rounds, returns, ahead_copies}) {
             CUDA_CHECK(ninfer::wait_for_stream(stream));
         }
     }
@@ -2829,6 +3201,7 @@ struct ExpertDelivery::Impl {
         const auto keep = trim_pools(before - std::min(before, drop), counts);
         ExpertDeliveryStats delta;
         land();
+        land_returning();
         for (const auto& d : queued) {
             if (slots[std::size_t(d.slot)].layer >= 0) { evict(d.slot, delta); }
         }
@@ -3144,6 +3517,7 @@ void ExpertDelivery::invalidate() {
     if (p.released) { throw std::logic_error("expert delivery: restore backing before invalidation"); }
     drain();
     DeviceBinding bind(p.rank.device);
+    p.end_returning();
     for (auto& layer : p.layers) {
         layer.tables.fill();
         std::memset(layer.mirror->data(), 0, layer.mirror->size());
@@ -3184,6 +3558,9 @@ void ExpertDelivery::invalidate() {
     for (std::size_t li = 0; li < p.layers.size(); ++li) {
         for (std::size_t e = 0; e < p.layers[li].source.experts.size(); ++e) {
             p.tier->set(li, std::int32_t(e), ExpertTier::State::Out);
+            if (p.exchange) {
+                p.tier->weigh(li, std::int32_t(e), Impl::miss_cost(p.layers[li].source.experts[e]));
+            }
         }
     }
     p.set_free();
@@ -3299,7 +3676,7 @@ void ExpertDelivery::prime(const std::vector<std::vector<std::uint64_t>>* profil
     ExpertDeliveryStats delta;
     for (const auto& [count, li, e] : ranked) {
         auto& free = p.pool_of(li, e).free;
-        if (free.empty()) { continue; }
+        if (p.spare_slots(p.layers[li].pool[std::size_t(e)]) == 0) { continue; }
         const auto s = free.back();
         free.pop_back();
         p.occupy(s, li, e, false);

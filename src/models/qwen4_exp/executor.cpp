@@ -1836,6 +1836,9 @@ struct Executor::Impl {
     std::vector<std::uint8_t> row_bytes_host;
     // Reads of the host experts that pinned memory does not hold (partly_pinned_experts()).
     std::unique_ptr<ExpertFiles> expert_files;
+    // By expert layer: where the experts of its gate, up and down banks lie now, as far as the
+    // pinned block does not hold them all.
+    std::vector<std::array<std::vector<ExpertLocation>, 3>> expert_places;
     // --expert-map, which the cache, the stream, the misses or the native experts below count in,
     // and the routes that /stats leaves out: the warm-up's.
     std::unique_ptr<ExpertMaps> maps;
@@ -6215,9 +6218,10 @@ struct Executor::Impl {
         }
         for (auto& b : bytes) { b /= 2; }
         std::vector<ExpertCacheLayer> cache_layers;
+        expert_places.clear();
+        expert_places.reserve(expert.size());
         for (const auto& [plan, moe] : expert) {
-            const auto bank = [](const ExpertTable& table,
-                                 const std::vector<ExpertLocation>& located) {
+            const auto bank = [](const ExpertTable& table, std::vector<ExpertLocation>& located) {
                 return ExpertBank{.expert_bytes = std::int64_t(table.expert_bytes()),
                                   .host         = table.pointers,
                                   .table        = table.table_p(),
@@ -6225,11 +6229,13 @@ struct Executor::Impl {
                                   .located      = located,
                                   .p51          = table.p51};
             };
+            auto& places = expert_places.emplace_back(
+                std::array{moe->located_gate, moe->located_up, moe->located_down});
             cache_layers.push_back(ExpertCacheLayer{.rank   = plan->rank,
                                                     .stream = ranks[plan->rank].stream,
-                                                    .gate = bank(plan->moe.gate, moe->located_gate),
-                                                    .up   = bank(plan->moe.up, moe->located_up),
-                                                    .down = bank(plan->moe.down, moe->located_down)});
+                                                    .gate   = bank(plan->moe.gate, places[0]),
+                                                    .up     = bank(plan->moe.up, places[1]),
+                                                    .down   = bank(plan->moe.down, places[2])});
         }
         // The routing profile: the one given, else the one recorded on this family's release.
         std::vector<std::size_t> widths;
@@ -6311,8 +6317,10 @@ struct Executor::Impl {
             layer.experts = plan->moe.gate.pointers.size();
             layer.top     = config.num_experts_per_tok;
             const ExpertTable* tables[3] = {&plan->moe.gate, &plan->moe.up, &plan->moe.down};
-            const std::span<const ExpertLocation> located[3] = {moe->located_gate, moe->located_up,
-                                                                moe->located_down};
+            // The cache keeps the places of its experts current (ExpertCache::exchange).
+            std::array<std::span<const ExpertLocation>, 3> located{moe->located_gate, moe->located_up,
+                                                                   moe->located_down};
+            if (cache) { std::ranges::copy(expert_places[i], located.begin()); }
             for (int k = 0; k < 3; ++k) {
                 auto& p        = layer.projections[std::size_t(k)];
                 p.format       = tables[k]->format;
@@ -6549,12 +6557,17 @@ struct Executor::Impl {
         std::vector<std::int32_t> read_admissions;
         // Their copies overlap the pinned ones, behind what `stream` waits for and runs already.
         if (expert_files) { expert_files->follow(layers[index].rank, stream); }
+        const bool moving = cache && expert_files;
+        if (moving) { cache->hold_places(); }
+        const auto pinned = [&](int k, std::size_t e) {
+            return moving ? cache->pinned(layer, k, std::int32_t(e)) : tables[k]->pointers[e];
+        };
         const auto admitted = [&](std::size_t e) {
             ExpertCache::Admitted slot;
             if (!cache || !cache->admit_free(layer, std::int32_t(e), slot)) { return false; }
             for (int k = 0; k < 3; ++k) {
-                if (tables[k]->pointers[e] != nullptr) {
-                    CUDA_CHECK(cudaMemcpyAsync(slot.slot[k], tables[k]->pointers[e],
+                if (const void* bytes = pinned(k, e)) {
+                    CUDA_CHECK(cudaMemcpyAsync(slot.slot[k], bytes,
                                                std::size_t(tables[k]->bytes_of(e)),
                                                cudaMemcpyHostToDevice, stream));
                 } else {
@@ -6577,20 +6590,19 @@ struct Executor::Impl {
                 std::byte* bank = storage + pool.offset[k];
                 const auto& at  = tables[k]->offsets;
                 for (std::size_t a = run; a < end;) {
-                    std::size_t b = a + 1;
-                    if (tables[k]->pointers[a] == nullptr) {
+                    std::size_t b     = a + 1;
+                    const void* first = pinned(k, a);
+                    if (first == nullptr) {
                         items[k].push_back({&files[k]->at(a), bank + at[a]});
                         a = b;
                         continue;
                     }
-                    const auto& pointers = tables[k]->pointers;
                     while (b < end &&
-                           static_cast<const std::byte*>(pointers[b - 1]) + (at[b] - at[b - 1]) ==
-                               pointers[b] &&
-                           model.same_pinned_registration(pointers[a], pointers[b])) {
+                           static_cast<const std::byte*>(first) + (at[b] - at[a]) == pinned(k, b) &&
+                           model.same_pinned_registration(first, pinned(k, b))) {
                         ++b;
                     }
-                    CUDA_CHECK(cudaMemcpyAsync(bank + at[a], tables[k]->pointers[a],
+                    CUDA_CHECK(cudaMemcpyAsync(bank + at[a], first,
                                                std::size_t(at[b] - at[a]), cudaMemcpyHostToDevice,
                                                stream));
                     a = b;
@@ -6747,7 +6759,18 @@ struct Executor::Impl {
                                          std::size_t(config.num_experts_per_tok) * mtp_routes),
                                true);
             }
-            if (decode) { cache->adapt(); }
+            if (decode) {
+                // The copies of a prompt since the last decode pass read pinned bytes that the cache
+                // may give to other experts now.
+                if (cache->places_held()) {
+                    drain_prefetches();
+                    for (const auto& rank : ranks) {
+                        RankBinding bind(device, rank.rank);
+                        CUDA_CHECK(ninfer::wait_for_stream(device.rank(rank.rank).transfer_stream));
+                    }
+                }
+                cache->adapt();
+            }
         }
         pending_routes = 0;
         pending_decode = true;
@@ -12521,6 +12544,8 @@ struct Executor::Impl {
                 }
                 pools_lent = true;
             }
+            // The misses read the experts' places from the cache; mapped ones read the device tables.
+            if (misses && expert_files) { cache->exchange(); }
         }
         if (!hybrid) {
             for (std::size_t r = 0; r < device.size(); ++r) {

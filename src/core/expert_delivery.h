@@ -36,6 +36,11 @@ struct ExpertBlob {
     // region are copied together; a copy never spans two allocations.
     std::uintptr_t pinned_region = 0;
     std::vector<ExpertExtent> extents;
+    // Of a pinned blob: its bytes in the artifact's files. Given, the pinned place is the delivery's
+    // to write: while the cache holds the expert, an expert that leaves the cache and that host
+    // memory does not hold may take it (ExpertDeliveryOptions::exchange). No other reader may
+    // expect the blob there. Empty: the place keeps its bytes.
+    std::vector<ExpertExtent> stored;
     std::uint64_t bytes = 0;
     // Zero bytes a kernel may read past the blob's end (whole K steps past a row's end decode the
     // following bytes as blocks of the same format, so they must be zeros or that format's data).
@@ -126,6 +131,12 @@ struct ExpertDeliveryOptions {
     // of a wide call (a prompt chunk, a wide verification) arrive while the current one computes;
     // one halves their memory and gives that up. Two fall back to one when memory is short.
     std::uint32_t banks = 2;
+    // Where host memory pins only some of the experts: one that leaves the cache and lies only in the
+    // files is copied from its slot into the pinned place of one the cache holds
+    // (ExpertBlob::stored), so the two memories together hold different experts and a later miss
+    // reads pinned memory instead of a file. Each pool keeps a few slots free for the misses, so no
+    // miss waits for such a copy.
+    bool exchange = true;
     // Between wide calls the banks serve as cache slots: once two narrow passes have run without a
     // wide call, each bank holds whole slots for the narrow calls' misses that find no free cache
     // slot and no colder expert in one, and the next wide call takes its bank back.
@@ -177,6 +188,8 @@ struct ExpertDeliveryStats {
     std::uint64_t lent_admissions = 0, lent_evictions = 0;
     // Host-to-device expert bytes (misses and prefetches); device copies from a bank into the cache.
     std::uint64_t read_bytes = 0, copied_bytes = 0, promoted_bytes = 0;
+    // Experts that left the cache for a pinned place (ExpertDeliveryOptions::exchange).
+    std::uint64_t returned = 0;
     double service_seconds = 0;
 };
 // Counters accumulated after `start` (startup warm-up work excluded from request statistics).
@@ -199,6 +212,7 @@ struct ExpertDeliveryStats {
     now.read_bytes -= start.read_bytes;
     now.copied_bytes -= start.copied_bytes;
     now.promoted_bytes -= start.promoted_bytes;
+    now.returned -= start.returned;
     now.service_seconds -= start.service_seconds;
     return now;
 }
@@ -222,6 +236,7 @@ struct ExpertDeliveryStats {
     a.read_bytes += b.read_bytes;
     a.copied_bytes += b.copied_bytes;
     a.promoted_bytes += b.promoted_bytes;
+    a.returned += b.returned;
     a.service_seconds += b.service_seconds;
     return a;
 }

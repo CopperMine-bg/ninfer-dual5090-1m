@@ -210,7 +210,9 @@ With host or disk experts, device memory for the most used experts; native Qwen,
 
 Pin at most `N` MiB of host experts. The remaining experts stay in [locked host memory](#--expert-locked-mib)
 or in the artifact files. The [expert profile](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#host-experts-that-do-not-all-fit)
-determines the order when available. Otherwise the engine uses artifact order.
+determines the order when available. Otherwise the engine uses artifact order. Experts that the
+files hold [trade places](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#each-expert-in-the-cache-or-in-pinned-memory)
+with pinned ones as they leave the device cache.
 
 On Windows and WSL2 every GPU in use maps the pinned memory, and all these mappings share one
 budget. The automatic allowance is what remains of it divided by the number of physical GPUs, less
