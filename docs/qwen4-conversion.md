@@ -327,6 +327,9 @@ python3.11 -m scripts.pods.attach_dflash2 --base base.ninfer --matrix-format q4_
   --source repo=prexon-ai/Qwen4-35B-A3B-NVFP4-DFlash2 --output models/Qwen4-35B-A3B-OrbitQuant-STQ-3bit-ninferall-v4.ninfer
 ```
 
+`--orbitquant FOLDER` takes the drafter's own calibration in place of `--matrix-format q4_0`, and `--codebook-format q4_0` stores the
+selector's codebooks as Q4_0 rows. Version 15 of Prexon's drafter also needs `--window 4096`, because its layers attend to the whole text.
+
 ### From a ModelOpt NVFP4 checkpoint
 
 `qwen3_8_flash_next_nvfp4` reads a checkpoint that NVIDIA ModelOpt quantized to NVFP4, in the

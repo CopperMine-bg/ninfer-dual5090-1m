@@ -238,6 +238,8 @@ some of them: each of the others is then an object of its own. These limits appl
   `a_projection` and `b_projection`.
 - The vision towers of Muse Glimmer and Gemma 4 take STQ for all of a block's query, key and value or for none.
 - DSpine and DMTP drafters and DeepSeek-V4.1's loop adapter overlay convert without STQ matrices.
+- A DFlash2 drafter of a Qwen4 model takes them from a folder of its own, by
+  `scripts/pods/attach_dflash2.py --orbitquant FOLDER`. Hyper-connection matrices stay in Q8_0 or BF16.
 - For experts in host memory or files, CPU threads compute a share of the misses with the GPU's bits.
 - Gemma 4's vision tower on the CPU takes BF16 matrices only.
 
