@@ -24,7 +24,7 @@ By default, the server [checks each GPU](https://iamwavecut.github.io/ninfer-all
 | [Structured output](https://iamwavecut.github.io/ninfer-all/docs/structured-output.html) | Constrain JSON, match a schema or exclude words and scripts. |
 | [Server endpoints](https://iamwavecut.github.io/ninfer-all/docs/server-endpoints.html) | Check readiness, inspect slots, monitor usage or suspend a model. |
 | [OpenAI Chat Completions API](https://iamwavecut.github.io/ninfer-all/docs/chat-completions.html) | Send messages, use tools and control reasoning or token probabilities. |
-| [Images and video](https://iamwavecut.github.io/ninfer-all/docs/media.html) | Submit media, allow remote URLs and control image reuse. |
+| [Images, video and sound](https://iamwavecut.github.io/ninfer-all/docs/media.html) | Submit media, transcribe recordings, allow remote URLs and control image reuse. |
 | [Text completion and reranking](https://iamwavecut.github.io/ninfer-all/docs/completion.html) | Send a raw prompt, count tokens or rank documents. |
 | [Typed decision API](https://iamwavecut.github.io/ninfer-all/docs/decisions.html) | Read probabilities for up to 255 choices per question, rotate and calibrate choices and limit the share that starts a reasoning pass. |
 | [OpenAI Responses API](https://iamwavecut.github.io/ninfer-all/docs/responses.html) | Create a response, stream events and continue a conversation. |

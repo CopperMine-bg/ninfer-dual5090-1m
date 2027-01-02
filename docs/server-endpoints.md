@@ -19,7 +19,7 @@ Check readiness, inspect slots, monitor usage or suspend a model.
 | `GET /props` | llama.cpp-shaped server properties: default sampling, context, lanes, modalities (see [Props](#props)) |
 | `GET /lora-adapters` | the loaded LoRA adapters with their ids and startup scales (see [LoRA adapters and control vectors](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#lora-adapters-and-control-vectors)) |
 | `GET /v1` | endpoint index for the announced API base: the model alias and this table |
-| `GET /v1/models` | configured OpenAI model alias, effective context limit (`max_model_len`, also as `context_window` and `context_length`), input modalities (`modalities.vision` and an OpenRouter-style `architecture`), and a llama.cpp-compatible `meta` object (see [Models](#models)) |
+| `GET /v1/models` | configured OpenAI model alias, effective context limit (`max_model_len`, also as `context_window` and `context_length`), input modalities (`modalities` and an OpenRouter-style `architecture`), and a llama.cpp-compatible `meta` object (see [Models](#models)) |
 | `GET /v1/models/{id}` | lookup of the configured alias with the same fields |
 | `GET /v1/models/{id}/residency` | whether the model is resident or suspended, what a suspend releases and holds (see [Model suspend](#model-suspend)) |
 | `POST /v1/models/{id}/suspend`, `POST /v1/models/{id}/resume` | give the model's device memory back while idle, and take it again (`--model-suspend`) |
@@ -28,6 +28,7 @@ Check readiness, inspect slots, monitor usage or suspend a model.
 | `POST /completion`, `POST /completions` | llama.cpp's native completion of a raw prompt |
 | `POST /tokenize`, `POST /detokenize` | the model's tokenizer, in llama.cpp's shape |
 | `POST /apply-template` | the prompt a chat request renders to, as text, without generation |
+| `POST /v1/audio/transcriptions`, `POST /v1/audio/translations` | the words of a sound file, as spoken or in English, with `--audio` (see [Transcription](https://iamwavecut.github.io/ninfer-all/docs/media.html#transcription)) |
 | `POST /v1/rerank`, `POST /rerank` (and `/reranking`) | documents ranked by relevance to a query, scored by the model (see [Rerank](https://iamwavecut.github.io/ninfer-all/docs/completion.html#rerank)) |
 | `POST /v1/systemone` | typed questions about a state answered by the model, TypeSafe's System One API (see [Typed decisions](https://iamwavecut.github.io/ninfer-all/docs/decisions.html#typed-decisions)) |
 | `POST /v1/decisions` | the same reads in OpenAI's Decisions API shape |
@@ -528,9 +529,10 @@ catches up. It reaches any host, so enable it only on a trusted bind address.
 effective `max_model_len` (the `--max-context` ceiling). No client ecosystem agrees on one name for
 the context limit, so the same value is also reported as `context_window` (Anthropic's Models API)
 and `context_length` (OpenRouter, Ollama). Input modalities appear twice: `modalities.vision`
-(whether `--vision` accepts images) and an OpenRouter-style `architecture` object,
-`{"input_modalities": ["text", "image", "video"], "output_modalities": ["text"]}`, whose image and
-video entries appear only with `--vision`. A `meta` object in the shape exposed by `llama.cpp`
+and `modalities.audio` (whether `--vision` accepts images and `--audio` sound) and an OpenRouter-style
+`architecture` object,
+`{"input_modalities": ["text", "image", "video", "audio"], "output_modalities": ["text"]}`, whose image
+and video entries appear only with `--vision` and audio with `--audio`. A `meta` object in the shape exposed by `llama.cpp`
 completes it. The `meta` facts describe the registered artifact behind the alias:
 
 | Field | Meaning |

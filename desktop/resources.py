@@ -61,7 +61,7 @@ for chapter in re.split("^### ", reference, flags=re.M)[1:]:
         for key, kind in names or [(head.strip("`")[2:], "")]:
             add(key, kind.strip(), clean(default).split(";")[0], help_text, title.strip())
 
-add("vision-offload", "on|off", "off", "Move vision weights to host memory.", "Vision")
+add("vision-offload", "on|off", "off", "Move vision weights to host memory.", "Vision and audio")
 add("auto-resume", "switch", "on", "Resume a suspended model on request.", "Several models and model suspend")
 add("draft-gemv-order", "switch", "off", "Fixed DFlash2 single-token reduction order.", "Speculative decoding")
 add("config", "FILE", "unset", "INI or JSON files in order, one path per line.", "Network and identity")

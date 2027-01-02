@@ -1091,7 +1091,7 @@ Set the default effort to `none`, `off`, `minimal`, `low`, `medium`, `high`, `xh
 [Structured output](https://iamwavecut.github.io/ninfer-all/docs/structured-output.html) without
 a request-level reasoning mode or budget takes precedence and starts with final content.
 
-### Vision
+### Vision and audio
 
 #### `--vision`
 
@@ -1099,11 +1099,17 @@ a request-level reasoning mode or budget takes precedence and starts with final 
 
 Enable media input and load Vision GPU allocations.
 
+#### `--audio`
+
+**Default** off
+
+Accept sound: load the model's audio tower, which `--vision-residency` places as it does the Vision tower. Audio parts of a request, the sound of its videos and the [transcription endpoints](https://iamwavecut.github.io/ninfer-all/docs/media.html#sound) need it. Refused by a model without an audio tower.
+
 #### `--vision-residency`
 
 `--vision-residency auto|resident|overlay|cpu` · **Default** `auto`
 
-`auto` is `overlay` with the routed experts off the GPU, the tower's memory then holding more of them (a Qwen3.5-core model's tower stays), or where the tower leaves the requests' context too little device memory, and `resident` otherwise ([Vision residency](https://iamwavecut.github.io/ninfer-all/docs/server-drafting.html#vision-residency)). `overlay` keeps the Vision tower in pinned host memory and encodes each image inside a window borrowed from the evict-ranked text weight tail, so `--vision` no longer reserves device memory and `--kv-capacity auto` resolves the no-vision capacity; requires `--vision` and CUDA virtual memory management; Gemma 4 keeps its tower's blocks pinned and streams them through a two-block device window instead. `--vision-offload on|off` is accepted as an alias for `overlay|resident`. `cpu` decodes the tower to host FP32 and encodes on CPU threads with no device Vision memory (see [Vision residency](https://iamwavecut.github.io/ninfer-all/docs/server-drafting.html#vision-residency)); it caps `--vision-max-merged` at 256 unless given. Qwen3.8-Flash-Next and Qwen4 keep it resident or, with `overlay`, in pinned memory, each item's blocks streaming through a window that starts the first device's workspace, sized at startup for `--vision-max-merged`, and refuse `cpu` ([Qwen3.8-Flash-Next](https://iamwavecut.github.io/ninfer-all/docs/flash-memory.html#sequences-kv-and-the-context-cache)); DeepSeek-V4.1, Hy4-Flash, Inkling 2, Mistral 5 Nano and Muse Glimmer keep it resident or, with `overlay`, stream its blocks from pinned memory through a two-block device window, and refuse `cpu` ([Muse Glimmer](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#images-and-video)).
+`auto` is `overlay` with the routed experts off the GPU, the tower's memory then holding more of them (a Qwen3.5-core model's tower stays), or where the tower leaves the requests' context too little device memory, and `resident` otherwise ([Vision residency](https://iamwavecut.github.io/ninfer-all/docs/server-drafting.html#vision-residency)). `overlay` keeps the Vision tower in pinned host memory and encodes each image inside a window borrowed from the evict-ranked text weight tail, so `--vision` no longer reserves device memory and `--kv-capacity auto` resolves the no-vision capacity; requires `--vision` or `--audio` and CUDA virtual memory management; Gemma 4 keeps its tower's blocks pinned and streams them through a two-block device window instead. `--vision-offload on|off` is accepted as an alias for `overlay|resident`. `cpu` decodes the tower to host FP32 and encodes on CPU threads with no device Vision memory (see [Vision residency](https://iamwavecut.github.io/ninfer-all/docs/server-drafting.html#vision-residency)); it caps `--vision-max-merged` at 256 unless given. Qwen3.8-Flash-Next and Qwen4 keep it resident or, with `overlay`, in pinned memory, each item's blocks streaming through a window that starts the first device's workspace, sized at startup for `--vision-max-merged`, and refuse `cpu` ([Qwen3.8-Flash-Next](https://iamwavecut.github.io/ninfer-all/docs/flash-memory.html#sequences-kv-and-the-context-cache)); DeepSeek-V4.1, Hy4-Flash, Inkling 2, Mistral 5 Nano and Muse Glimmer keep it resident or, with `overlay`, stream its blocks from pinned memory through a two-block device window, and refuse `cpu` ([Muse Glimmer](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#images-and-video)).
 
 #### `--vision-cpu`
 

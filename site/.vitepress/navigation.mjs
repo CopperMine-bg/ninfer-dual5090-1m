@@ -45,7 +45,7 @@ export const sidebar = [
     ['Responses', 'responses'],
     ['Anthropic Messages', 'messages'],
     ['Text and reranking', 'completion'],
-    ['Images and video', 'media'],
+    ['Images, video and sound', 'media'],
     ['Structured output', 'structured-output'],
     ['Typed decisions', 'decisions'],
     ['Grafts and adapters', 'adapters']
