@@ -23,7 +23,7 @@ from tools.convert import qwen3_5
 from tools.convert.__main__ import main
 from tools.convert.methods import MethodInput, PrepareRequest
 from tools.convert.model import Model, Parameter
-from tools.convert.orbitquant import add_orbitquant
+from tools.convert.orbitquant import add_draft_head, add_orbitquant
 from tools.convert.proposal import add_official_proposal
 from tools.convert.qwen4_exp import build_model
 from tools.convert.recipe import Recipe
@@ -36,7 +36,7 @@ H, W, EXPERTS, VOCAB, HEAD, TOWER = 256, 64, 6, 48, 64, 32  # of the Qwen4 model
 EXPERT = re.compile(r"(.+)/(gate_up|gate|up|down|w1|w2)")
 
 
-def stq_folder(folder, matrices, banks, seed=9, **metadata):
+def stq_folder(folder, matrices, banks, seed=9, ids=None, **metadata):
     """An OrbitQuant folder of random tiles: `matrices` name: (rows, columns, bits per 16 weights),
     `banks` a layer: ({bank: (an expert's rows, columns)}, the experts of each width)."""
     rng, tensors = np.random.default_rng(seed), {}
@@ -46,6 +46,8 @@ def stq_folder(folder, matrices, banks, seed=9, **metadata):
         tensors[name] = torch.from_numpy(rng.integers(0, 256, shape, dtype=np.uint8))
 
     norms = lambda *shape: torch.from_numpy(rng.uniform(.5, 1.5, shape)).bfloat16()
+    if ids is not None:
+        tensors["proposal/head.token_ids"] = ids
     for name, (rows, columns, rate) in matrices.items():
         add(f"{name}.codes_n{rate}", 1, rows, columns, rate)
         tensors[name + ".norms"] = norms(rows)
@@ -288,6 +290,37 @@ def test_padding_groups_and_the_drafting_head(tmp_path, capsys):
     # Neighbours of one width stay one object; a head this narrow drafts without its copy.
     assert recipe.explicit_groups == [(("text/layers/0/key", "text/layers/0/value"), None)]
     assert "proposal/head" not in model.parameters and "proposal" not in model.components["text"]
+
+
+def test_a_calibrated_draft_head_keeps_its_tiles(tmp_path):
+    """`proposal/head` of a folder in place of the rows that --proposal rounds, bit for bit."""
+    pytest.importorskip("orbitquant")
+    vocab, k, rows = 64, 64, 32
+    model = Model({"text": {"config": {"vocab_size": vocab}}, "mtp": {"config": {}, "target": "text"}},
+                  token_count=vocab)
+    model.add(Parameter("text/output_head", (vocab, k), array_source(torch.randn(vocab, k).bfloat16(), "head"),
+                        inputs=("text/final_hidden", "mtp/final_hidden")))
+    recipe = Recipe(model)
+    ids = torch.arange(vocab - 1, vocab - 1 - rows, -1, dtype=torch.int32)  # the most frequent first
+    matrices = {"text/output_head": (vocab, k, 80), "proposal/head": (rows, k, 40)}
+    stored = stq_folder(tmp_path / "stq", matrices, {}, ids=ids)
+    stq_folder(tmp_path / "other", matrices, {}, ids=ids.flip(0))
+    ranking = tmp_path / "ranking.i64"
+    np.arange(vocab, dtype="<i8").tofile(ranking)
+    with StqFolder(tmp_path / "stq") as folder:
+        with pytest.raises(ValueError, match="needs --proposal"):
+            add_orbitquant(recipe, folder)
+        add_orbitquant(recipe, folder, proposal=True)
+        add_official_proposal(recipe, ranking=ranking, rows=rows)
+        add_draft_head(recipe, folder)
+        selection, = recipe.selections["proposal/head"]
+        held = selection.source.read_encoded(0, rows)
+        assert selection.format == FORMATS[40].name and not folder.left()
+        assert np.array_equal(words(held.codes), words(stored["proposal/head.codes_n40"]))
+        assert np.array_equal(words(held.scales), words(stored["proposal/head.norms"]))
+    assert recipe.policies["proposal/head", "mtp/final_hidden"] == "AllowA8"
+    with StqFolder(tmp_path / "other") as folder, pytest.raises(ValueError, match="in their order"):
+        add_draft_head(recipe, folder)
 
 
 @pytest.mark.parametrize("head_rate,rate", [(80, 48), (32, 32)])

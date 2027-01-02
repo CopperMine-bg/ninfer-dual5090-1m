@@ -35,7 +35,7 @@ from .sources.orbitquant import ExpertPack, StqFolder
 from .sources.safetensors import SafetensorsSource
 from .gguf_blocks import RECIPES as GGUF_RECIPES
 from .orbitquant import RECIPES as ORBITQUANT_RECIPES
-from .orbitquant import add_orbitquant
+from .orbitquant import add_draft_head, add_orbitquant
 from .gemma4 import ARCHITECTURES as GEMMA4_ARCHITECTURES
 from .gemma4 import RECIPES as GEMMA4_RECIPES
 from .gemma4 import build_model as build_gemma4
@@ -360,9 +360,11 @@ def main(argv=None):
         def configure(model, recipe, sources, *, proposal=False, **options):
             _function(args.recipe)(model, recipe, sources, **options)
             if folder is not None:
-                add_orbitquant(recipe, folder)
+                add_orbitquant(recipe, folder, proposal=proposal)
             if proposal:
                 add_official_proposal(recipe, ranking=args.ranking, rows=args.proposal_rows)
+                if folder is not None:
+                    add_draft_head(recipe, folder)
             if args.override:
                 _function(args.override)(model, recipe, sources)
 
