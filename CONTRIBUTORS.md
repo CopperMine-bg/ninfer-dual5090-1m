@@ -112,6 +112,7 @@ their source commit, so `git log` is the complete record; this page keeps the cr
 | [Brontir/NInferno](https://github.com/Brontir/NInferno/pull/2667) by [Brontir](https://github.com/Brontir) | The idea of one class for a choice between characters in grammars ([#1860](https://github.com/iamwavecut/ninfer-all/pull/1860)) |
 | [schlambos/ninfer-nemochonk-3090](https://github.com/schlambos/ninfer-nemochonk-3090) by [matt4542](https://github.com/schlambos) and [troed/ninfer-all](https://github.com/troed/ninfer-all) by [Troed Sångberg](https://github.com/troed) | The idea of keeping each routed expert either in the GPU's cache or in pinned memory, which trade places as experts leave the cache |
 | [troed/ninfer-all](https://github.com/troed/ninfer-all) by [Troed Sångberg](https://github.com/troed) | The idea of dividing the dense matrices of Mistral 5 Nano over the cards, not only its experts |
+| [alesha-pro/Tundra](https://github.com/alesha-pro/Tundra) (alesha-pro) | the sixteen-warp blocks of its MoE kernel, which led to the wide blocks of the expert products here |
 
 ## Pull requests to Neroued/ninfer ported here
 
