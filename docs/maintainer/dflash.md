@@ -427,8 +427,17 @@ geometry:
 
 - `scripts/pods/attach_dflash2.py --safetensors` keeps every tensor's BF16 words, or with
   `--matrix-format q8_0` or `q4_0` stores the projections as Q8_0 or Q4_0 blocks (ggml's reference
-  rounding; `tests/convert/test_gguf_blocks.py` holds Q4_0 to a transcription of ggml's); the
-  selector's codebooks stay BF16 rows, which the selector reads as stored. It writes
+  rounding; `tests/convert/test_gguf_blocks.py` holds Q4_0 to a transcription of ggml's).
+  `--orbitquant FOLDER` takes the projections that an OrbitQuant calibration of the drafter holds as
+  [STQ tiles](https://iamwavecut.github.io/ninfer-all/docs/weight-conversion.html#stq-matrices-from-an-orbitquant-calibration).
+  The selector reads its codebooks as stored: BF16 rows, or Q4_0 ones with `--codebook-format q4_0`.
+- Drafters of 16 query heads have 2 or 4 KV heads. The layers of a release such as version 15 of
+  Prexon's attend to the whole text; here they keep the window of 2,048 or 4,096 tokens that `--window`
+  names.
+- `--target-layers` names other layers of the target to read than the release's configuration does. A
+  drafter of Qwen4-35B-A3B needs it on Agnes-3.1-Flash, which runs blocks 16 to 19 three times, so that the
+  release's layers 19, 23, 27, 31 and 35 are 27, 31, 35, 39 and 43.
+- The script writes
   `target_feature` `attention_read` for an SGLang release unless the release's configuration sets
   `stream_mean` or `--target-feature` names another.
 

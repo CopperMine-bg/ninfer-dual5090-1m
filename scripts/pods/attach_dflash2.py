@@ -8,14 +8,19 @@ as Q4_0 rows or BF16 words; ``--codebooks-gguf`` takes them from a Q4_0 GGUF of 
 where ``--gguf`` stores another type (Q8_0). From an SGLang safetensors release
 (``--safetensors``, RadixArk's Qwen4-35B-A3B drafter), every tensor keeps its BF16 words, or
 ``--matrix-format q8_0`` or ``q4_0`` stores the projections as ggml Q8_0 or Q4_0 blocks
-(quantize_row_q8_0_ref, quantize_row_q4_0_ref); the selector's codebooks stay BF16 either way. Each layer's context K/V projections share the block's
-own K/V objects, as in the official recipe, and the drafter invokes the target's output head with
-the activation contract the target declares for its own final hidden state. The component's config
-is the release's ``config.json``, checked against the target's text geometry, with the feature the
-drafter reads at its taps (``--target-feature``): the mean of a tapped layer's streams for a GGUF
-release (incoai's Flash-Next drafter) or a configuration that sets ``stream_mean`` (Dyluhn's
-Agnes-3.1-Pro drafter), the next layer's attention read of them for another SGLang release (as
-SGLang serves RadixArk's Qwen4-35B-A3B drafter).
+(quantize_row_q8_0_ref, quantize_row_q4_0_ref). ``--orbitquant FOLDER`` takes the projections that an
+OrbitQuant calibration of the drafter holds, STQ tiles and row norms bit for bit, under their names
+here (``dflash2/layers/0/mlp/down``, docs/weight-conversion.md), and ``--matrix-format`` the others.
+The selector's codebooks stay BF16 unless ``--codebook-format q4_0`` stores their rows as Q4_0 blocks.
+Each layer's context K/V projections share the block's own K/V objects, as in the official recipe, and
+the drafter invokes the target's output head with the activation contract the target declares for its
+own final hidden state. The component's config is the release's ``config.json``, checked against the
+target's text geometry, with the feature the drafter reads at its taps (``--target-feature``): the mean
+of a tapped layer's streams for a GGUF release (incoai's Flash-Next drafter) or a configuration that
+sets ``stream_mean`` (Dyluhn's Agnes-3.1-Pro drafter), the next layer's attention read of them for
+another SGLang release (as SGLang serves RadixArk's Qwen4-35B-A3B drafter). The engine keeps a window
+of context for each layer, so a release whose layers attend to the whole text (version 15 of Prexon's
+Qwen4-35B-A3B drafter) needs ``--window``: 2,048 or 4,096 tokens.
 """
 import argparse
 import contextlib
@@ -25,15 +30,20 @@ from pathlib import Path
 import time
 
 import numpy as np
+import torch
 
 from scripts.pods.attach_mtp import spec, verify_copy
 from tools.artifact.reader import Artifact
 from tools.artifact.schema import TensorSpec
 from tools.artifact.writer import ArtifactWriter
 from tools.artifact.formats import GGUF_Q4_0, GGUF_Q8_0
+from tools.artifact.layouts import TRELLIS_TILE_ROWS, trellis_tiles_geometry
 from tools.convert.gguf_blocks import quantize_q4_0, quantize_q8_0
+from tools.convert.orbitquant import input_basis
 from tools.convert.qwen3_5 import draft_config
+from tools.convert.recipe import default_layout
 from tools.convert.sources.gguf import BLOCK_FORMATS, TYPE_F32, GGUFFile
+from tools.convert.sources.orbitquant import StqFolder
 
 PREFIX = "dflash2-import/"
 
@@ -94,6 +104,41 @@ ST_LAYER = {
     "mlp_conv/base_kernel": "mlp_conv.base_kernel",
     "mlp_conv/kernel_projection": "mlp_conv.kernel_projection.weight",
 }
+ST_CODEBOOKS = tuple(ST_GLOBAL[f"candidate_selector/{side}_codebook"]
+                     for side in ("predecessor", "successor"))
+
+
+class Tables:
+    """A rotated basis's tables as objects: the target's own where it has the same, or new ones."""
+
+    def __init__(self, base):
+        self.ids, self.data, self.specs = {}, {}, []
+        objects = {obj.id: obj for obj in base.objects}
+        for use in base.uses:
+            for role, item in use.get("auxiliaries", {}).items():
+                obj = objects.get(item.get("object"))
+                if role.startswith("rpbh_") and obj is not None:
+                    self.ids.setdefault((role, obj.format, tuple(obj.shape)), []).append(obj.id)
+        self.ids = {key: sorted(set(ids)) for key, ids in self.ids.items()}
+
+    def use(self, basis, read):
+        """The ``auxiliaries`` of a Use over ``basis``; ``read(id)`` gives a target object's bytes."""
+        out = {}
+        for role, value in basis.items():
+            ids = self.ids.setdefault((role, value.format, tuple(value.shape)), [])
+            found = next((i for i in ids if self.data.get(i) == value.data or
+                          (i not in self.data and read(i) == value.data)), None)
+            if found is None:
+                found = f"{PREFIX}basis/{role}/{len(self.specs)}"
+                self.specs.append(TensorSpec(found, tuple(value.shape), value.format,
+                                             default_layout(value.format)))
+                self.data[found] = value.data
+                ids.append(found)
+            out[role] = {"object": found}
+        return out
+
+    def iter_object(self, object_id):
+        yield self.data[object_id]
 
 
 def geometry(config, target):
@@ -200,13 +245,18 @@ class Encoded:
 
 class SafetensorsEncoded:
     """The drafter's objects from an SGLang safetensors release: BF16 words as stored, or the
-    projections as Q8_0 or Q4_0 blocks (``matrix_format="q8_0"`` or ``"q4_0"``)."""
+    projections as Q8_0 or Q4_0 blocks (``matrix_format="q8_0"`` or ``"q4_0"``) or, those that
+    ``folder`` holds, as the STQ tiles of an OrbitQuant calibration, and the codebooks as Q4_0 rows
+    (``codebook_format="q4_0"``)."""
 
     bf16_projections = True
 
-    def __init__(self, path, matrix_format="bf16"):
+    def __init__(self, path, matrix_format="bf16", *, folder=None, codebook_format="bf16"):
         if matrix_format not in ("bf16", "q8_0", "q4_0"):
             raise ValueError(f"matrix format {matrix_format!r}: expected bf16, q8_0 or q4_0")
+        if codebook_format not in ("bf16", "q4_0"):
+            raise ValueError(f"codebook format {codebook_format!r}: expected bf16 or q4_0")
+        self.folder, self.codebook_format, self.bases = folder, codebook_format, {}
         self.path, self.matrix_format, self.objects = Path(path), matrix_format, {}
         with self.path.open("rb") as stream:
             size = int.from_bytes(stream.read(8), "little")
@@ -229,21 +279,43 @@ class SafetensorsEncoded:
             raise ValueError(f"{tensor}: truncated data")
         return np.frombuffer(data, dtype="<u2")
 
-    def add(self, object_id, tensor, shape, projection=False):
+    def basis(self, parameter, width):
+        """The tables of the rotated basis that the rows of an STQ projection read, by role."""
+        if self.folder is None or parameter not in self.folder:
+            return {}
+        if width not in self.bases:
+            self.bases[width] = input_basis(self.folder.basis_config(), width)
+        return self.bases[width]
+
+    def add(self, object_id, tensor, shape, projection=False, parameter=None):
         info = self.header[tensor]
         if info["dtype"] != "BF16" or tuple(info["shape"]) != tuple(shape):
             raise ValueError(f"{tensor}: {info['dtype']} {info['shape']}, expected BF16 {shape}")
-        if projection and self.matrix_format != "bf16":
+        if projection and self.folder is not None and parameter in self.folder:
+            source = self.folder.source(parameter, tuple(shape))
+            format = source.read_encoded(0, TRELLIS_TILE_ROWS).format
+            self.objects[object_id] = ("stq", source, format)
+            return TensorSpec(object_id, tuple(shape), format, default_layout(format))
+        blocks = self.codebook_format if tensor in ST_CODEBOOKS else (
+            self.matrix_format if projection else "bf16")
+        if blocks != "bf16":
             if shape[-1] % 32:
-                raise ValueError(f"{tensor}: rows are not whole {self.matrix_format} blocks")
-            self.objects[object_id] = (self.matrix_format, tensor, shape)
-            block = GGUF_Q8_0 if self.matrix_format == "q8_0" else GGUF_Q4_0
+                raise ValueError(f"{tensor}: rows are not whole {blocks} blocks")
+            self.objects[object_id] = (blocks, tensor, shape)
+            block = GGUF_Q8_0 if blocks == "q8_0" else GGUF_Q4_0
             return TensorSpec(object_id, tuple(shape), block.name, "gguf_blocks_v1")
         self.objects[object_id] = ("bf16", tensor, shape)
         return TensorSpec(object_id, tuple(shape), "bf16", "contiguous_le_v1")
 
     def iter_object(self, object_id):
         kind, tensor, shape = self.objects[object_id]
+        if kind == "stq":
+            rows = tensor.read_encoded(0, tensor.shape[0])
+            plane = trellis_tiles_geometry(shape, tensor.shape)
+            codes = rows.codes.contiguous().numpy().tobytes()
+            yield codes + bytes(plane.scale_plane_offset - len(codes))
+            yield rows.scales.view(torch.uint8).numpy().tobytes()
+            return
         words = self._words(tensor)
         if kind == "bf16":
             data = words.tobytes()
@@ -257,8 +329,29 @@ class SafetensorsEncoded:
             yield quantize(values).tobytes()
 
 
-def plan(base, encoded, raw_config, target_feature=None):
-    """The drafter's component, objects, bindings and Uses beside the target's."""
+def tapped(raw_config, layers):
+    """The release's config with other target layers to read, as many as its own: a model that runs
+    blocks of the drafter's target again has the same states at later layers."""
+    draft = raw_config["dflash_config"]
+    if len(layers) != len(draft["target_layer_ids"]):
+        raise ValueError(f"the drafter reads {len(draft['target_layer_ids'])} target layers, "
+                         f"--target-layers names {len(layers)}")
+    return {**raw_config, "dflash_config": {**draft, "target_layer_ids": list(layers)}}
+
+
+def windowed(raw_config, window):
+    """The release's config with a context window of ``window`` tokens for layers that attend to the
+    whole text."""
+    kinds = raw_config.get("layer_types")
+    if set(kinds or ()) != {"full_attention"}:
+        raise ValueError("--window is for a release whose layers all attend to the whole text")
+    return {**raw_config, "layer_types": ["sliding_attention"] * len(kinds),
+            "use_sliding_window": True, "sliding_window": window}
+
+
+def plan(base, encoded, raw_config, target_feature=None, read=None):
+    """The drafter's component, objects, bindings and Uses beside the target's, and the tables of
+    its rotated inputs. ``read(id)`` gives the bytes of a target's object."""
     if "dflash2" in base.components or any(k.startswith("dflash2/") for k in base.bindings):
         raise ValueError("target already contains DFlash2; refusing to replace it")
     text = base.components.get("text", {}).get("config", {})
@@ -273,7 +366,7 @@ def plan(base, encoded, raw_config, target_feature=None):
     shapes = geometry(config, text)
     existing = {obj.id for obj in base.objects}
     specs, bindings, uses = [], {}, []
-    shared = {}
+    shared, tables = {}, Tables(base)
     for parameter, (shape, inputs) in shapes.items():
         role = parameter.rsplit("/", 1)[-1]
         if role in ("context_key", "context_value"):
@@ -282,30 +375,36 @@ def plan(base, encoded, raw_config, target_feature=None):
         object_id = PREFIX + tensor
         if object_id in existing:
             raise ValueError(f"object {object_id} already exists in the target")
+        basis = {}
         if encoded.bf16_projections:
-            object_spec = encoded.add(object_id, tensor, shape, projection=bool(inputs))
+            object_spec = encoded.add(object_id, tensor, shape, projection=bool(inputs),
+                                      parameter=parameter)
+            if inputs:
+                basis = tables.use(encoded.basis(parameter, shape[-1]), read)
         else:
             object_spec = encoded.add(object_id, tensor, shape)
         specs.append(object_spec)
         bindings[parameter] = {"object": object_id}
-        policy = "AllowA8" if object_spec.layout == "gguf_blocks_v1" else (
+        policy = "AllowA8" if basis or object_spec.layout == "gguf_blocks_v1" else (
             "A16Only" if encoded.bf16_projections else None)
         for name in inputs:
             if policy is None:
                 raise ValueError(f"{parameter}: a projection must keep its GGUF blocks")
-            uses.append({"parameter": parameter, "input": name, "activation_policy": policy})
+            uses.append({"parameter": parameter, "input": name, "activation_policy": policy,
+                         **({"auxiliaries": basis} if basis else {})})
         if role in ("key", "value"):
             shared[parameter] = object_id
     # Each layer's context projections are its own K/V matrices over the committed features.
     for parameter, object_id in shared.items():
         context = parameter.rsplit("/", 1)[0] + "/context_" + parameter.rsplit("/", 1)[1]
         bindings[context] = {"object": object_id}
-        policy = next(u["activation_policy"] for u in uses if u["parameter"] == parameter)
-        uses.append({"parameter": context, "input": "dflash2/context_input",
-                     "activation_policy": policy})
+        own = next(u for u in uses if u["parameter"] == parameter)
+        uses.append({**own, "parameter": context, "input": "dflash2/context_input"})
     used = {encoded.name(p) for p in shapes if not p.endswith(("/context_key", "/context_value"))}
     if encoded.tensors != used:
         raise ValueError(f"unexpected source tensors: {sorted(encoded.tensors ^ used)[:8]}")
+    if left := encoded.folder.left() if getattr(encoded, "folder", None) is not None else ():
+        raise ValueError(f"the drafter has no place for the calibration's {left[:4]}")
     head = [u for u in base.uses if u["parameter"] == "text/output_head"
             and u["input"] == "text/final_hidden"]
     if len(head) != 1:
@@ -325,7 +424,7 @@ def plan(base, encoded, raw_config, target_feature=None):
                   "dflash2": {"config": config, "target": "text"}}
     all_bindings = {**json.loads(json.dumps(base.bindings)), **bindings}
     all_uses = [*json.loads(json.dumps(list(base.uses))), *uses, *head_uses]
-    return specs, components, all_bindings, all_uses
+    return specs, components, all_bindings, all_uses, tables
 
 
 def file_sha(path):
@@ -338,12 +437,14 @@ def attach(base, encoded, raw_config, output: Path, *, provenance=None, target_f
     if output.exists() or report_path.exists():
         raise FileExistsError(output)
     started = time.monotonic()
-    specs, components, bindings, uses = plan(base.directory, encoded, raw_config, target_feature)
+    specs, components, bindings, uses, tables = plan(
+        base.directory, encoded, raw_config, target_feature,
+        lambda object_id: b"".join(base.iter_object(object_id)))
     kind = "append_dflash2_gguf" if isinstance(encoded, Encoded) else "append_dflash2_safetensors"
     transformation = {"type": kind, "parent_artifact_id": base.artifact_id.hex(),
                       "source": provenance or {},
                       "dflash2_bytes": sum(len(b) for o in specs for b in encoded.iter_object(o.id))}
-    all_specs = [spec(obj, obj.id) for obj in base.objects] + specs
+    all_specs = [spec(obj, obj.id) for obj in base.objects] + specs + tables.specs
     sources = {}
     output.parent.mkdir(parents=True, exist_ok=True)
     with ArtifactWriter(output, all_specs, components=components, bindings=bindings, uses=uses,
@@ -362,6 +463,9 @@ def attach(base, encoded, raw_config, output: Path, *, provenance=None, target_f
         for object_spec in specs:
             writer.write_object(object_spec.id, encoded.iter_object(object_spec.id))
             sources[object_spec.id] = (encoded, object_spec.id)
+        for object_spec in tables.specs:
+            writer.write_object(object_spec.id, tables.iter_object(object_spec.id))
+            sources[object_spec.id] = (tables, object_spec.id)
         identity = writer.artifact_id.hex()
     with Artifact(output) as result:
         digests, file_digest = verify_copy(result, output, sources)
@@ -389,6 +493,16 @@ def main():
                              "(Q4_0), the other tensors from --gguf")
     parser.add_argument("--matrix-format", choices=("bf16", "q8_0", "q4_0"), default="bf16",
                         help="safetensors projections: BF16 as released, or Q8_0 or Q4_0 blocks")
+    parser.add_argument("--orbitquant", type=Path, metavar="FOLDER",
+                        help="STQ projections of an OrbitQuant calibration of the drafter, in place "
+                             "of --matrix-format's")
+    parser.add_argument("--codebook-format", choices=("bf16", "q4_0"), default="bf16",
+                        help="the selector's two codebooks from --safetensors")
+    parser.add_argument("--window", type=int, choices=(2048, 4096),
+                        help="the context that the layers of a full-attention release keep")
+    parser.add_argument("--target-layers", type=int, nargs="+", metavar="LAYER",
+                        help="the target's layers that the drafter reads, in place of those its "
+                             "configuration names: for a target with repeated blocks")
     parser.add_argument("--config", type=Path, required=True, help="the drafter's config.json")
     parser.add_argument("--target-feature", choices=("stream_mean", "attention_read"),
                         help="what the drafter reads at its taps (default: stream_mean from "
@@ -401,9 +515,15 @@ def main():
     provenance = dict(item.split("=", 1) for item in args.source)
     provenance["config_sha256"] = file_sha(args.config)
     raw = json.loads(args.config.read_text())
+    if args.target_layers is not None:
+        raw = tapped(raw, args.target_layers)
+        provenance["target_layers"] = args.target_layers
+    if args.window is not None:
+        raw = windowed(raw, args.window)
+        provenance["window"] = args.window
     if args.gguf is not None:
-        if args.matrix_format != "bf16":
-            parser.error("--matrix-format applies to --safetensors")
+        if args.matrix_format != "bf16" or args.codebook_format != "bf16" or args.orbitquant:
+            parser.error("--matrix-format, --codebook-format and --orbitquant apply to --safetensors")
         provenance["gguf_sha256"] = file_sha(args.gguf)
         with contextlib.ExitStack() as stack:
             base = stack.enter_context(Artifact(args.base))
@@ -419,8 +539,15 @@ def main():
             parser.error("--codebooks-gguf applies to --gguf")
         provenance["safetensors_sha256"] = file_sha(args.safetensors)
         provenance["matrix_format"] = args.matrix_format
-        with Artifact(args.base) as base:
-            encoded = SafetensorsEncoded(args.safetensors, args.matrix_format)
+        provenance["codebook_format"] = args.codebook_format
+        with contextlib.ExitStack() as stack:
+            base = stack.enter_context(Artifact(args.base))
+            folder = stack.enter_context(StqFolder(args.orbitquant)) if args.orbitquant else None
+            if folder is not None:
+                provenance["orbitquant_sha256"] = {f.name: file_sha(f) for f in
+                                                   sorted(args.orbitquant.glob("*.safetensors"))}
+            encoded = SafetensorsEncoded(args.safetensors, args.matrix_format, folder=folder,
+                                         codebook_format=args.codebook_format)
             report = attach(base, encoded, raw, args.output, provenance=provenance,
                             target_feature=args.target_feature)
     print(json.dumps({k: report[k] for k in ("artifact_id", "file", "bytes", "file_sha256",

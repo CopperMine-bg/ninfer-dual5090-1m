@@ -5,8 +5,8 @@ import pytest
 
 import json
 
-from scripts.pods.attach_dflash2 import (Encoded, SafetensorsEncoded, attach, plan,
-                                         safetensors_name)
+from scripts.pods.attach_dflash2 import (Encoded, SafetensorsEncoded, Tables, attach, plan,
+                                         safetensors_name, tapped, windowed)
 from tools.artifact.reader import Artifact
 from tools.artifact.schema import TensorSpec
 from tools.artifact.writer import ArtifactWriter
@@ -94,7 +94,7 @@ def test_proposal_head_use(tmp_path, proposal):
     # A target's proposal head serves the drafter's final hidden under the MTP block's contract.
     gguf_path, base_path = inputs(tmp_path, proposal=proposal)
     with Artifact(base_path) as base, GGUFFile(gguf_path) as gguf:
-        _, _, _, uses = plan(base.directory, Encoded(gguf), RAW)
+        _, _, _, uses, _ = plan(base.directory, Encoded(gguf), RAW)
     found = {(u["parameter"], u["input"]): u.get("activation_policy") for u in uses}
     if proposal:
         assert found[("proposal/head", "dflash2/final_hidden")] == "A16Only"
@@ -274,6 +274,114 @@ def test_safetensors_attachment(tmp_path, matrix_format):
         assert uses[("dflash2/layers/0/mlp/down", "dflash2/layers/0/mlp_product")] == expected
         assert uses[("dflash2/layers/0/attention/context_key",
                       "dflash2/context_input")] == expected
+
+
+def test_orbitquant_attachment(tmp_path):
+    """The projections of an OrbitQuant calibration, bit for bit, beside blocks and Q4_0 codebooks."""
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("orbitquant")
+    from safetensors.torch import save_file
+
+    from tools.artifact.formats import TRELLIS_FORMATS
+    from tools.convert.sources.orbitquant import StqFolder
+
+    form = {item.rate: item for item in TRELLIS_FORMATS.values()}[64]
+    path, base_path, arrays = radix_inputs(tmp_path)
+    rng, held = np.random.default_rng(3), {}
+    for name, (rows, columns) in {"attention/key": (K, H), "mlp/up": (I, H), "mlp/down": (H, I)}.items():
+        name = "dflash2/layers/0/" + name
+        held[name + ".codes_n64"] = torch.from_numpy(rng.integers(
+            0, 256, (rows // 16, 16 * form.row_bytes(columns)), dtype=np.uint8))
+        held[name + ".norms"] = torch.from_numpy(rng.uniform(.5, 1.5, rows)).bfloat16()
+    folder = tmp_path / "stq"
+    folder.mkdir()
+    save_file(held, folder / "drafter.safetensors", metadata={
+        "format": "orbitquant-stq", "rotation": "rpbh", "rotation_seed": "0", "block_size": "16",
+        "tile_order": "output_major", "activation": "absmax_int8", "rotation_rounds": "1"})
+    out = tmp_path / "result.ninfer"
+    with Artifact(base_path) as base, StqFolder(folder) as stq:
+        attach(base, SafetensorsEncoded(path, "q8_0", folder=stq, codebook_format="q4_0"), RADIX, out)
+    with Artifact(out) as result:
+        d = result.directory
+        uses = {(u["parameter"], u["input"]): u for u in d.uses}
+        for name in ("attention/key", "mlp/up", "mlp/down"):
+            name = "dflash2/layers/0/" + name
+            stored = d.bindings[name]["object"]
+            assert result.by_id[stored].format == form.name
+            data = result.read_object(stored)
+            codes = held[name + ".codes_n64"].numpy().tobytes()
+            norms = held[name + ".norms"].view(torch.uint8).numpy().tobytes()
+            assert data.startswith(codes) and data.endswith(norms)
+        assert result.by_id[d.bindings["dflash2/layers/0/mlp/gate"]["object"]].format == "gguf_q8_0"
+        # The tables of a basis: one object a width and role, named by each Use of that width.
+        at = "dflash2/layers/0/"
+        key = uses[at + "attention/key", at + "query_projection_input"]
+        assert key["activation_policy"] == "AllowA8"
+        assert set(key["auxiliaries"]) == {"rpbh_permutation", "rpbh_signs"}
+        assert uses[at + "attention/context_key", "dflash2/context_input"]["auxiliaries"] == (
+            key["auxiliaries"]) == uses[at + "mlp/up", at + "mlp_input"]["auxiliaries"]
+        down = uses[at + "mlp/down", at + "mlp_product"]["auxiliaries"]
+        signs = result.by_id[down["rpbh_signs"]["object"]]
+        assert np.prod(signs.shape) == I and down != key["auxiliaries"]
+        assert "auxiliaries" not in uses[at + "mlp/gate", at + "mlp_input"]
+        book = d.bindings["dflash2/candidate_selector/successor_codebook"]["object"]
+        assert result.by_id[book].format == "gguf_q4_0"
+    # A target that holds the tables of a width lends them.
+    with Artifact(out) as base:
+        tables = Tables(base.directory)
+        read = lambda object_id: b"".join(base.iter_object(object_id))
+        with StqFolder(folder) as stq:
+            encoded = SafetensorsEncoded(path, folder=stq)
+            assert tables.use(encoded.basis(at + "mlp/up", H), read) == key["auxiliaries"]
+        assert not tables.specs
+
+
+def test_orbitquant_matrix_without_a_place(tmp_path):
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("orbitquant")
+    from safetensors.torch import save_file
+
+    from tools.convert.sources.orbitquant import StqFolder
+
+    path, base_path, _ = radix_inputs(tmp_path)
+    folder = tmp_path / "stq"
+    folder.mkdir()
+    save_file({"dflash2/layers/7/mlp/up.codes_n64": torch.zeros((2, 512), dtype=torch.uint8),
+               "dflash2/layers/7/mlp/up.norms": torch.ones(32, dtype=torch.bfloat16)},
+              folder / "drafter.safetensors", metadata={
+                  "format": "orbitquant-stq", "rotation": "rpbh", "rotation_seed": "0",
+                  "block_size": "16", "tile_order": "output_major", "activation": "absmax_int8",
+                  "rotation_rounds": "1"})
+    with Artifact(base_path) as base, StqFolder(folder) as stq:
+        with pytest.raises(ValueError, match="no place"):
+            attach(base, SafetensorsEncoded(path, folder=stq), RADIX, tmp_path / "no.ninfer")
+
+
+def test_window_of_a_full_attention_release(tmp_path):
+    path, base_path, _ = radix_inputs(tmp_path)
+    full = {**RADIX, "layer_types": ["full_attention"], "use_sliding_window": False}
+    out = tmp_path / "result.ninfer"
+    with Artifact(base_path) as base:
+        attach(base, SafetensorsEncoded(path), windowed(full, 4096), out)
+    with Artifact(out) as result:
+        config = result.directory.components["dflash2"]["config"]
+        assert config["layer_types"] == ["sliding_attention"]
+        assert config["sliding_window"] == 4096
+    with pytest.raises(ValueError, match="whole text"):
+        windowed(RADIX, 4096)
+
+
+def test_target_layers_of_a_model_with_repeated_blocks(tmp_path):
+    path, base_path, _ = radix_inputs(tmp_path)
+    own = RADIX["dflash_config"]["target_layer_ids"]
+    out = tmp_path / "result.ninfer"
+    with Artifact(base_path) as base:
+        attach(base, SafetensorsEncoded(path), tapped(RADIX, [0, *own[1:]]), out)
+    with Artifact(out) as result:
+        config = result.directory.components["dflash2"]["config"]
+        assert config["dflash_config"]["target_layer_ids"] == [0, *own[1:]]
+    with pytest.raises(ValueError, match="target layers"):
+        tapped(RADIX, [*own, 3])
 
 
 @pytest.mark.parametrize("change, message", [

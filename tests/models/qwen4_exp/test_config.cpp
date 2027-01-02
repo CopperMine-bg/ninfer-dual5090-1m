@@ -292,6 +292,11 @@ void check_drafter(const TextConfig& text) {
     drafter["dflash_config"].erase("target_feature");
     require(parse_dflash2_config(drafter, text).dflash2->feature == Feature::StreamMean,
             "a drafter without a feature reads the mean of the streams");
+    // Version 15 of Prexon's drafter has four KV heads.
+    drafter["num_key_value_heads"] = 4;
+    require(parse_dflash2_config(drafter, text).attention.num_key_value_heads == 4,
+            "a drafter of 16 query and 4 KV heads");
+    drafter["num_key_value_heads"] = 2;
     for (const Json& feature : {Json("final"), Json(1), Json(true)}) {
         drafter["dflash_config"]["target_feature"] = feature;
         bool refused                               = false;
