@@ -133,9 +133,9 @@ void validate_options(const EngineOptions& options) {
     if (options.prefill_stall_budget_ms > runtime::kMaximumPrefillStallBudgetMs) {
         throw std::invalid_argument("Engine prefill_stall_budget_ms must be in [0,60000]");
     }
-    if (options.enable_vision && options.media_live_bytes == 0) {
+    if ((options.enable_vision || options.enable_audio) && options.media_live_bytes == 0) {
         throw std::invalid_argument(
-            "Engine media_live_bytes must be nonzero when Vision is enabled");
+            "Engine media_live_bytes must be nonzero when Vision or audio is enabled");
     }
     if (options.cuda_graph_allowance_bytes != 0 && options.cuda_graph_mode == CudaGraphMode::Off) {
         throw std::invalid_argument(
@@ -407,6 +407,7 @@ EngineOptions normalize_engine_options(EngineOptions options) {
         options.kv_capacity          = KvCapacityPolicy::explicit_capacity(options.max_context);
         options.speculative          = {};
         options.enable_vision        = false;
+        options.enable_audio         = false;
         options.cuda_graph_mode      = CudaGraphMode::Off;
         // No context cache; the families that keep whole state images read the sharing choice
         // at startup, so it stays resolved.
@@ -661,6 +662,7 @@ ModelInstance::ModelInstance(std::unique_ptr<models::qwen3_5::Model> source,
            .diagnostics              = &options.diagnostic_observer,
            .architecture             = model->config().text.architecture,
            .vision_enabled           = options.enable_vision,
+           .audio_enabled            = options.enable_audio,
            .max_context              = options.max_context,
            .media_cache_bytes        = options.media_cache_bytes,
            .media_live_bytes         = options.media_live_bytes,
@@ -789,7 +791,8 @@ calibration::StartupWork startup_work(
         const auto& object = dir.objects[index];
         const auto* t = std::get_if<artifact::TensorObject>(&object);
         if (!t || (!options.enable_vision && (t->id.starts_with("vision/") ||
-                                              t->id.starts_with("vision.")))) { continue; }
+                                              t->id.starts_with("vision."))) ||
+            (!options.enable_audio && t->id.starts_with("audio/"))) { continue; }
         add(t->format, t->shape, allow_a8.contains(index));
     }
     return work;
@@ -1106,7 +1109,7 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
         options.context_cache = requested_cache;
         if (options.context_cache.host_cache_auto) {
             const std::uint64_t media_bytes =
-                options.enable_vision
+                options.enable_vision || options.enable_audio
                     ? std::uint64_t(options.media_cache_bytes) + options.media_live_bytes
                     : 0U;
             options.context_cache =
@@ -1401,9 +1404,10 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
             }
             std::uint64_t taken = artifact::kPinnedHeadroomBytes +
                                   shape.cache_bytes +
-                                  (options.enable_vision ? std::uint64_t(options.media_cache_bytes) +
-                                                               options.media_live_bytes
-                                                         : 0U);
+                                  (options.enable_vision || options.enable_audio
+                                       ? std::uint64_t(options.media_cache_bytes) +
+                                             options.media_live_bytes
+                                       : 0U);
             room.budget_pages = *available > taken ? (*available - taken) / shape.page_bytes : 0;
         } else {
             room.budget_pages = options.kv_host_tier.bytes / shape.page_bytes;

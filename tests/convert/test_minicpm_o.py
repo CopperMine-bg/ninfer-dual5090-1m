@@ -9,13 +9,13 @@ from safetensors.torch import save_file
 import torch
 
 from tools.convert.official_recipes import Q4, Q5, Q6, Q8, minicpm_o_5_5
-from tools.convert.qwen3_5 import build_model, text_config, vision_config
+from tools.convert.qwen3_5 import audio_config, build_model, text_config, vision_config
 from tools.convert.recipe import Recipe
 from tools.convert.resources import QWEN2_SPLIT_PATTERN
 from tools.convert.sources.logical import array_source, pad_source
 from tools.convert.sources.safetensors import SafetensorsSource
 
-H, VH, FFN, PATCH = 64, 8, 12, 2
+H, VH, FFN, PATCH, AH, MELS = 64, 8, 12, 2, 8, 4
 
 
 def _config(vocab=8):
@@ -56,6 +56,13 @@ def _config(vocab=8):
             "image_size": 6,
             "num_hidden_layers": 2,
             "window_kernel_size": [2, 2],
+        },
+        "audio_pool_step": 5,
+        "audio_chunk_length": 1.0,
+        "audio_config": {
+            "model_type": "whisper", "activation_function": "gelu", "scale_embedding": False,
+            "num_mel_bins": MELS, "d_model": AH, "encoder_layers": 2, "encoder_attention_heads": 2,
+            "encoder_ffn_dim": FFN, "max_source_positions": 20,
         },
     }
 
@@ -117,6 +124,21 @@ def _tensors(vocab=8):
     norm("resampler.mlp.0.pre_norm", 4 * VH)
     linear("resampler.mlp.0.linear_1", 4 * VH, 4 * VH)
     linear("resampler.mlp.0.linear_2", H, 4 * VH)
+    for name, channels in (("conv1", MELS), ("conv2", AH)):
+        add(f"apm.{name}.weight", AH, channels, 3)
+        add(f"apm.{name}.bias", AH)
+    add("apm.embed_positions.weight", 20, AH)
+    for p in ("apm.layers.0.", "apm.layers.1."):
+        norm(p + "self_attn_layer_norm", AH)
+        norm(p + "final_layer_norm", AH)
+        for role in ("q_proj", "v_proj", "out_proj"):
+            linear(p + "self_attn." + role, AH, AH)
+        add(p + "self_attn.k_proj.weight", AH, AH)
+        linear(p + "fc1", FFN, AH)
+        linear(p + "fc2", AH, FFN)
+    norm("apm.layer_norm", AH)
+    linear("audio_projection_layer.linear1", H, AH)
+    linear("audio_projection_layer.linear2", H, H)
     return out
 
 
@@ -159,6 +181,11 @@ def test_config_is_qwen_moe_text_with_a_windowed_tower():
         "window_kernel_size": 2, "window_intermediate_size": 4 * FFN, "spatial_merge_size": 2,
         "padded_patch_width": 64,
     }
+    assert audio_config(_config(), text) == {
+        "model_type": "whisper_audio", "num_mel_bins": MELS, "d_model": AH, "encoder_layers": 2,
+        "encoder_attention_heads": 2, "encoder_ffn_dim": FFN, "max_source_positions": 20,
+        "output_hidden_size": H, "audio_pool_step": 5, "chunk_frames": 50, "layer_norm_eps": 1e-5,
+    }
     other = _config() | {"text_model_type": "llama"}
     with pytest.raises(ValueError, match="text architecture"):
         text_config(other, mtp=False)
@@ -168,7 +195,7 @@ def test_config_is_qwen_moe_text_with_a_windowed_tower():
 
 def test_every_tensor_keeps_its_values(release):
     source, tensors = release
-    model = build_model(source, components=("text", "vision"))
+    model = build_model(source, components=("text", "vision", "audio"))
 
     def values(name):
         parameter = model.parameters[name]
@@ -185,24 +212,38 @@ def test_every_tensor_keeps_its_values(release):
     assert torch.equal(patch[:, :12],
                        tensors["vpm.embeddings.patch_embedding.weight"].reshape(VH, 12))
     for name, stored in (
-        ("position_embedding", "vpm.embeddings.position_embedding.weight"),
-        ("layers/1/norm2_bias", "vpm.encoder.layers.1.layer_norm2.bias"),
-        ("layers/1/attention/key", "vpm.encoder.layers.1.self_attn.k_proj.weight"),
-        ("layers/1/attention/output_bias", "vpm.encoder.layers.1.self_attn.out_proj.bias"),
-        ("layers/0/mlp/fc2", "vpm.encoder.layers.0.mlp.fc2.weight"),
-        ("vit_merger/norm1_weight", "vpm.vit_merger.layer_norm1.weight"),
-        ("vit_merger/attention/value_bias", "vpm.vit_merger.self_attn.v_proj.bias"),
-        ("vit_merger/pre_norm_weight", "vpm.vit_merger.pre_norm.weight"),
-        ("vit_merger/fc1", "vpm.vit_merger.linear_1.weight"),
-        ("vit_merger/fc2_bias", "vpm.vit_merger.linear_2.bias"),
-        ("post_layernorm_bias", "vpm.post_layernorm.bias"),
-        ("merger/norm_weight", "resampler.mlp.0.pre_norm.weight"),
-        ("merger/fc2", "resampler.mlp.0.linear_2.weight"),
+        ("vision/position_embedding", "vpm.embeddings.position_embedding.weight"),
+        ("vision/layers/1/norm2_bias", "vpm.encoder.layers.1.layer_norm2.bias"),
+        ("vision/layers/1/attention/key", "vpm.encoder.layers.1.self_attn.k_proj.weight"),
+        ("vision/layers/1/attention/output_bias", "vpm.encoder.layers.1.self_attn.out_proj.bias"),
+        ("vision/layers/0/mlp/fc2", "vpm.encoder.layers.0.mlp.fc2.weight"),
+        ("vision/vit_merger/norm1_weight", "vpm.vit_merger.layer_norm1.weight"),
+        ("vision/vit_merger/attention/value_bias", "vpm.vit_merger.self_attn.v_proj.bias"),
+        ("vision/vit_merger/pre_norm_weight", "vpm.vit_merger.pre_norm.weight"),
+        ("vision/vit_merger/fc1", "vpm.vit_merger.linear_1.weight"),
+        ("vision/vit_merger/fc2_bias", "vpm.vit_merger.linear_2.bias"),
+        ("vision/post_layernorm_bias", "vpm.post_layernorm.bias"),
+        ("vision/merger/norm_weight", "resampler.mlp.0.pre_norm.weight"),
+        ("vision/merger/fc2", "resampler.mlp.0.linear_2.weight"),
+        ("audio/conv1/weight", "apm.conv1.weight"),
+        ("audio/conv2/bias", "apm.conv2.bias"),
+        ("audio/position_embedding", "apm.embed_positions.weight"),
+        ("audio/layers/0/self_attn_norm_bias", "apm.layers.0.self_attn_layer_norm.bias"),
+        ("audio/layers/1/final_norm_weight", "apm.layers.1.final_layer_norm.weight"),
+        ("audio/layers/1/attention/key", "apm.layers.1.self_attn.k_proj.weight"),
+        ("audio/layers/0/mlp/fc2", "apm.layers.0.fc2.weight"),
+        ("audio/post_norm_weight", "apm.layer_norm.weight"),
+        ("audio/projector/linear1_bias", "audio_projection_layer.linear1.bias"),
+        ("audio/projector/linear2", "audio_projection_layer.linear2.weight"),
     ):
-        assert torch.equal(values("vision/" + name), tensors[stored]), name
+        assert torch.equal(values(name), tensors[stored]), name
+    assert not values("audio/layers/1/attention/key_bias").any()
     # Every tower tensor has its parameter: the joined weights and biases, one to one.
-    towers = [name for name in tensors if name.startswith(("vpm.", "resampler."))]
-    assert sum(name.startswith("vision/") for name in model.parameters) == len(towers)
+    # The audio tower's key projections have no bias in the release and zeros in the artifact.
+    for component, prefixes, zeros in (("vision/", ("vpm.", "resampler."), 0),
+                                       ("audio/", ("apm.", "audio_projection_layer."), 2)):
+        towers = [name for name in tensors if name.startswith(prefixes)]
+        assert sum(n.startswith(component) for n in model.parameters) == len(towers) + zeros
     assert set(model.components["vision"]["resources"]) == {"preprocessor_config.json"}
     tokenizer = json.loads(model.resources["resource/text/tokenizer.json"])
     split = tokenizer["pre_tokenizer"]["pretokenizers"][0]
@@ -211,11 +252,11 @@ def test_every_tensor_keeps_its_values(release):
 
 def test_recipe_keeps_the_tower(release):
     source, _ = release
-    model = build_model(source, components=("text", "vision"))
+    model = build_model(source, components=("text", "vision", "audio"))
     recipe = Recipe(model)
     minicpm_o_5_5(model, recipe, {"base": source})
     formats = {name: recipe.selections[name][0].format for name in model.parameters}
-    assert {formats[n] for n in formats if n.startswith("vision/")} == {"bf16"}
+    assert {formats[n] for n in formats if n.startswith(("vision/", "audio/"))} == {"bf16"}
     assert formats["text/token_embedding"] == Q8 and formats["text/output_head"] == Q6
     assert formats["text/layers/0/moe/experts/1/gate"] == Q4
     assert formats["text/layers/0/moe/experts/1/down"] == Q5

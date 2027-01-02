@@ -5,6 +5,11 @@
 
 namespace desktop {
 namespace {
+string missingTower(const string& key) {
+    return t(key == "audio" ? "В этой модели нет модуля обработки звука."
+                            : "В этой модели нет модуля обработки изображений.");
+}
+
 const Strings pages                   = {"Запуск сервера", "Изменения",   "Каталог моделей",
                                          "Обновления",     "Диагностика", "Профили",
                                          "Настройки",      "О программе", "Компоненты"};
@@ -348,9 +353,9 @@ void App::row(const Option& o, bool first, bool last) {
                                        [&](const ModelIssue& item) { return item.key == k; });
     const bool problem  = issue != modelIssues.end();
     auto value          = get(values, k, get(effective, k, base));
-    const bool noVision = k == "vision" && value != "on" && !info.accepts(k, "on");
+    const bool noTower  = (k == "vision" || k == "audio") && value != "on" && !info.accepts(k, "on");
     const bool missing     = !serverHelp.listed(k);
-    const bool disabled    = missing || o.kind == "unsupported" || noVision ||
+    const bool disabled    = missing || o.kind == "unsupported" || noTower ||
                              (k == "lookup-draft-tokens" && info.qwen35() && !problem);
     if (secret(k))
         value = !changed && !inherited ? "—"
@@ -434,8 +439,8 @@ void App::row(const Option& o, bool first, bool last) {
                              : "Изменился формат параметра");
         else if (o.kind == "unsupported")
             original = t("Обновите приложение");
-        else if (noVision)
-            original = t("В этой модели нет модуля обработки изображений.");
+        else if (noTower)
+            original = missingTower(k);
         else if (disabled)
             original = t("Параметр несовместим с моделью.");
         scene.text(left + 17 + shift, y + 51, x - left - 24 - shift,
@@ -448,7 +453,7 @@ void App::row(const Option& o, bool first, bool last) {
         bool showDefault = changed || inherited || (over && !unavailable);
         if (pinned) original = t("Закреплено") + "   ·   " + pretty(base);
         if (k == "host" && value != "127.0.0.1") desc = t("Адрес сервера");
-        if (noVision) desc = t("В этой модели нет модуля обработки изображений.");
+        if (noTower) desc = missingTower(k);
         if (problem) {
             desc        = original;
             showDefault = false;
@@ -762,7 +767,7 @@ void App::options(const Display* display) {
                 row(catalog.options.at(keys[i]), i == 0, i + 1 == keys.size());
         };
         section("Вычисления", CUI_ICON_CPU,
-                {"device", "max-context", "max-concurrency", "thinking", "vision"});
+                {"device", "max-context", "max-concurrency", "thinking", "vision", "audio"});
         section("Подключение", CUI_ICON_GLOBE, {"host", "port"});
         if (args.empty()) return;
         if (visible(49)) {
@@ -785,10 +790,11 @@ void App::options(const Display* display) {
         y += 49;
         return;
     }
-    static const Strings common = {"thinking",        "vision",         "prefix-reuse",
-                                   "expert-direct",   "no-ngram-table", "max-context",
-                                   "max-concurrency", "kv-capacity",    "kv-dtype",
-                                   "device",          "host",           "port"};
+    static const Strings common = {"thinking",       "vision",      "audio",
+                                   "prefix-reuse",   "expert-direct", "no-ngram-table",
+                                   "max-context",    "max-concurrency", "kv-capacity",
+                                   "kv-dtype",       "device",      "host",
+                                   "port"};
     static const std::vector<std::pair<string, Strings>> standard = {
         {"Частые", {}},
         {"Контекст и KV",
@@ -804,7 +810,7 @@ void App::options(const Display* display) {
           "Cache policy"}},
         {"MoE и эксперты", {"Expert placement and execution"}},
         {"Модели и сон", {"Several models and model suspend"}},
-        {"Изображения", {"Vision", "Media limits"}},
+        {"Изображения и звук", {"Vision and audio", "Media limits"}},
         {"Адаптеры", {"Loop adapters", "Reasoning and adapters"}},
         {"Таблицы n-грамм", {"N-gram tables"}},
         {"Журнал и лимиты", {"Request logs and response storage", "Continuations and anchors"}},

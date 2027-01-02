@@ -29,6 +29,8 @@ The endpoint supports:
   URIs, or HTTP(S) URLs on a server started with
   [`--media-urls`](https://iamwavecut.github.io/ninfer-all/docs/media.html#media-urls); image `detail` `auto`, `high` or `low` (see
   [image detail](https://iamwavecut.github.io/ninfer-all/docs/server-drafting.html#image-detail));
+- `input_audio` parts and vLLM's `audio_url` in System, User and tool messages on a server started with
+  `--audio` (see [Sound](https://iamwavecut.github.io/ninfer-all/docs/media.html#sound));
 - nonnegative `max_completion_tokens` and the legacy `max_tokens` spelling; zero performs prompt
   processing without generation; llama.cpp's `-1` ("no limit", the WebUI's default) and omitting
   both apply the [default output limit](https://iamwavecut.github.io/ninfer-all/docs/scheduling.html#default-output-limit); llama.cpp's `n_predict` overrides
@@ -117,8 +119,8 @@ without one that follow it are paired in order. `allowed_tools` entries use the 
 also accepted.
 
 For commonly generated OpenAI-compatible payloads, `repetition_penalty` is accepted only at its
-neutral value `1`, and `mm_processor_kwargs` when empty or containing only null values. String-form
-image/video URLs are also accepted.
+neutral value `1`, and `mm_processor_kwargs` when empty or containing only null values and
+[`use_audio_in_video`](https://iamwavecut.github.io/ninfer-all/docs/media.html#sound). String-form image, video and audio URLs are also accepted.
 
 Malformed protocol values return field-specific HTTP 400 errors. Invalid media sources, bytes, or
 decoded content use `invalid_media`; remote fetch and timeout failures retain their dedicated
@@ -256,7 +258,7 @@ assistant message is an assistant prefill, as on `/v1/messages`: generation cont
 place instead of opening a new assistant turn after it. The prefill must be text only, and a prefill
 whose thinking is not explicitly disabled (top-level or `chat_template_kwargs` `enable_thinking`, or
 `reasoning_effort: "none"`) is refused with `assistant_prefill_not_supported`, unless the server's
-default is thinking off (`--no-thinking`, or Gemma 4).
+default is thinking off (`--no-thinking`, or a template that keeps it off: Gemma 4, MiniCPM-o 5.5).
 
 Prompt-bearing JSON objects retain their received member order through request parsing and prompt
 rendering, including tool schemas and historical tool inputs. Canonical model-origin tool arguments

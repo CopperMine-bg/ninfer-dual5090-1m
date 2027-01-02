@@ -148,6 +148,10 @@ struct DecisionRequest {
     std::uint32_t reasoning_budget = kDefaultDecisionReasoningBudget;
 };
 
+// A decision's media source: an image, video or audio data URL, or an image's HTTP(S) URL, which the
+// server fetches only when started with --media-urls. `param` names it in errors.
+[[nodiscard]] ContentPart decision_media_source(const RequestJson& value, const std::string& param);
+
 // Strict: unknown fields are refused. Images come as data URLs or HTTP(S) URLs, videos as data
 // URLs; the HTTP layer acquires each source once, before it expands the reads, and fetches a URL
 // only on a server started with --media-urls.

@@ -37,6 +37,7 @@ std::vector<VisionTokenRange> vision_ranges(const PreparedPromptData& prompt) {
         key = mix64(key, static_cast<std::uint32_t>(item.grid.height));
         key = mix64(key, static_cast<std::uint32_t>(item.grid.width));
         key = mix64(key, item.patch_count);
+        if (item.row_begin != 0) { key = mix64(key, item.row_begin); }
         for (const double timestamp : item.timestamps) {
             key = mix64(key, std::bit_cast<std::uint64_t>(timestamp));
         }

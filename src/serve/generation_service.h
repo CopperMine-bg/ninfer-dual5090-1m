@@ -83,6 +83,7 @@ struct GenerationOutcome {
     std::vector<ninfer::GeneratedToolCall> tool_calls;
     ninfer::ToolCallParseDiagnostics tool_call_parse;
     int prompt_tokens     = 0;
+    int audio_tokens      = 0; // the prompt's tokens that are sound
     int completion_tokens = 0;
     int reasoning_tokens  = 0;
     ninfer::ThinkingBudgetStats thinking;

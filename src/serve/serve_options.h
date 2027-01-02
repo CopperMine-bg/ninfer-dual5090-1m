@@ -131,6 +131,7 @@ struct ServeOptions {
     // Record a tree-only option first. Image stores also support --prefix-cache-file.
     std::string hybrid_cache_flag;
     bool enable_vision      = false;
+    bool enable_audio       = false;
     VisionResidency vision_residency            = VisionResidency::Auto;
     std::uint32_t vision_max_merged_tokens = 16384;
     std::uint32_t vision_min_merged_tokens = 0;

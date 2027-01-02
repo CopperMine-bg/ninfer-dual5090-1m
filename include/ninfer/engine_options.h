@@ -931,6 +931,9 @@ struct EngineOptions {
     // Zero selects a bounded worker count from the detected host concurrency.
     std::uint32_t media_preprocess_threads = 0;
     bool enable_vision                     = false;
+    // Sound in prompts, and the sound of their videos: loads the model's audio tower.
+    bool enable_audio = false;
+    // Where the towers of pictures and of sound stay.
     VisionResidency vision_residency       = VisionResidency::Auto;
     // Speed-for-quality trades, opt-in and off by default. Measured in
     // docs/maintainer/quality-trade-experiments.md: lm_head_q4 costs +0.69% perplexity for a

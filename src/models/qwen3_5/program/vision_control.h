@@ -14,7 +14,10 @@ struct VisionItemControl {
     VisionGrid grid;
     std::size_t patch_begin     = 0;
     std::size_t patch_count     = 0;
-    std::size_t merged_count    = 0;
+    std::size_t merged_count    = 0; // The prompt positions the item takes
+    // The rows of its encode, of which it takes those from `row_begin` on.
+    std::size_t encoded_count   = 0;
+    std::size_t row_begin       = 0;
     std::int32_t segment_length = 0;
     std::int32_t segment_count  = 0;
     std::vector<std::int32_t> position_ids;
@@ -32,6 +35,7 @@ struct VisionItemControlPlan {
     std::uint32_t token_begin = 0;
     std::uint32_t token_end   = 0;
     std::size_t merged_count  = 0;
+    std::size_t encoded_count = 0;
 };
 
 struct VisionControlPlan {
@@ -44,8 +48,19 @@ struct VisionControlPlan {
     std::vector<VisionItemControlPlan> items;
 };
 
+// The towers that encode the prompt's items, null where it was loaded without one.
 [[nodiscard]] VisionControlPlan plan_vision_control(const PreparedPromptData& prompt,
-                                                    const VisionConfig& config);
+                                                    const VisionConfig* vision,
+                                                    const whisper::Config* audio);
+
+[[nodiscard]] inline VisionControlPlan plan_vision_control(const PreparedPromptData& prompt,
+                                                           const VisionConfig& vision) {
+    return plan_vision_control(prompt, &vision, nullptr);
+}
+
+// The values of one patch of a picture, or of one mel frame, of an item of `modality`.
+[[nodiscard]] std::uint64_t item_features(const Config& config, PromptModality modality);
+
 [[nodiscard]] VisionControl build_vision_control(const PreparedPromptData& prompt,
                                                  const VisionControlPlan& plan,
                                                  std::uint32_t prepared_item_begin);

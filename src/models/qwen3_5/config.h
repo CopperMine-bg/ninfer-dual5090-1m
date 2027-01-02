@@ -4,6 +4,7 @@
 #include "models/dspine/config.h"
 #include "models/load_options.h"
 #include "models/registry.h"
+#include "models/whisper/config.h"
 
 #include <array>
 #include <algorithm>
@@ -273,6 +274,8 @@ struct DraftConfig {
 struct Config {
     TextConfig text;
     std::optional<VisionConfig> vision;
+    // The encoder of sound (the artifact's `audio` component), for prompts with audio.
+    std::optional<whisper::Config> audio;
     bool mtp = false;
     // The MTP head reads the last layer's residual before the final norm (its config's
     // `hidden_input: pre_norm`, a head calibrated on it) instead of the final-normed hidden.

@@ -863,6 +863,15 @@
     "此模型没有视觉组件。",
     "このモデルには画像処理機能がありません。"
   ],
+  "В этой модели нет модуля обработки звука.": [
+    "This model has no audio component.",
+    "Dieses Modell hat kein Audiomodul.",
+    "Este modelo no tiene módulo de audio.",
+    "Ce modèle ne contient pas de module audio.",
+    "Este modelo não tem módulo de áudio.",
+    "此模型没有音频组件。",
+    "このモデルには音声処理機能がありません。"
+  ],
   "Выберите доступный способ черновой генерации.": [
     "Choose a supported drafting method.",
     "Wählen Sie ein unterstütztes Entwurfsverfahren.",
@@ -2798,14 +2807,14 @@
     "重新校准",
     "再測定"
   ],
-  "Изображения": [
-    "Images",
-    "Bilder",
-    "Imágenes",
-    "Images",
-    "Imagens",
-    "图像",
-    "画像"
+  "Изображения и звук": [
+    "Images and sound",
+    "Bilder und Ton",
+    "Imágenes y sonido",
+    "Images et son",
+    "Imagens e som",
+    "图像与声音",
+    "画像と音声"
   ],
   "Контекст и KV": [
     "Context and KV",

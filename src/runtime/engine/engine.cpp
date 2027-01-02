@@ -147,6 +147,9 @@ EngineOptions with_family_embedding(EngineOptions options) {
 // than the window of the default --vision-max-merged. Flash-Next's family with every expert on one
 // device chooses at load, by what the weights leave for the context (construct_qwen4_exp).
 EngineOptions with_family_vision(EngineOptions options) {
+    if (options.enable_audio && own_family_artifact(options.artifact_path)) {
+        throw std::invalid_argument("--audio: this model has no audio tower");
+    }
     if (options.vision_residency != VisionResidency::Auto) { return options; }
     if (options.enable_vision && options.expert_residency == ExpertResidency::Device &&
         options.devices.size() <= 1 && runtime::is_qwen4_exp_artifact(options.artifact_path)) {

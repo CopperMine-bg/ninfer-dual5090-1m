@@ -25,6 +25,7 @@ bool same_spans(const std::vector<TokenSpan>& left, const std::vector<TokenSpan>
 bool same_item(const VisionItem& left, const VisionItem& right) {
     return left.modality == right.modality && same_grid(left.grid, right.grid) &&
            left.patch_begin == right.patch_begin && left.patch_count == right.patch_count &&
+           left.row_begin == right.row_begin &&
            left.content_digest == right.content_digest && left.timestamps == right.timestamps &&
            same_spans(left.token_spans, right.token_spans);
 }
@@ -87,6 +88,7 @@ void mix_vision_item(DigestPair& digest, const VisionItem& item) noexcept {
     mix_digest(digest, static_cast<std::uint32_t>(item.grid.width));
     mix_digest(digest, item.patch_begin);
     mix_digest(digest, item.patch_count);
+    if (item.row_begin != 0) { mix_digest(digest, item.row_begin); }
     for (const std::uint8_t byte : item.content_digest) { mix_digest(digest, byte); }
     mix_digest(digest, item.timestamps.size());
     for (const double timestamp : item.timestamps) {

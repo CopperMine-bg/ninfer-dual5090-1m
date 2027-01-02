@@ -66,6 +66,7 @@ enum class ContentKind {
     Text,
     Image,
     Video,
+    Audio,
 };
 
 struct CacheBoundary {
@@ -92,6 +93,8 @@ struct ContentPart {
     // A detail value outside auto, low and high, read as auto until settle_image_details accepts
     // or refuses it.
     std::string unknown_image_detail;
+    // ninfer::OwnedMedia::use_audio_in_video.
+    bool use_audio_in_video = true;
     std::optional<CacheBoundary> cache_boundary_after;
     // ninfer::MessagePart::continues_previous: the server divided one text into parts.
     bool continues_previous = false;
@@ -330,7 +333,7 @@ struct GenerationRequest {
         std::size_t count = 0;
         for (const ChatTurn& message : messages) {
             for (const ContentPart& part : message.content) {
-                if (part.kind == ContentKind::Image || part.kind == ContentKind::Video) { ++count; }
+                if (part.kind != ContentKind::Text) { ++count; }
             }
         }
         return count;

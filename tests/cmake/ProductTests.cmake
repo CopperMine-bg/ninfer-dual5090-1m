@@ -2,6 +2,10 @@ ninfer_add_test(ninfer_media_decode_test NEEDS_SOURCE_DIR
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_media_decode.cpp"
   LIBRARIES ninfer_media_decode)
 
+ninfer_add_test(ninfer_media_sound_test NEEDS_SOURCE_DIR
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_media_sound.cpp"
+  LIBRARIES ninfer_media_decode)
+
 ninfer_add_test(ninfer_prompt_input_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_prompt_input.cpp"
   LIBRARIES ninfer_product_prompt_input)
@@ -46,6 +50,10 @@ ninfer_add_test(ninfer_slot_files_test
 
 ninfer_add_test(ninfer_openai_schema_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_openai_schema.cpp"
+  LIBRARIES ninfer_serve)
+
+ninfer_add_test(ninfer_audio_transcription_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_audio_transcription.cpp"
   LIBRARIES ninfer_serve)
 
 ninfer_add_test(ninfer_openai_responses_test

@@ -15,7 +15,9 @@
 // chat_template.jinja does.
 //
 // Prompts: a Frontend over the byte vocabulary with the release's marker tokens turns a picture
-// into the release's text and canvas, and a video into one frame a second, a line each.
+// into the release's text and canvas, and a video into one frame a second, a line each. A sound is
+// one run of soft tokens over windows of at most 30 seconds, and a video with sound has each frame
+// followed by the sound up to the next one, with no line breaks.
 
 #include "models/qwen3_5/frontend/canvas_positions.h"
 #include "models/qwen3_5/frontend/chat_template.h"
@@ -23,6 +25,7 @@
 #include "models/qwen3_5/frontend/frontend.h"
 #include "models/qwen3_5/frontend/minicpm_media.h"
 #include "models/qwen3_5/frontend/resources.h"
+#include "models/qwen3_5/frontend/sound_media.h"
 #include "models/qwen3_5/frontend/test_access.h"
 #include "models/qwen3_5/frontend/tokenizer.h"
 #include "models/registry.h"
@@ -34,6 +37,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <numeric>
 #include <set>
 #include <span>
 #include <sstream>
@@ -133,6 +137,19 @@ TokenizerFiles byte_tokenizer_files(bool markers) {
     return files;
 }
 
+// MiniCPM-o 5.5's audio tower.
+ninfer::models::whisper::Config audio_tower() {
+    return {.mel_bins          = 80,
+            .hidden_size       = 1024,
+            .intermediate_size = 4096,
+            .num_layers        = 24,
+            .num_heads         = 16,
+            .num_positions     = 1500,
+            .output_hidden     = 2048,
+            .pool              = 5,
+            .block_frames      = 50};
+}
+
 q::Frontend minicpm_frontend() {
     // The resources are views the Frontend may keep.
     static const TokenizerFiles files = byte_tokenizer_files(true);
@@ -146,9 +163,11 @@ q::Frontend minicpm_frontend() {
         fi::TokenizerResources{files.tokenizer, files.config, files.generation});
     resources.public_token_count    = static_cast<std::uint32_t>(resources.tokenizer->vocab_size());
     resources.vision_patch_features = 640;
+    resources.audio                 = audio_tower();
     q::FrontendOptions options;
-    options.architecture = ninfer::models::Architecture::Qwen3_5Moe;
-    options.max_context  = 1U << 18;
+    options.architecture  = ninfer::models::Architecture::Qwen3_5Moe;
+    options.max_context   = 1U << 18;
+    options.audio_enabled = true;
     return q::make_frontend(resources, options);
 }
 
@@ -403,6 +422,168 @@ void test_video_prompt() {
            "even steps in time");
 }
 
+// A WAV file of 16-bit samples at 16 kHz.
+std::string wav(std::size_t samples) {
+    std::string out   = "RIFF";
+    const auto number = [&](std::uint32_t value, int bytes) {
+        for (int i = 0; i < bytes; ++i) { out.push_back(static_cast<char>(value >> (8 * i))); }
+    };
+    number(static_cast<std::uint32_t>(36 + samples * 2), 4);
+    out += "WAVEfmt ";
+    for (const auto& [value, bytes] : std::initializer_list<std::pair<std::uint32_t, int>>{
+             {16, 4}, {1, 2}, {1, 2}, {16'000, 4}, {32'000, 4}, {2, 2}, {16, 2}}) {
+        number(value, bytes);
+    }
+    out += "data";
+    number(static_cast<std::uint32_t>(samples * 2), 4);
+    for (std::size_t n = 0; n < samples; ++n) {
+        number(static_cast<std::uint16_t>(static_cast<int>(n * 97 % 8'000) - 4'000), 2);
+    }
+    return out;
+}
+
+void test_sound_prompts() {
+    const auto frontend = minicpm_frontend();
+    struct Case {
+        std::size_t samples;
+        std::vector<std::size_t> windows; // mel frames
+        int tokens;
+    };
+    // The release's count: with m = ceil(samples / 160) mel frames, ((m - 1) / 2 + 1) / 5.
+    for (const Case& item : {Case{16'000, {100}, 10}, Case{100, {10}, 1}, Case{17'000, {107}, 10},
+                             Case{499'200, {3'000, 120}, 312}, Case{480'700, {3'000}, 300}}) {
+        const std::string label = std::to_string(item.samples) + " samples";
+        ninfer::PromptInput input;
+        input.messages = {{.role  = ninfer::ChatRole::User,
+                           .parts = {media(ninfer::MediaKind::Audio, wav(item.samples), "audio/wav"),
+                                     {.text = "x"}}}};
+        input.options.enable_thinking = false;
+        const auto counted            = frontend.count_tokens(input);
+        const auto prompt             = frontend.prepare(std::move(input));
+        const auto& data              = q::FrontendTestAccess::inspect(prompt);
+        expect(data.token_ids ==
+                       tokens_of("<|im_start|>user\n<|audio_start|><unk>*" +
+                                 std::to_string(item.tokens) +
+                                 ";<|audio_end|>\nx<|im_end|>\n<|im_start|>assistant\n<think>\n\n"
+                                 "</think>\n\n<|tts_bos|>") &&
+                   counted == data.token_ids.size(),
+               label + ": the prompt");
+        std::vector<std::size_t> windows;
+        int tokens = 0;
+        for (std::size_t i = 0; i < data.vision_items.size(); ++i) {
+            const auto& vision = data.vision_items[i];
+            expect(vision.modality == q::PromptModality::Audio && vision.token_spans.size() == 1,
+                   label + ": a window an item");
+            windows.push_back(data.media_payloads[i]->span().size() / 80);
+            tokens += static_cast<int>(vision.token_spans.at(0).count);
+        }
+        expect(windows == item.windows && tokens == item.tokens, label + ": its windows");
+        // Sound takes ordinary text positions, the same on every axis.
+        const std::size_t count = data.token_ids.size();
+        for (std::size_t i = 0; i < count; ++i) {
+            expect(data.positions[i] == static_cast<std::int32_t>(i) &&
+                       data.positions[count + i] == data.positions[i] &&
+                       data.positions[2 * count + i] == data.positions[i],
+                   label + ": its positions");
+        }
+    }
+}
+
+// An answer to sound begins as a spoken one unless the request or its thinking says otherwise.
+void test_spoken_answer_prompt() {
+    const auto frontend = minicpm_frontend();
+    const auto last     = [&](const char* kwargs, bool thinking) {
+        ninfer::PromptInput input;
+        input.messages = {{.role  = ninfer::ChatRole::User,
+                           .parts = {media(ninfer::MediaKind::Audio, wav(1'600), "audio/wav")}},
+                          {.role = ninfer::ChatRole::Assistant, .parts = {{.text = "a"}}},
+                          {.role = ninfer::ChatRole::User, .parts = {{.text = "b"}}}};
+        input.options.chat_template_kwargs_json = kwargs;
+        input.options.enable_thinking           = thinking;
+        const auto prompt                       = frontend.prepare(std::move(input));
+        return q::FrontendTestAccess::inspect(prompt).token_ids.back();
+    };
+    const auto spoken = tokens_of("<|tts_bos|>").front();
+    expect(last("", false) == spoken, "an earlier message's sound opens a spoken answer");
+    expect(last("{\"use_tts_template\":false}", false) != spoken, "a written answer to sound");
+    expect(last("", true) != spoken, "a thinking answer to sound");
+    expect(!frontend.sampling_defaults().thinks_by_default, "the template answers at once");
+}
+
+void test_video_sound() {
+    // A run behind each picture holds the sound up to the next one's; the windows do not see them.
+    const ninfer::models::whisper::Config tower = audio_tower();
+    const auto layout = [&](std::size_t samples, const std::vector<double>& times) {
+        const fi::SoundLayout out = fi::sound_layout(samples, times, tower);
+        return std::pair(out.runs, out.windows);
+    };
+    using Counts = std::vector<std::uint32_t>;
+    expect(layout(40'000, {0.5, 1.5, 2.5}) == std::pair(Counts{10, 10, 5}, Counts{250}),
+           "each picture's sound ends where the next begins");
+    expect(layout(20'000, {0.0, 1.0, 2.0}) == std::pair(Counts{10, 10, 1}, Counts{210}),
+           "a picture after the track's end is silent");
+    std::vector<double> seconds(35);
+    std::iota(seconds.begin(), seconds.end(), 0.0);
+    expect(layout(35 * 16'000, seconds) == std::pair(Counts(35, 10), Counts{3'000, 500}),
+           "a track of several windows");
+    expect(layout(70 * 16'000, {0.0, 25.0, 50.0}) ==
+               std::pair(Counts{250, 250, 200}, Counts{3'000, 3'000, 1'000}),
+           "a picture's sound in two windows");
+
+    const auto frontend    = minicpm_frontend();
+    const std::string clip = read_file("tests/fixtures/media/h264-aac.mp4"); // A second of both
+    for (const bool sounding : {true, false}) {
+        ninfer::PromptInput input;
+        input.messages = {{.role  = ninfer::ChatRole::User,
+                           .parts = {media(ninfer::MediaKind::Video, clip, "video/mp4"),
+                                     {.text = "x"}}}};
+        input.messages[0].parts[0].media.use_audio_in_video = sounding;
+        input.options.enable_thinking                       = false;
+        const auto counted = frontend.count_tokens(input);
+        const auto prompt  = frontend.prepare(std::move(input));
+        const auto& data   = q::FrontendTestAccess::inspect(prompt);
+        const auto& grid   = data.vision_items.at(0).grid;
+        std::string text   = "<|im_start|>user\n<image><unk>*" +
+                           std::to_string(grid.height * grid.width / 16) + ";</image>";
+        text += sounding ? "<|audio_start|><unk>*10;<|audio_end|>x" : "\nx";
+        text += "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
+        text += sounding ? "<|tts_bos|>" : "";
+        expect(data.token_ids == tokens_of(text) && counted == data.token_ids.size(),
+               sounding ? "a clip's prompt with its sound" : "a clip's prompt without its sound");
+        expect(data.vision_items.size() == (sounding ? 2U : 1U) &&
+                   data.vision_items.back().modality ==
+                       (sounding ? q::PromptModality::Audio : q::PromptModality::Video),
+               "a clip's items");
+    }
+
+    // The sound behind three pictures is one window: each part takes the next of its rows.
+    ninfer::PromptInput input;
+    input.messages = {{.role  = ninfer::ChatRole::User,
+                       .parts = {media(ninfer::MediaKind::Video,
+                                       read_file("tests/fixtures/media/seconds.mp4"),
+                                       "video/mp4")}}};
+    const auto prompt = frontend.prepare(std::move(input));
+    const auto& data  = q::FrontendTestAccess::inspect(prompt);
+    std::vector<std::vector<std::size_t>> parts;
+    std::set<const std::uint16_t*> mels;
+    for (std::size_t i = 0; i < data.vision_items.size(); ++i) {
+        const auto& item = data.vision_items[i];
+        if (item.modality != q::PromptModality::Audio) { continue; }
+        parts.push_back({item.row_begin, item.token_spans.at(0).count,
+                         static_cast<std::size_t>(item.grid.width)});
+        mels.insert(data.media_payloads[i]->span().data());
+    }
+    expect(data.vision_items.size() == 6 && mels.size() == 1 &&
+               parts == std::vector<std::vector<std::size_t>>{{0, 10, 250}, {10, 10, 250}, {20, 5, 250}},
+           "the parts of a shared window");
+    const auto tower_patches = [](const q::VisionItem& item) { return item.patch_count; };
+    expect(tower_patches(data.vision_items[1]) == 250 &&
+               data.vision_items[3].patch_begin == data.vision_items[1].patch_begin &&
+               data.prepare.raw_patches ==
+                   3 * tower_patches(data.vision_items[0]) + tower_patches(data.vision_items[1]),
+           "a shared window's frames count once");
+}
+
 } // namespace
 
 int main() {
@@ -413,6 +594,9 @@ int main() {
         test_chat_template();
         test_image_prompt();
         test_video_prompt();
+        test_sound_prompts();
+        test_spoken_answer_prompt();
+        test_video_sound();
     } catch (const std::exception& error) {
         std::cerr << "FAIL " << error.what() << '\n';
         return 1;

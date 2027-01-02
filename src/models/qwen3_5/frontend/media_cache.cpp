@@ -526,8 +526,7 @@ MediaCacheKey embedding_media_key(const runtime::VisionEmbeddingKey& key) {
     }
     return MediaCacheKey{
         .digest   = sha256(bytes),
-        .modality = key.modality == runtime::VisionEmbeddingModality::Image ? Modality::Image
-                                                                            : Modality::Video,
+        .modality = static_cast<Modality>(key.modality),
         .stage    = MediaCacheStage::VisionEmbedding,
     };
 }

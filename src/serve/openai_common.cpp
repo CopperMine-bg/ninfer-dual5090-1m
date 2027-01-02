@@ -279,7 +279,8 @@ namespace {
 //
 // Modalities are reported twice: llama.cpp's `modalities.vision` flag, and the OpenRouter
 // `architecture` object that llama.cpp's router-mode /models also emits, so clients that gate image
-// attachments on either see image and video input only when the server was started with --vision.
+// attachments on either see image and video input only when the server was started with --vision,
+// and sound with --audio.
 // llama.cpp's `meta` carries facts about the registered artifact behind the alias: n_ctx is the
 // per-request context ceiling, n_ctx_train the model's native context, ftype the registered
 // weights profile.
@@ -315,6 +316,7 @@ Json model_json(const ModelDescription& model, std::int64_t created) {
         input.push_back("image");
         input.push_back("video");
     }
+    if (model.audio) { input.push_back("audio"); }
     const ninfer::ModelMetadata& metadata = model.metadata;
     return Json{{"id", model.id},
                 {"object", "model"},
@@ -323,7 +325,7 @@ Json model_json(const ModelDescription& model, std::int64_t created) {
                 {"max_model_len", model.max_model_len},
                 {"context_window", model.max_model_len},
                 {"context_length", model.max_model_len},
-                {"modalities", Json{{"vision", model.vision}}},
+                {"modalities", Json{{"vision", model.vision}, {"audio", model.audio}}},
                 {"architecture", Json{{"input_modalities", std::move(input)},
                                       {"output_modalities", Json::array({"text"})}}},
                 {"status", model_status_json(model)},
@@ -369,6 +371,9 @@ Json make_api_index(const std::string& model_id) {
               endpoint("GET", "/v1/models/{id}", "lookup of the configured alias"),
               endpoint("POST", "/v1/chat/completions", "OpenAI-style chat generation"),
               endpoint("POST", "/v1/completions", "OpenAI legacy raw-prompt completion"),
+              endpoint("POST", "/v1/audio/transcriptions", "the words of a sound file (--audio)"),
+              endpoint("POST", "/v1/audio/translations",
+                       "the words of a sound file in English (--audio)"),
               endpoint("POST", "/completion", "llama.cpp raw-prompt completion"),
               endpoint("POST", "/tokenize", "llama.cpp tokenization with the model's tokenizer"),
               endpoint("POST", "/detokenize", "llama.cpp token ids back to text"),

@@ -20,10 +20,12 @@ struct PromptLayout {
     bool starts_in_reasoning = false;
 };
 
-// What MiniCPM-o 5.5's template writes for a picture or a video, in parentheses or without them.
+// What MiniCPM-o 5.5's template writes for a picture, a video or a sound, in parentheses or without
+// them.
 [[nodiscard]] constexpr std::string_view minicpm_placeholder(Modality modality) noexcept {
-    return modality == Modality::Image ? std::string_view("<image>./</image>")
-                                       : std::string_view("<video>./</video>");
+    return modality == Modality::Image   ? std::string_view("<image>./</image>")
+           : modality == Modality::Audio ? std::string_view("<audio>./</audio>")
+                                         : std::string_view("<video>./</video>");
 }
 
 // `reasoning` is how the template writes an assistant turn's reasoning block, which places a Qwen

@@ -297,6 +297,9 @@ namespace ninfer::models::qwen3_5::detail {
 
 
 // Largest merged-token count one media item of this tower may occupy under these startup options.
+// The prompt positions of the largest item of any loaded tower.
+[[nodiscard]] std::uint32_t media_item_token_bound(const Config& config, std::uint32_t capacity,
+                                                   const models::LoadOptions& features);
 [[nodiscard]] std::uint32_t vision_item_token_bound(const VisionConfig& tower,
                                                     std::uint32_t capacity,
                                                     const models::LoadOptions& features);

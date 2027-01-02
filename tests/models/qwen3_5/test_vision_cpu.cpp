@@ -485,7 +485,7 @@ void test_encoder_matches_reference(int head_dim, int heads) {
     payload->patch_elements = patches.size();
     std::copy(patches.begin(), patches.end(), payload->patches.get());
     {
-        exec::CpuVisionSession session(shared);
+        exec::CpuVisionSession session(shared, nullptr);
         session.submit_item(payload, ct);
         check(session.pending(), "a submitted item is not pending");
         const auto bytes = session.complete_item();
@@ -496,7 +496,7 @@ void test_encoder_matches_reference(int head_dim, int heads) {
     }
     {
         // Destroying a session with an item in flight cancels and joins it.
-        exec::CpuVisionSession session(shared);
+        exec::CpuVisionSession session(shared, nullptr);
         session.submit_item(payload, ct);
     }
     VisionItemControl mismatched = ct;

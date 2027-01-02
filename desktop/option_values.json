@@ -589,6 +589,16 @@
       "预算用尽时模型会收到一条消息。推理重复时，保护机制可结束推理或整个回答。",
       "予算を使い切るとモデルにメッセージが届きます。思考が反復した場合は保護機能が思考だけ、または回答全体を終了できます。"
     ],
+    "audio": [
+      "Убедитесь, что в модели есть модуль обработки звука. Его веса размещаются там же, где и модуль зрения: в видеопамяти, в ОЗУ или на CPU.",
+      "Check that the model includes an audio module. Its weights live where the vision module's do: in VRAM, in RAM or on the CPU.",
+      "Prüfen Sie, ob das Modell Ton unterstützt. Seine Gewichte liegen dort, wo auch das Bildmodul liegt: im VRAM, im RAM oder auf der CPU.",
+      "Comprueba que el modelo incluya audio. Sus pesos se alojan donde los del módulo de visión: en VRAM, en RAM o en la CPU.",
+      "Vérifiez que le modèle traite le son. Ses poids sont placés comme ceux du module visuel : en VRAM, en RAM ou sur le CPU.",
+      "Confira se o modelo inclui áudio. Os pesos ficam onde ficam os do módulo de visão: na VRAM, na RAM ou na CPU.",
+      "先确认模型含音频模块。其权重与视觉模块放在同一位置：显存、内存或 CPU。",
+      "音声対応モデルか確認します。重みは視覚モジュールと同じ場所（VRAM、RAM、CPU）に置かれます。"
+    ],
     "vision vision-residency vision-cpu vision-offload": [
       "Убедитесь, что в модели есть модуль обработки изображений. При нехватке видеопамяти различайте хранение весов в ОЗУ и выполнение вычислений на CPU. Доступные режимы зависят от модели.",
       "Check that the model includes vision. When VRAM is tight, distinguish storing weights in RAM from computing on the CPU. Modes depend on the model.",
@@ -1763,6 +1773,7 @@
     "usage-chunk-choice": ["Добавлять пустой вариант в блок usage для клиентов, которым нужен непустой список choices.", "Include an empty choice in streaming usage for clients that require a nonempty choices list.", "Leeren Eintrag im usage-Block für Clients ergänzen, die eine nicht leere choices-Liste benötigen.", "Añade una opción vacía en usage para clientes que exigen una lista choices no vacía.", "Ajoute une entrée vide dans usage pour les clients qui exigent un tableau choices non vide.", "Adiciona uma opção vazia em usage para clientes que exigem choices não vazio.", "为要求 choices 非空的客户端在流式 usage 中添加空选项。", "choices が空だと処理できないクライアント向けに配信時の usage に空の選択肢を追加します。"],
     "value-aware-demote": ["При прочих равных оставлять диалоги, которые дороже пересчитать.", "When plans tie, keep conversations that cost more to rebuild.", "Bei Gleichstand die aufwendiger neu zu berechnenden Dialoge behalten.", "En caso de empate, conserva diálogos más costosos de reconstruir.", "À égalité, garde les conversations les plus coûteuses à recalculer.", "Em caso de empate, mantém as conversas de maior custo de recomputação.", "其他条件相同时保留重算成本更高的对话。", "条件が同じなら再計算の負荷が高い会話を残します。"],
     "vision": "Принимать изображения вместе с текстом.",
+    "audio": ["Принимать звук: аудио в запросах, звуковые дорожки видео и расшифровку записей.", "Accept sound: audio in requests, the soundtracks of videos and transcription.", "Ton annehmen: Audio in Anfragen, Tonspuren von Videos und Transkription.", "Aceptar sonido: audio en las solicitudes, pistas de vídeo y transcripción.", "Accepter le son : audio des requêtes, bandes-son des vidéos et transcription.", "Aceitar som: áudio nas solicitações, trilhas de vídeos e transcrição.", "接受声音：请求中的音频、视频音轨和转写。", "音声を受け付けます。リクエスト内の音声、動画の音声、文字起こしに使います。"],
     "vision-adaptive-video": ["Qwen4 и Flash-Next подбирают разрешение видео с учётом контекста и свободной памяти для медиа.", "Qwen4 and Flash-Next fit video resolution to context and media limits.", "Qwen4 und Flash-Next passen die Videoauflösung an Kontext und Medienlimits an.", "Qwen4 y Flash-Next ajustan la resolución al contexto y límites de medios.", "Qwen4 et Flash-Next adaptent la résolution vidéo au contexte et aux limites des médias.", "Qwen4 e Flash-Next ajustam a resolução ao contexto e aos limites de mídia.", "Qwen4 和 Flash-Next 根据上下文和媒体限制调整视频分辨率。", "Qwen4 と Flash-Next が文脈とメディアの制限に合わせて動画の解像度を調整します。"],
     "vision-cpu": ["Включает Vision и переносит обработку изображений на процессор.", "Enable Vision and process images on the CPU.", "Vision aktivieren und Bilder auf der CPU verarbeiten.", "Activa Vision y procesa imágenes en la CPU.", "Active Vision et traite les images sur le CPU.", "Ativa Vision e processa imagens na CPU.", "启用视觉并在 CPU 上处理图像。", "Vision を有効にして CPU で画像を処理します。"],
     "vision-embedding-cache": ["Повторно использовать результат Vision для одинаковых изображений и видео.", "Reuse Vision output for repeated images and videos.", "Vision-Ergebnisse für gleiche Bilder und Videos wiederverwenden.", "Reutiliza resultados de Vision para imágenes y vídeos repetidos.", "Réutilise les résultats de Vision pour des images et vidéos identiques.", "Reutiliza resultados do Vision para imagens e vídeos repetidos.", "相同图片和视频复用视觉处理结果。", "同じ画像や動画に Vision の処理結果を再利用します。"],

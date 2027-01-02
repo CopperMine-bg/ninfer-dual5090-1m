@@ -254,6 +254,57 @@ int run_case(int dim, const std::vector<int>& cu_seqlens, std::uint32_t seed,
     return failures;
 }
 
+// Queries [first_query, first_query + queries) of a sequence of `keys` rows in blocks of `block`,
+// Q, K and V interleaved as a fused projection writes them.
+int run_block_causal_case(int keys, int block, int first_query, int queries, std::uint32_t seed,
+                          int heads = kHeads) {
+    constexpr int dim       = 64;
+    const std::size_t plane = static_cast<std::size_t>(heads) * dim;
+    std::vector<float> qkv(static_cast<std::size_t>(keys) * plane * 3);
+    fill_uniform(qkv, seed, -1.0F, 1.0F);
+    round_to_bf16(qkv);
+    const auto value = [&](int part, int d, int head, int token) {
+        return static_cast<double>(qkv[static_cast<std::size_t>(token) * plane * 3 +
+                                       static_cast<std::size_t>(part) * plane +
+                                       static_cast<std::size_t>(head) * dim +
+                                       static_cast<std::size_t>(d)]);
+    };
+    const std::size_t count = static_cast<std::size_t>(queries) * plane;
+    std::vector<double> reference(count);
+    naive_dense_softmax_attention(
+        geometry_of(dim, heads), queries, keys, 0.125,
+        [&](int d, int head, int token) { return value(0, d, head, first_query + token); },
+        [&](int d, int head, int token) { return value(1, d, head, token); },
+        [&](int d, int head, int token) { return value(2, d, head, token); },
+        [&](int query, int key) { return key / block <= (first_query + query) / block; },
+        [&](int d, int head, int token, double result) {
+            reference[index_of(dim, heads, token, head, d)] = result;
+        });
+
+    DeviceBuffer storage = to_device(bf16_bits(qkv));
+    const auto part      = [&](int index, int first, int tokens) {
+        Tensor tensor(static_cast<std::uint8_t*>(storage.p) +
+                          (static_cast<std::size_t>(first) * 3 + static_cast<std::size_t>(index)) *
+                              plane * sizeof(std::uint16_t),
+                      DType::BF16, {dim, heads, tokens});
+        tensor.nb[2] = static_cast<std::int64_t>(plane * 3 * sizeof(std::uint16_t));
+        return tensor;
+    };
+    GuardedDeviceBuffer d_out(count * sizeof(std::uint16_t));
+    d_out.fill(0x7f);
+    Tensor out(d_out.data(), DType::BF16, {dim, heads, queries});
+    ops::block_causal_softmax_attention(part(0, first_query, queries), part(1, 0, keys),
+                                        part(2, 0, keys), geometry_of(dim, heads), 0.125F, block,
+                                        first_query, out, nullptr);
+    cuda_synchronize();
+    const std::string label = "block_causal_softmax_attention H=" + std::to_string(heads) +
+                              " K=" + std::to_string(keys) + " block=" + std::to_string(block) +
+                              " Q=" + std::to_string(queries) + "@" + std::to_string(first_query);
+    return verify_reduction(label.c_str(), from_device_bf16(d_out.data(), count), reference,
+                            kPackedAttentionBf16Criterion) +
+           d_out.verify_guards((label + " output guards").c_str());
+}
+
 } // namespace
 
 int run_softmax_attention_plain_and_packed_tests() {
@@ -324,6 +375,14 @@ int run_softmax_attention_plain_and_packed_tests() {
             ++failures;
         } catch (const std::invalid_argument&) {}
     }
+    // Whisper's encoder in blocks of one second: thirty seconds, a sound that ends inside a block, one
+    // shorter than a block, the rows of a streamed second alone, and a block of everything.
+    failures += run_block_causal_case(1500, 50, 0, 1500, 5504u);
+    failures += run_block_causal_case(503, 50, 0, 503, 5505u);
+    failures += run_block_causal_case(5, 50, 0, 5, 5506u);
+    failures += run_block_causal_case(550, 50, 500, 50, 5507u);
+    failures += run_block_causal_case(300, 300, 37, 131, 5508u, 12);
+    failures += run_block_causal_case(200, 1, 0, 200, 5509u);
     // Muse Glimmer's tower: a 54 x 36 grid of patches in window order, its 32 x 32 window, the
     // 22 x 32, 32 x 4 and 22 x 4 remainders as segments, then the whole grid in one; Q, K and V
     // interleaved.

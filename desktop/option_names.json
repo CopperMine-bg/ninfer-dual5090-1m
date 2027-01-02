@@ -4,6 +4,7 @@
   "admin-token": "Токен администратора",
   "api-key": "Ключ API",
   "assistant-prefill": ["Продолжить ответ ассистента", "Continue assistant response", "Assistentenantwort fortsetzen", "Continuar respuesta del asistente", "Poursuivre la réponse de l’assistant", "Continuar resposta do assistente", "续写助手回复", "アシスタントの応答を続ける"],
+  "audio": ["Обработка звука", "Audio input", "Tonverarbeitung", "Entrada de audio", "Entrée audio", "Entrada de áudio", "音频输入", "音声入力"],
   "auto-prefix-grid": ["Сетка общих префиксов", "Shared prefix grid", "Raster für gemeinsame Präfixe", "Cuadrícula de prefijos comunes", "Grille de préfixes partagés", "Grade de prefixos comuns", "共享前缀网格", "共通接頭辞の検索間隔"],
   "auto-resume": ["Пробуждение по запросу", "Wake on request", "Bei Anfrage aufwecken", "Reactivar bajo demanda", "Réveiller à la demande", "Retomar sob demanda", "收到请求时唤醒", "要求時に再開"],
   "auto-save-evicted": ["Сохранять вытесненные сеансы", "Save evicted sessions", "Verdrängte Sitzungen speichern", "Guardar sesiones expulsadas", "Sauver les sessions évincées", "Salvar sessões removidas", "保存被逐出的会话", "退避したセッションを保存"],

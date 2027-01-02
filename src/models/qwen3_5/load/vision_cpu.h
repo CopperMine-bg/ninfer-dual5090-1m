@@ -1,13 +1,14 @@
 #pragma once
 
-// Host FP32 Vision weights for `--vision-residency cpu`: the tower's parameters are read from the
-// artifact and decoded once at load, never placed on the device. The encoder that consumes them
-// lives in execution/vision_cpu.h.
+// Host FP32 tower weights for `--vision-residency cpu`: the parameters of the Vision and audio
+// towers are read from the artifact and decoded once at load, never placed on the device. The
+// encoders that consume them are execution/vision_cpu.h and models/whisper/encoder_cpu.h.
 
 #include "artifact/binder.h"
 #include "core/weight.h"
 #include "core/weight_view.h"
 #include "models/qwen3_5/config.h"
+#include "models/whisper/encoder_cpu.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -85,6 +86,9 @@ namespace loading {
 // projection its plain input.
 [[nodiscard]] std::shared_ptr<const CpuVisionWeights>
 load_cpu_vision(artifact::Binder& binder, const VisionConfig& config, const TextConfig& target);
+// The audio tower likewise.
+[[nodiscard]] std::shared_ptr<const whisper::CpuWeights>
+load_cpu_audio(artifact::Binder& binder, const whisper::Config& config);
 
 } // namespace loading
 } // namespace ninfer::models::qwen3_5

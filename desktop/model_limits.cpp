@@ -300,6 +300,7 @@ bool ModelInfo::accepts(const string& key, const string& value) const {
     }
     if (key == "lookup-draft-tokens" && qwen35()) return value == "0";
     if (key == "vision") return value != "on" || (family != Flint && components.contains("vision"));
+    if (key == "audio") return value != "on" || components.contains("audio");
     if (key == "vision-residency") return value != "cpu" || qwen35() || family == Gemma;
     if (key == "expert-residency" && (family == Qwen4 || family == Qwen)) return value == "device";
     if (key == "kv-dtype") {
@@ -409,8 +410,10 @@ std::vector<ModelIssue> ModelInfo::issues(const Profile& profile) const {
         out.push_back({vision.enabledBy, "DMTP и Vision несовместимы"});
     else if (!vision.cpuBy.empty() && !accepts("vision-residency", "cpu"))
         out.push_back({vision.cpuBy, "Параметр несовместим с моделью."});
+    if (!accepts("audio", get(args, "audio")))
+        out.push_back({"audio", "В этой модели нет модуля обработки звука."});
     for (auto& [key, value] : args) {
-        if (key == "vision" || key == "vision-residency") continue;
+        if (key == "vision" || key == "vision-residency" || key == "audio") continue;
         if (qwen35() && (components.contains("loop") || args.contains("loop-adapter")) &&
             (key == "lora" || key == "lora-scaled" || key == "control-vector" ||
              key == "control-vector-scaled" || key == "graft")) {

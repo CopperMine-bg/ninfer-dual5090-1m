@@ -705,13 +705,19 @@ Fuse attention and MLP input normalization with FP8 A8 quantization on eligible 
 
 Fuse the GDN output norm with FP8 A8 quantization on eligible projections.
 
-### Vision
+### Vision and audio
 
 #### `--vision`
 
 **Default** off
 
 Enable image/video input and load Vision GPU allocations.
+
+#### `--audio`
+
+**Default** off
+
+Accept sound: load the model's audio tower, which `--vision-residency` places as it does the Vision tower. Audio parts of the messages and the [sound of their videos](https://iamwavecut.github.io/ninfer-all/docs/media.html#sound) need it. Refused by a model without an audio tower.
 
 #### `--vision-residency`
 

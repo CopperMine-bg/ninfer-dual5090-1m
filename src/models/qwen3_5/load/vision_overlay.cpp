@@ -38,7 +38,7 @@ PinnedRange group_range(std::span<const WeightId> group, std::span<const BoundWe
             const auto* data = part.parent->data;
             if (data < base || data + part.parent->geometry.bytes > base + block.size()) {
                 throw std::logic_error(bound[id.index].name +
-                                       ": Vision overlay weight is outside the pinned block");
+                                       ": a tower's overlay weight is outside the pinned block");
             }
             const auto offset = static_cast<std::size_t>(data - base);
             begin             = std::min(begin, offset);
@@ -47,7 +47,7 @@ PinnedRange group_range(std::span<const WeightId> group, std::span<const BoundWe
         }
     }
     if (members.empty() || end <= begin) {
-        throw std::logic_error("Vision overlay group has no pinned weights");
+        throw std::logic_error("a tower's overlay group has no pinned weights");
     }
     for (const BoundWeight& weight : bound) {
         for (const WeightRegion& part : weight.view.parts) {
@@ -58,11 +58,28 @@ PinnedRange group_range(std::span<const WeightId> group, std::span<const BoundWe
             }
             const auto offset = static_cast<std::size_t>(data - base);
             if (offset < end && offset + part.parent->geometry.bytes > begin) {
-                throw std::logic_error("Vision overlay group interleaves with " + weight.name);
+                throw std::logic_error("a tower's overlay group interleaves with " + weight.name);
             }
         }
     }
     return {begin, end - begin};
+}
+
+void add_block(VisionOverlayLayout& out, const VisionBlockWeights& layer,
+               std::span<const BoundWeight> bound, std::span<const std::byte> pinned_block) {
+    const std::array group{layer.norm1.weight, layer.norm1.bias, layer.norm2.weight,
+                           layer.norm2.bias,   layer.query,      layer.key,
+                           layer.value,        layer.query_bias, layer.key_bias,
+                           layer.value_bias,   layer.output,     layer.output_bias,
+                           layer.fc1,          layer.fc1_bias,   layer.fc2,
+                           layer.fc2_bias};
+    out.layers.push_back(group_range(group, bound, pinned_block));
+    out.slot_bytes = std::max(out.slot_bytes, out.layers.back().bytes);
+}
+
+void finish_layout(VisionOverlayLayout& out) {
+    out.staging_bytes = staging_align(out.prelude.bytes) + staging_align(out.merger.bytes) +
+                        2 * staging_align(out.slot_bytes);
 }
 
 } // namespace
@@ -99,16 +116,7 @@ VisionOverlayLayout vision_overlay_layout(const VisionWeights& weights,
                              weights.position_embedding};
     out.prelude = group_range(prelude, bound, pinned_block);
     out.layers.reserve(weights.layers.size() + 1);
-    const auto add = [&](const VisionBlockWeights& layer) {
-        const std::array group{layer.norm1.weight, layer.norm1.bias,  layer.norm2.weight,
-                               layer.norm2.bias,   layer.query,       layer.key,
-                               layer.value,        layer.query_bias,  layer.key_bias,
-                               layer.value_bias,   layer.output,      layer.output_bias,
-                               layer.fc1,          layer.fc1_bias,    layer.fc2,
-                               layer.fc2_bias};
-        out.layers.push_back(group_range(group, bound, pinned_block));
-        out.slot_bytes = std::max(out.slot_bytes, out.layers.back().bytes);
-    };
+    const auto add = [&](const VisionBlockWeights& layer) { add_block(out, layer, bound, pinned_block); };
     for (std::size_t index = 0; index < weights.layers.size(); ++index) {
         add(weights.layers[index]);
         if (weights.window_merger && index == weights.window_merger->after_layer) {
@@ -121,9 +129,27 @@ VisionOverlayLayout vision_overlay_layout(const VisionWeights& weights,
     if (weights.post_norm) {
         merger.insert(merger.end(), {weights.post_norm->weight, weights.post_norm->bias});
     }
-    out.merger        = group_range(merger, bound, pinned_block);
-    out.staging_bytes = staging_align(out.prelude.bytes) + staging_align(out.merger.bytes) +
-                        2 * staging_align(out.slot_bytes);
+    out.merger = group_range(merger, bound, pinned_block);
+    finish_layout(out);
+    return out;
+}
+
+VisionOverlayLayout audio_overlay_layout(const AudioWeights& weights,
+                                         std::span<const BoundWeight> bound,
+                                         std::span<const std::byte> pinned_block) {
+    VisionOverlayLayout out;
+    const std::array prelude{weights.conv1, weights.conv1_bias, weights.conv2, weights.conv2_bias,
+                             weights.positions};
+    out.prelude = group_range(prelude, bound, pinned_block);
+    out.layers.reserve(weights.layers.size());
+    for (const VisionBlockWeights& layer : weights.layers) {
+        add_block(out, layer, bound, pinned_block);
+    }
+    const std::array projector{weights.final_norm.weight, weights.final_norm.bias,
+                               weights.projector1,        weights.projector1_bias,
+                               weights.projector2,        weights.projector2_bias};
+    out.merger = group_range(projector, bound, pinned_block);
+    finish_layout(out);
     return out;
 }
 

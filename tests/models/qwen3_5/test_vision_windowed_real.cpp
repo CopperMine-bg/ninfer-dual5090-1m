@@ -23,6 +23,7 @@
 #include "models/qwen3_5/frontend/prepared_prompt.h"
 #include "models/qwen3_5/load.h"
 #include "models/qwen3_5/program/vision_control.h"
+#include "tower_reference.h"
 
 #include <cuda_bf16.h>
 #include <nlohmann/json.hpp>
@@ -30,13 +31,11 @@
 #include <algorithm>
 #include <bit>
 #include <chrono>
-#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
-#include <iterator>
 #include <string>
 #include <vector>
 
@@ -54,43 +53,13 @@ void expect(bool ok, const std::string& what) {
     }
 }
 
-std::vector<std::uint8_t> read_bytes(const std::filesystem::path& path) {
-    std::ifstream in(path, std::ios::binary);
-    if (!in) { throw std::runtime_error("cannot read " + path.string()); }
-    return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
-}
-
-void compare(const std::string& tower, const std::vector<float>& got,
-             const std::vector<double>& want, std::size_t width, double cosine, double rms) {
-    expect(got.size() == want.size(), "the reference holds the image's cells");
-    if (got.size() != want.size()) { return; }
-    double error = 0.0, norm = 0.0, worst = 1.0;
-    for (std::size_t row = 0; row < got.size() / width; ++row) {
-        double dot = 0.0, a = 0.0, b = 0.0;
-        for (std::size_t c = 0; c < width; ++c) {
-            const double x = got[row * width + c], y = want[row * width + c];
-            dot += x * y;
-            a += x * x;
-            b += y * y;
-            error += (x - y) * (x - y);
-        }
-        norm += b;
-        worst = std::min(worst, dot / std::sqrt(a * b));
-    }
-    const double relative = std::sqrt(error / norm);
-    std::cout << tower << ": worst row cosine " << worst << ", relative RMS error " << relative
-              << '\n';
-    expect(worst >= cosine, tower + ": a row's cosine is below " + std::to_string(cosine));
-    expect(relative <= rms, tower + ": relative RMS error above " + std::to_string(rms));
-}
-
 qwen::PreparedPromptData picture(const qwen::FrontendResources& resources, const char* path) {
     const auto frontend =
         qwen::make_frontend(resources, {.vision_enabled = true, .max_context = 8192});
     MessagePart image;
     image.kind        = MessagePartKind::Media;
     image.media.kind  = MediaKind::Image;
-    image.media.bytes = read_bytes(path);
+    image.media.bytes = test::read_bytes(path);
     ChatMessage user;
     user.role = ChatRole::User;
     user.parts.push_back(std::move(image));
@@ -167,8 +136,7 @@ int run(const char* artifact, const char* image, const std::filesystem::path& di
             for (const auto value : first) { rows.push_back(__bfloat162float(value)); }
         }
     }
-    std::ofstream(dir / "rows.bin", std::ios::binary)
-        .write(reinterpret_cast<const char*>(rows.data()), std::streamsize(rows.size() * 4));
+    test::write_values(dir / "rows.bin", rows);
 
     // One model at a time, for the cards that hold no two.
     model.reset();
@@ -186,11 +154,9 @@ int run(const char* artifact, const char* image, const std::filesystem::path& di
                   << "; run tools/reference/minicpm_o_vision.py and save reference.bin\n";
         return failures;
     }
-    const auto bytes = read_bytes(dir / "reference.bin");
-    std::vector<double> reference(bytes.size() / sizeof(double));
-    std::memcpy(reference.data(), bytes.data(), reference.size() * sizeof(double));
-    compare("device", rows, reference, width, 0.9, 0.05);
-    compare("CPU", cpu_rows, reference, width, 0.998, 0.01);
+    const auto reference = test::read_doubles(dir / "reference.bin");
+    failures += !test::rows_match("device", rows, reference, width, 0.9, 0.05);
+    failures += !test::rows_match("CPU", cpu_rows, reference, width, 0.998, 0.01);
     return failures;
 }
 

@@ -211,6 +211,18 @@ ReasoningLayout probe_reasoning_layout(const text::JinjaTemplate& compiled,
                                                           : ReasoningLayout::Spaced;
 }
 
+// Whether a prompt that names no mode thinks: not where the template has the switch and writes the
+// same prompt without it as with thinking off. A template without the switch leaves the choice to
+// its model.
+bool probe_thinks_by_default(const text::JinjaTemplate& compiled, const Json& special_tokens) {
+    const auto prompt = [&](Json context) {
+        return probe_render(compiled, special_tokens, Json::array({probe_message("user")}),
+                            std::move(context));
+    };
+    const auto off = prompt(Json{{"enable_thinking", false}});
+    return !off || prompt(Json::object()) != off || prompt(Json{{"enable_thinking", true}}) == off;
+}
+
 // Renders an instruction in front of a conversation and after an answer, as a developer and as a
 // system message, to find where the template prints which.
 CompiledChatTemplate::DeveloperRole probe_developer_role(const text::JinjaTemplate& compiled,
@@ -407,6 +419,12 @@ bool ChatMessage::has_media() const noexcept {
                        [](const ChatPart& part) { return part.kind != ChatPartKind::Text; });
 }
 
+bool ChatMessage::has_pictures() const noexcept {
+    return std::any_of(parts.begin(), parts.end(), [](const ChatPart& part) {
+        return part.kind == ChatPartKind::Image || part.kind == ChatPartKind::Video;
+    });
+}
+
 CompiledChatTemplate CompiledChatTemplate::resolve(std::string_view source, std::string source_name,
                                                    Json special_tokens) {
     CompiledChatTemplate result(text::JinjaTemplate(std::string(source), std::move(source_name)),
@@ -416,6 +434,7 @@ CompiledChatTemplate CompiledChatTemplate::resolve(std::string_view source, std:
     result.disable_effort_     = probed.disable;
     result.reasoning_layout_   = probe_reasoning_layout(result.compiled_, result.special_tokens_);
     result.developer_role_     = probe_developer_role(result.compiled_, result.special_tokens_);
+    result.thinks_by_default_  = probe_thinks_by_default(result.compiled_, result.special_tokens_);
     return result;
 }
 
@@ -535,9 +554,9 @@ RenderedChat CompiledChatTemplate::render_as(const std::vector<ChatMessage>& mes
     for (std::size_t i = 0; i < messages.size(); ++i) {
         const auto& message = messages[i];
         if (instruction(message.role) &&
-            (message.has_media() || !message.reasoning_content.empty() ||
+            (message.has_pictures() || !message.reasoning_content.empty() ||
              !message.tool_calls.empty() || !message.tool_call_id.empty())) {
-            throw std::invalid_argument("system and developer messages may contain only text");
+            throw std::invalid_argument("system and developer messages may contain only text and sound");
         }
         Json value{{"role", message.role == ChatRole::Developer && developer_as_system
                                 ? role_name(ChatRole::System)
@@ -565,9 +584,14 @@ RenderedChat CompiledChatTemplate::render_as(const std::vector<ChatMessage>& mes
                     origin.part_media.push_back(std::nullopt);
                 } else {
                     const bool image = part.kind == ChatPartKind::Image;
-                    value["content"].push_back({{"type", image ? "image" : "video"}});
+                    const bool audio = part.kind == ChatPartKind::Audio;
+                    value["content"].push_back(
+                        {{"type", image ? "image" : audio ? "audio" : "video"}});
+                    if (part.sound) { value["content"].back()["sound"] = true; }
                     origin.part_media.push_back(media.size());
-                    media.push_back(image ? Modality::Image : Modality::Video);
+                    media.push_back(image   ? Modality::Image
+                                    : audio ? Modality::Audio
+                                            : Modality::Video);
                     origin.part_tags.push_back(0);
                 }
             }

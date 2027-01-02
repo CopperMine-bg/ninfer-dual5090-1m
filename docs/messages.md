@@ -30,7 +30,7 @@ one excluded position is between an Assistant `tool_use` and the User message ca
 is an Assistant prefill: generation continues its existing text instead of opening another turn.
 Assistant prefill cannot contain media, Thinking, or tool calls and cannot start with Thinking
 enabled. A request that does not set Thinking takes the server's default, which is enabled except
-with `--no-thinking` or on Gemma 4, so elsewhere a prefill needs it disabled explicitly.
+with `--no-thinking` or on Gemma 4 and MiniCPM-o 5.5, whose templates keep it off, so elsewhere a prefill needs it disabled explicitly.
 
 `max_tokens` is optional for local clients and otherwise uses the
 [default output limit](https://iamwavecut.github.io/ninfer-all/docs/scheduling.html#default-output-limit); a positive

@@ -251,6 +251,7 @@ std::uint64_t unit_key(const models::qwen3_5::VisionItem& item, std::size_t unit
     mix(std::uint64_t(item.grid.temporal));
     mix(std::uint64_t(item.grid.height));
     mix(std::uint64_t(item.grid.width));
+    if (item.row_begin != 0) { mix(item.row_begin); }
     for (const double stamp : item.timestamps) { mix(std::bit_cast<std::uint64_t>(stamp)); }
     mix(unit);
     return key;

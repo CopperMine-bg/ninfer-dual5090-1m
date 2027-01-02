@@ -185,10 +185,14 @@ private:
 [[nodiscard]] VisionWorkspacePlan plan_vision_window_workspace(const VisionConfig& config,
                                                                const VisionParameters& vision,
                                                                std::uint32_t max_merged_tokens);
+// The same of a model's towers: what the largest window of either needs.
 [[nodiscard]] VisionWorkspacePlan plan_vision_window_workspace(const Parameters& parameters,
                                                                std::uint32_t max_merged_tokens);
 // Device bytes one window borrows: the streamed weight staging plus the window workspace.
 [[nodiscard]] std::size_t vision_window_bytes(const VisionOverlayLayout& layout,
+                                              const VisionWorkspacePlan& window_plan);
+// The same at most over a model's towers.
+[[nodiscard]] std::size_t vision_window_bytes(const Parameters& parameters,
                                               const VisionWorkspacePlan& window_plan);
 
 // Streams the tower from the pinned block through borrowed staging: a prelude region, a merger
@@ -205,6 +209,7 @@ public:
 
     // Host-prepared parameters rebased so each group addresses the staging that holds it.
     [[nodiscard]] VisionParameters window_parameters(const VisionParameters& host) const;
+    [[nodiscard]] whisper::Parameters window_parameters(const whisper::Parameters& host) const;
 
     // Issues the uploads of layers 0 and 1 after everything already submitted on `compute`.
     void reset(cudaStream_t compute);
@@ -280,18 +285,20 @@ private:
 
     void begin(VisionWindow&& window, std::span<const std::uint16_t> patches,
                const qwen3_5::VisionItemControl& control, const VisionWorkspacePlan& item_plan);
+    [[nodiscard]] const VisionOverlayLayout& layout(const qwen3_5::VisionItemControl& control) const;
     [[nodiscard]] VisionWorkspacePlan item_plan(const qwen3_5::VisionItemControl& control) const;
 
     DeviceContext& device_;
     VisionResidencyBroker& broker_;
     const Parameters& parameters_;
-    const VisionOverlayLayout& layout_;
     VisionWorkspacePlan window_plan_;
     PinnedResultPool::Handle result_;
     VisionOverlayWindowStats stats_;
     VisionWindow window_;
     std::optional<VisionWeightStream> weights_;
+    // The rebased operands of the item in flight, of its own tower.
     std::optional<VisionParameters> window_parameters_;
+    std::optional<whisper::Parameters> window_audio_;
     CudaCompletionEvent completion_;
     cudaStream_t encode_stream_ = nullptr;
     std::size_t result_bytes_   = 0;

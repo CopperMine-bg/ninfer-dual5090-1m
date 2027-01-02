@@ -53,6 +53,8 @@ def fixtures(root, version):
             components["dspark"] = {"block_size": 8}
         if name in ("Gemma4", "Qwen4Exp", "Mistral5"):
             components.update(mtp={}, vision={})
+        if name == "Qwen3_5Moe":
+            components.update(vision={}, audio={})
         if name == "DeepseekV41":
             components["dspark"] = {"block_size": 5}
         if name == "Qwen3_5":

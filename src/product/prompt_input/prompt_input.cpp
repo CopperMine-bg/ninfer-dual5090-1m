@@ -27,8 +27,10 @@ ChatRole parse_chat_role(std::string_view role) {
 }
 
 std::string media_value(const Json& part, MediaKind kind) {
-    const char* direct = kind == MediaKind::Image ? "image" : "video";
-    const char* url    = kind == MediaKind::Image ? "image_url" : "video_url";
+    const std::string direct = kind == MediaKind::Image   ? "image"
+                               : kind == MediaKind::Video ? "video"
+                                                          : "audio";
+    const std::string url = direct + "_url";
     if (part.contains(direct) && part.at(direct).is_string()) {
         return part.at(direct).get<std::string>();
     }
@@ -91,7 +93,7 @@ OwnedMedia acquire_media(const Json& part, MediaKind kind, std::size_t message_i
 }
 
 std::vector<MessagePart> parse_content(const Json& content, std::size_t message_index,
-                                       bool vision_enabled) {
+                                       const PromptMedia& media) {
     if (content.is_null()) { return {}; }
     if (content.is_string()) {
         MessagePart part;
@@ -120,18 +122,25 @@ std::vector<MessagePart> parse_content(const Json& content, std::size_t message_
             part.text = item.at("text").get<std::string>();
         } else if (type == "image" || type == "image_url" || item.contains("image") ||
                    item.contains("image_url")) {
-            if (!vision_enabled) {
+            if (!media.vision) {
                 throw std::invalid_argument("Vision is disabled for this Engine");
             }
             part.kind  = MessagePartKind::Media;
             part.media = acquire_media(item, MediaKind::Image, message_index, i);
         } else if (type == "video" || type == "video_url" || item.contains("video") ||
                    item.contains("video_url")) {
-            if (!vision_enabled) {
+            if (!media.vision) {
                 throw std::invalid_argument("Vision is disabled for this Engine");
             }
             part.kind  = MessagePartKind::Media;
             part.media = acquire_media(item, MediaKind::Video, message_index, i);
+        } else if (type == "audio" || type == "audio_url" || item.contains("audio") ||
+                   item.contains("audio_url")) {
+            if (!media.audio) {
+                throw std::invalid_argument("audio input is disabled for this Engine (--audio)");
+            }
+            part.kind  = MessagePartKind::Media;
+            part.media = acquire_media(item, MediaKind::Audio, message_index, i);
         } else {
             throw std::invalid_argument("message " + std::to_string(message_index) +
                                         " has unsupported content part type: " + type);
@@ -177,7 +186,7 @@ std::vector<ToolCall> parse_tool_calls(const Json& value, std::size_t message_in
     return result;
 }
 
-ChatMessage parse_message(const Json& item, std::size_t index, bool vision_enabled) {
+ChatMessage parse_message(const Json& item, std::size_t index, const PromptMedia& media) {
     if (!item.is_object() || !item.contains("role") || !item.contains("content")) {
         throw std::invalid_argument("message " + std::to_string(index) +
                                     " must be an object containing role and content");
@@ -196,7 +205,7 @@ ChatMessage parse_message(const Json& item, std::size_t index, bool vision_enabl
 
     ChatMessage message;
     message.role  = parse_chat_role(item.at("role").get_ref<const std::string&>());
-    message.parts = parse_content(item.at("content"), index, vision_enabled);
+    message.parts = parse_content(item.at("content"), index, media);
 
     if (item.contains("reasoning_content")) {
         if (!item.at("reasoning_content").is_string()) {
@@ -238,16 +247,16 @@ PromptInput prompt_from_text(std::string text, std::optional<bool> enable_thinki
 }
 
 PromptInput prompt_from_messages(const std::filesystem::path& path,
-                                 std::optional<bool> enable_thinking, bool vision_enabled) {
+                                 std::optional<bool> enable_thinking, const PromptMedia& media) {
     std::ifstream stream(path);
     if (!stream) { throw std::runtime_error("failed to open messages JSON: " + path.string()); }
     const std::string json{std::istreambuf_iterator<char>(stream),
                            std::istreambuf_iterator<char>()};
-    return prompt_from_messages_json(json, enable_thinking, vision_enabled);
+    return prompt_from_messages_json(json, enable_thinking, media);
 }
 
 PromptInput prompt_from_messages_json(std::string_view json,
-                                     std::optional<bool> enable_thinking, bool vision_enabled) {
+                                     std::optional<bool> enable_thinking, const PromptMedia& media) {
     Json root;
     try {
         root = Json::parse(json);
@@ -276,7 +285,7 @@ PromptInput prompt_from_messages_json(std::string_view json,
     }
     input.messages.reserve(root.size());
     for (std::size_t i = 0; i < root.size(); ++i) {
-        input.messages.push_back(parse_message(root.at(i), i, vision_enabled));
+        input.messages.push_back(parse_message(root.at(i), i, media));
     }
     name_calls_without_ids(input.messages);
     order_tool_results(input.messages);

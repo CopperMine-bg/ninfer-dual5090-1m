@@ -44,14 +44,15 @@ must have a distinct token path with one token per character. Each prefix needs 
 For example, 40 letter-digit options need five reads, one for the first letter and one for the
 digits after each of `A`, `B`, `C` and `D`. The probability of a code is the product along its path.
 Unknown fields, `joint` reads and a thinking request are
-refused with 400; `audio` and `videos` fields and audio data with 501.
+refused with 400; `audio` and `videos` fields with 501.
 
-Images and video need a model with a vision tower started with `--vision` (otherwise 501).
-System One takes `files` and its alias `images` (arrays of sources), and the `image_url` parts of
+Images and video need a model with a vision tower started with `--vision`, and sound one with an
+audio tower started with `--audio` (otherwise 501). System One takes `files` and its alias `images`
+(arrays of sources), and the `image_url` and [`input_audio`](https://iamwavecut.github.io/ninfer-all/docs/media.html#sound) parts of
 a `state` made of chat messages (an array of `{role, content}` messages, or an object with a
-`messages` array), which leave the state's text; `/v1/decisions` takes `input_image` parts
-(`image_url`, optional `detail`) in its input messages. A source is an image or video data URL
-(`data:image/...;base64,...`, `data:video/...`) or an image's HTTP(S) URL, which the server fetches
+`messages` array), which leave the state's text; `/v1/decisions` takes `input_image`
+(`image_url`, optional `detail`) and `input_audio` parts in its input messages. A source is an image,
+video or sound data URL (`data:image/...;base64,...`, `data:video/...`, `data:audio/...`) or an image's HTTP(S) URL, which the server fetches
 only with [`--media-urls`](https://iamwavecut.github.io/ninfer-all/docs/media.html#media-urls). Each source is acquired once per request, before its
 reads. Every read places the media, `files` first, then `images`, then the state's own, ahead of
 the state, inside the part that the state's cache boundary closes; `state` may be left out of a

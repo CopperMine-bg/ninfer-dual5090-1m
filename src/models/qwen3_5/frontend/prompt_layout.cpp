@@ -412,16 +412,18 @@ PromptLayout inspect_prompt_layout(const text::TemplateOutput& output,
     }
     // MiniCPM-o 5.5 writes Qwen's turns with a text of its own for each media input, which the
     // processor replaces, its parentheses included.
-    if (std::min(find_marker(output, minicpm_placeholder(Modality::Image), 0),
-                 find_marker(output, minicpm_placeholder(Modality::Video), 0)) !=
-        std::string::npos) {
+    const auto next_minicpm = [&](std::size_t from) {
+        std::pair<std::size_t, Modality> next{std::string::npos, Modality::Image};
+        for (const Modality modality : {Modality::Image, Modality::Video, Modality::Audio}) {
+            next = std::min(next, {find_marker(output, minicpm_placeholder(modality), from), modality});
+        }
+        return next;
+    };
+    if (next_minicpm(0).first != std::string::npos) {
         for (std::size_t pos = 0; pos < source.size();) {
-            const auto image    = find_marker(output, minicpm_placeholder(Modality::Image), pos);
-            const auto video    = find_marker(output, minicpm_placeholder(Modality::Video), pos);
-            std::size_t begin   = std::min(image, video);
+            auto [begin, modality] = next_minicpm(pos);
             if (begin == std::string::npos) break;
-            const auto modality = begin == image ? Modality::Image : Modality::Video;
-            std::size_t end     = begin + minicpm_placeholder(modality).size();
+            std::size_t end = begin + minicpm_placeholder(modality).size();
             if (begin > pos && end < source.size() && source[begin - 1] == '(' &&
                 source[end] == ')' && template_bytes(output, begin - 1, end + 1)) {
                 --begin;

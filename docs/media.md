@@ -1,6 +1,6 @@
-# Images and video
+# Images, video and sound
 
-Submit media, allow remote URLs and control image reuse.
+Submit media, transcribe recordings, allow remote URLs and control image reuse.
 
 [Return to HTTP serving](https://iamwavecut.github.io/ninfer-all/docs/serving.html)
 
@@ -27,9 +27,60 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 OpenAI image and video sources may be base64 data URLs, or HTTP(S) URLs on a server started with
 [`--media-urls`](#media-urls), as this example needs.
 
+## Sound
+
+A model with an audio tower ([MiniCPM-o 5.5](https://iamwavecut.github.io/ninfer-all/docs/minicpm-o.html)) hears sound on a server started with
+`--audio`:
+
+```bash
+curl http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "minicpm-o-5.5",
+    "messages": [{
+      "role": "user",
+      "content": [
+        {"type": "text", "text": "What does the speaker ask for?"},
+        {"type": "input_audio", "input_audio": {"data": "'"$(base64 -w0 question.wav)"'", "format": "wav"}}
+      ]
+    }]
+  }'
+```
+
+- **Chat Completions.** `input_audio` holds `data` in base64 and its `format`: `wav`, `mp3` or another
+  [format the server decodes](#media-formats), or `pcm16`, raw 16-bit samples of one channel at 24 kHz. `data` may
+  also be a data URL or an HTTP(S) URL, as Alibaba's Qwen-Omni sends it, and vLLM's `audio_url` part
+  is accepted. System, user and tool messages take sound.
+- **Responses.** `input_audio` with an `audio_url` or the fields above, in messages and tool outputs;
+  `format` may be `{"type": "audio/pcm", "sample_rate": 16000}`.
+- **Decisions.** `/v1/systemone` takes `data:audio/...` URLs among its `files` and `input_audio` in a
+  conversation, `/v1/decisions` takes `input_audio` parts.
+- **Video.** A video brings its own sound track, each frame followed by what is heard until the next.
+  `"mm_processor_kwargs": {"use_audio_in_video": false}` in a Chat Completions request leaves it out.
+- **Length.** The model takes ten prompt tokens a second, in windows of 30 seconds that the tower
+  encodes apart. `usage.prompt_tokens_details.audio_tokens` counts them.
+
+Without `--audio`, a request with sound fails with HTTP 400 `audio_disabled`, and videos lose theirs.
+
+### Transcription
+
+`POST /v1/audio/transcriptions` writes down what a file says, and `POST /v1/audio/translations` says
+it in English. Both take OpenAI's multipart form:
+
+```bash
+curl http://127.0.0.1:8080/v1/audio/transcriptions \
+  -F file=@meeting.mp3 -F model=minicpm-o-5.5 -F language=en
+```
+
+`language` and `prompt` (the text before, for names and style) go into the instruction that the model
+reads. `temperature` is 0 unless given. `response_format` is `json` or `text`, `stream=true` sends
+`transcript.text.delta` and `transcript.text.done` events, and `include[]=logprobs` adds the tokens'
+log probabilities. The model gives no times of the words, so `srt`, `vtt`, `verbose_json` and
+`timestamp_granularities` are refused.
+
 ## Media URLs
 
-The server fetches the HTTP(S) image and video URLs of a request (Chat Completions, Responses,
+The server fetches the HTTP(S) image, video and audio URLs of a request (Chat Completions, Responses,
 Messages, `/v1/systemone` and `/v1/decisions`) only when it is started with `--media-urls SIZE`,
 for example `--media-urls 20M`, or `media-urls = 20M` in a
 [launch configuration file](https://iamwavecut.github.io/ninfer-all/docs/configuration.html#launch-configuration-files). SIZE is the largest file that one
@@ -76,10 +127,12 @@ these formats ([`cmake/NinferFFmpeg.cmake`](../cmake/NinferFFmpeg.cmake)):
 | Images | JPEG, PNG, WebP, BMP, GIF, PPM, PGM, PBM |
 | Video containers | MP4, MOV, WebM, Matroska, animated GIF |
 | Video codecs | H.264, HEVC, AV1, VP8, VP9, MPEG-4 Part 2 |
+| Sound containers | WAV, W64, AIFF, AU, CAF, MP3, FLAC, Ogg, AAC (ADTS), AMR, M4A, and the video containers |
+| Sound codecs | PCM, A-law, mu-law, MP1, MP2, MP3, AAC, ALAC, FLAC, Opus, Vorbis, AMR |
 
-Decoding ignores audio tracks. A file in another format returns HTTP 400 `invalid_media`.
-`tests/test_media_decode.cpp` decodes a sample of each listed format and refuses AVI, FFV1 video
-in Matroska and TIFF. The Windows archives decode through the FFmpeg DLLs they ship, which come from
+Sound of any rate and number of channels is mixed to one channel and resampled to the tower's rate. A file in another format returns HTTP 400 `invalid_media`.
+`tests/test_media_decode.cpp` and `tests/test_media_sound.cpp` decode a sample of each listed format
+and refuse AVI, FFV1 video in Matroska and TIFF. The Windows archives decode through the FFmpeg DLLs they ship, which come from
 vcpkg and read more formats; PNG images decode without FFmpeg there. On every build a file must hold
 its own pixels: a playlist or another text that names files or addresses gets the same HTTP 400.
 

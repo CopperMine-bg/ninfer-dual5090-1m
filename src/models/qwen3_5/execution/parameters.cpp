@@ -987,6 +987,9 @@ Parameters::Parameters(const Model& source) : model(source) {
     if (w.vision) {
         vision = with_context("vision", [&] { return prepare_vision_parameters(model, *w.vision); });
     }
+    if (w.audio) {
+        audio = with_context("audio", [&] { return prepare_audio_parameters(model, *w.audio); });
+    }
     if (w.draft) {
         draft = with_context(std::string(model.options().speculative_component()),
                              [&] { return prepare.draft(*w.draft); });
