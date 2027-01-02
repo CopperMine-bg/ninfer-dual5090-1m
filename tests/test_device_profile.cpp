@@ -434,6 +434,7 @@ void test_builtin_parts() {
         {"NVIDIA A10", 8, 6, 72},
         {"NVIDIA A40", 8, 6, 84},
         {"NVIDIA GeForce RTX 3050", 8, 6, 18},
+        {"NVIDIA GeForce RTX 3050", 8, 6, 20, 128},
         {"NVIDIA GeForce RTX 3060", 8, 6, 28, 192},
         {"NVIDIA GeForce RTX 3060", 8, 6, 28, 128}, // 8 GB
         {"NVIDIA GeForce RTX 3060 Ti", 8, 6, 38},
