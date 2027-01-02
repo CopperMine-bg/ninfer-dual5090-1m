@@ -429,7 +429,8 @@ geometry:
   `--matrix-format q8_0` or `q4_0` stores the projections as Q8_0 or Q4_0 blocks (ggml's reference
   rounding; `tests/convert/test_gguf_blocks.py` holds Q4_0 to a transcription of ggml's); the
   selector's codebooks stay BF16 rows, which the selector reads as stored. It writes
-  `target_feature` `attention_read` for an SGLang release unless `--target-feature` names another.
+  `target_feature` `attention_read` for an SGLang release unless the release's configuration sets
+  `stream_mean` or `--target-feature` names another.
 
 ## Inkling 2
 
