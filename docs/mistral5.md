@@ -781,8 +781,9 @@ divides the layers by what each GPU must hold:
 
 The GPUs exchange the three residual streams through pinned host memory. The answers are those of
 one GPU with the same chunks. A long prompt runs in steps of up to eight 8,192-token chunks: while
-the second GPU computes one chunk, the first computes the next. A reply uses the GPUs in turn, so it
-decodes about as fast as one GPU that would hold the whole model.
+the second GPU computes one chunk, the first computes the next. With `--max-concurrency 2` or more such
+a step [lets the other requests in between two chunks](https://iamwavecut.github.io/ninfer-all/docs/scheduling.html#prompt-steps-over-two-pipeline-stages).
+A reply uses the GPUs in turn, so it decodes about as fast as one GPU that would hold the whole model.
 
 Mistral 5 Nano on two RTX 5090 (PCIe 5.0 x16, one request, MTP 2 with a context lookup of 8, context
 98,304), against `--tensor-parallel` of release 2026-12-28.4. One card with experts in RAM read the

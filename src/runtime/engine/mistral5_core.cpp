@@ -105,8 +105,16 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
         throw std::invalid_argument("Mistral 5 uses NoPE with 1 to 1048576 positions");
     }
     const models::mistral5::KvForm form = kv_form(options.kv_cache);
+    // Over two pipeline stages a prompt step ends between its chunks for the other requests.
+    const bool yields = pipeline && options.max_concurrency > 1 &&
+                        options.interleave_prompts.value_or(true);
+    if (pipeline && !yields && options.interleave_prompts.value_or(false)) {
+        throw std::invalid_argument("Mistral 5: --interleave-prompts needs a second request to let "
+                                    "in (--max-concurrency 2 or more)");
+    }
     // Sealed pages form as a prompt step runs.
     const bool interleaves =
+        !pipeline &&
         interleaves_prompts(options, device, "Mistral 5",
                             form == models::mistral5::KvForm::Index
                                 ? "sealed KV (--kv-dtype sk4v4, sk4v2, sk2v2)"
@@ -308,6 +316,7 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     run.kv_page_budget_bytes = std::uint64_t(options.kv_page_budget_mib) << 20;
     run.image_cells   = cells;
     run.sequences     = options.max_concurrency;
+    run.yields_between_chunks = yields;
     run.mtp_tokens    = spec.draft_tokens;
     run.lookup_tokens = lookup_widths(spec, 14, SpeculativeOptions::kAutomaticLookupDraftTokens,
                                       "Mistral 5")
@@ -417,6 +426,10 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
                            "Mistral 5: pipeline stages of %u and %u layers%s",
                            model->stages.stage_layers(0), model->stages.stage_layers(1),
                            options.stage_layers.empty() ? " (--stage-layers sets them)" : "");
+    }
+    if (run.yields_between_chunks) {
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                           "long prompts let other requests in between their chunks");
     }
     if (run.trail_rows) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,

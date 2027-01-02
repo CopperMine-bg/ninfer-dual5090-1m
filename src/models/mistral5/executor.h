@@ -36,6 +36,8 @@ struct Options {
     bool checkpoints{}, cuda_graphs{};
     // --interleave-prompts: prompt steps pause between their layers (Executor::Between).
     bool interleave_prompts{};
+    // The same over two pipeline stages, where a step ends between two chunks (forward_while).
+    bool yields_between_chunks{};
     // Their memory may cost a prompt step some of its chunks; without it such a start fails.
     bool pauses_may_narrow{};
     // Without it a prompt call takes one chunk, whatever memory is free (coded_span()).
@@ -216,6 +218,13 @@ public:
     bool can_map(std::size_t bytes) const;
     void forward(std::uint32_t seq, std::span<const std::int32_t> tokens, std::uint32_t rows,
                  std::uint32_t state_at = 0, const Between* between = nullptr);
+    // forward() for a step of several chunks over two pipeline stages that may end at a chunk:
+    // `goes_on` is asked before each chunk but the first, while the first stage finishes the chunk
+    // before it, so that the next one follows without a gap. Returns the tokens computed; a step
+    // that ended early leaves no logits.
+    using GoesOn = std::function<bool()>;
+    std::uint32_t forward_while(std::uint32_t seq, std::span<const std::int32_t> tokens,
+                                std::uint32_t rows, const GoesOn& goes_on);
     void score(std::uint32_t seq, std::span<const std::int32_t> tokens, std::size_t first,
                const LogitRows& take);
     void forward_branches(std::uint32_t seq, std::span<const std::int32_t> tokens,

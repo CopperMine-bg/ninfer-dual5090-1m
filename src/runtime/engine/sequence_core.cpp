@@ -432,6 +432,9 @@ struct SequenceCore<Instance>::Impl {
     // out the whole step.
     bool interleave_prompts = false;
     InterleaveState interleave;
+    // Over pipeline stages, where a step does not pause: it takes fewer chunks while other requests
+    // generate, and ends at a chunk once a free slot can take a request (Executor::forward_while).
+    bool yields_between_chunks = false;
     // Decode rounds since the last prompt step began.
     std::uint32_t decode_run = 0;
     // Rounds that failed in a row and were recovered from (recover_from_failed_round): as many as
@@ -496,6 +499,13 @@ struct SequenceCore<Instance>::Impl {
           interleave_prompts([&i] {
               if constexpr (requires { i.executor->options().interleave_prompts; }) {
                   return i.executor->options().interleave_prompts;
+              } else {
+                  return false;
+              }
+          }()),
+          yields_between_chunks([&i] {
+              if constexpr (requires { i.executor->options().yields_between_chunks; }) {
+                  return i.executor->options().yields_between_chunks;
               } else {
                   return false;
               }
@@ -1469,53 +1479,70 @@ struct SequenceCore<Instance>::Impl {
     // Whether a queued request lets those behind it take a free slot first.
     [[nodiscard]] bool waits_for_turn(Request& r, std::span<const std::size_t> running,
                                       Clock::time_point now) const {
-        const auto& executor = *instance.executor;
+        const std::uint32_t chunk = instance.executor->options().prefill_chunk;
+        // A step that ends at a chunk for the other requests is not a prompt's last one before it
+        // has no more chunks left than such a step takes.
+        const std::uint32_t step =
+            yields_between_chunks ? kSharedStepChunks * chunk : instance.executor->prompt_step();
         return may_wait_for_turn(r, now) &&
-               runtime::waits_for_turn(running, r.prompt_tokens.size(),
-                                       executor.options().prefill_chunk, executor.prompt_step(),
+               runtime::waits_for_turn(running, r.prompt_tokens.size(), chunk, step,
                                        [&] { return waiting_prefix(r); });
+    }
+
+    struct Admission {
+        std::size_t queued; // its place in `pending`
+        std::uint32_t slot;
+    };
+
+    // The queued request a free slot can take now, with the free slot whose cached state serves the
+    // most of its prompt, else the least recently used; queue_mutex is held.
+    [[nodiscard]] std::optional<Admission> next_admission(bool pause) {
+        if (std::ranges::all_of(slots, [](const Slot& slot) { return bool(slot.request); })) {
+            return std::nullopt;
+        }
+        const auto now     = Clock::now();
+        const auto running = running_prompts(slots);
+        const auto next    = std::ranges::find_if(
+            pending, [&](const auto& queued) { return !waits_for_turn(*queued, running, now); });
+        if (next == pending.end()) { return std::nullopt; }
+        const Request& prompt = **next;
+        std::optional<std::uint32_t> best;
+        for (std::uint32_t s = 0; s < slots.size(); ++s) {
+            if (slots[s].request) { continue; }
+            if (!best) {
+                best = s;
+                continue;
+            }
+            const auto candidate = reuse(slots[s], prompt);
+            const auto current   = reuse(slots[*best], prompt);
+            if (candidate > current ||
+                (candidate == current && store.colder_slot(slots[s], slots[*best], slots.size()))) {
+                best = s;
+            }
+        }
+        // Where the sequences share their caches' room, the oldest request waits for its rows, which
+        // the running requests give back as they finish, until its deadline.
+        if (now <= prompt.deadline &&
+            ((pause && !pause_can_hold(prompt, *best)) || !context_fits(prompt, *best))) {
+            return std::nullopt;
+        }
+        return Admission{static_cast<std::size_t>(next - pending.begin()), *best};
     }
 
     // Moves queued requests into free sequences; returns whether a request left the queue.
     bool admit(bool pause = false) {
         bool moved = false;
         for (;;) {
-            std::optional<std::uint32_t> best;
+            std::uint32_t best = 0;
             std::shared_ptr<Request> request;
             {
                 std::lock_guard lock(queue_mutex);
-                if (std::ranges::all_of(slots, [](const Slot& slot) { return bool(slot.request); })) {
-                    return moved;
-                }
-                const auto now     = Clock::now();
-                const auto running = running_prompts(slots);
-                const auto next    = std::ranges::find_if(pending, [&](const auto& queued) {
-                    return !waits_for_turn(*queued, running, now);
-                });
-                if (next == pending.end()) { return moved; }
-                const Request& prompt = **next;
-                for (std::uint32_t s = 0; s < slots.size(); ++s) {
-                    if (slots[s].request) { continue; }
-                    if (!best) {
-                        best = s;
-                        continue;
-                    }
-                    const auto candidate = reuse(slots[s], prompt);
-                    const auto current   = reuse(slots[*best], prompt);
-                    if (candidate > current ||
-                        (candidate == current && store.colder_slot(slots[s], slots[*best], slots.size()))) {
-                        best = s;
-                    }
-                }
-                if (!best) { return moved; }
-                if (pause && now <= prompt.deadline && !pause_can_hold(prompt, *best)) {
-                    return moved;
-                }
-                // Where the sequences share their caches' room, the oldest request waits for its
-                // rows, which the running requests give back as they finish, until its deadline.
-                if (!context_fits(prompt, *best) && now <= prompt.deadline) { return moved; }
-                request = std::move(*next);
-                pending.erase(next);
+                const auto next = next_admission(pause);
+                if (!next) { return moved; }
+                best          = next->slot;
+                const auto at = pending.begin() + static_cast<std::ptrdiff_t>(next->queued);
+                request       = std::move(*at);
+                pending.erase(at);
                 moved = true;
             }
             if (Clock::now() > request->deadline) {
@@ -1525,12 +1552,12 @@ struct SequenceCore<Instance>::Impl {
                 continue;
             }
             try {
-                begin(request, *best);
+                begin(request, best);
             } catch (...) {
                 const std::exception_ptr error = std::current_exception();
                 // An error of the round ends every request that holds a slot and clears its
                 // sequence: this one's too, however far it came.
-                if (!request_error(error)) { slots[*best].request = request; }
+                if (!request_error(error)) { slots[best].request = request; }
                 fail(request, error);
             }
         }
@@ -1881,6 +1908,13 @@ struct SequenceCore<Instance>::Impl {
         if (interleave.between) {
             step = InterleaveTraits<typename Instance::Executor>::between_step_limit(
                 step, *instance.executor);
+        }
+        if (yields_between_chunks &&
+            std::ranges::any_of(slots, [&](const Slot& slot) {
+                return slot.request && slot.request.get() != &r && slot.request->decoding;
+            })) {
+            step = std::min(step,
+                            kSharedStepChunks * instance.executor->options().prefill_chunk);
         }
         if constexpr (kReadsMedia && !kImagesInSpans) {
             const std::uint32_t chunk = instance.executor->options().prefill_chunk;
@@ -2393,6 +2427,13 @@ struct SequenceCore<Instance>::Impl {
         if (n) { feed_prompt(request, *n); }
     }
 
+    // Whether a prompt step of `r` over pipeline stages goes on with its next chunk.
+    [[nodiscard]] bool prompt_goes_on(const Request& r) {
+        if (r.cancelled.load(std::memory_order_acquire)) { return false; }
+        std::lock_guard lock(queue_mutex);
+        return !stopping && !next_admission(false);
+    }
+
     // Runs the request's next `n` prompt tokens alone, then ends the step.
     void feed_prompt(const std::shared_ptr<Request>& request, std::uint32_t n) {
         Request& r          = *request;
@@ -2420,8 +2461,15 @@ struct SequenceCore<Instance>::Impl {
         if (lengths.empty()) {
             // A chunk before the prompt's end leaves no logits: its last block only writes its
             // keys and values.
-            forward(r, chunk, r.prefilled + n < prompt_n ? 0U : 1U,
-                    prefill_state_at(r, r.prefilled));
+            const std::uint32_t rows = r.prefilled + n < prompt_n ? 0U : 1U;
+            bool whole               = true;
+            if constexpr (requires { typename Instance::Executor::GoesOn; }) {
+                if (yields_between_chunks && n > executor.options().prefill_chunk) {
+                    whole = false;
+                    n = executor.forward_while(r.slot, chunk, rows, [&] { return prompt_goes_on(r); });
+                }
+            }
+            if (whole) { forward(r, chunk, rows, prefill_state_at(r, r.prefilled)); }
             NINFER_CUDA_STAGE("prefill");
         } else if constexpr (kBranchesBesidePrompt) {
             executor.forward_prompt_branches(r.slot, chunk, branch_tokens, lengths);
@@ -2493,9 +2541,10 @@ struct SequenceCore<Instance>::Impl {
             }
         };
         // A span of several chunks runs alone. A step that other prompts join does not pause: one
-        // pass for all of them ends sooner than a pass each.
+        // pass for all of them ends sooner than a pass each. Nor is a prompt whose steps end at its
+        // chunks cut to the room that another one leaves, which would move all its later chunks.
         const std::uint32_t widest = shared_pass_tokens(
-            interleave_prompts,
+            interleave_prompts || yields_between_chunks,
             std::any_of(slots.begin(), slots.end(),
                         [](const Slot& slot) { return slot.request && slot.request->decoding; }),
             chunk);

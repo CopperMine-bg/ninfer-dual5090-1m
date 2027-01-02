@@ -225,9 +225,11 @@ it off.
 
 Elsewhere the server runs prompt steps without pauses, and `--interleave-prompts` refuses to start
 with the reason: other models, `--expert-residency device`, `--expert-cache-mib`,
-`--kv-page-budget`, pipeline stages and `--tensor-parallel`; sealed KV (`--kv-dtype sk4v4`, `sk4v2`
+`--kv-page-budget` and `--tensor-parallel`; sealed KV (`--kv-dtype sk4v4`, `sk4v2`
 or `sk2v2`) on Mistral 5, Flint and Inkling 2; the DSpine drafter on Flint and DeepSeek-V4.1; and
 Gemma 4's masked-block drafters. Prompts carrying images or video never pause.
+
+[Pipeline stages](#prompt-steps-over-two-pipeline-stages) have a rule of their own.
 
 The decoding requests keep the rounds they have without the pauses. A prompt step waits for its
 decode rounds as any step does, and the rounds that run inside it count towards those before the
@@ -286,6 +288,20 @@ The chat finishes up to 2.7 times as fast. Its rounds take time from the prompts
 come up to 18 % later in some rows and up to 59 % sooner in others. With the pauses the seven prompts
 of a model's first row answer as they do alone. Without them one of seven differs on Nano and three
 on Flint: where a prompt is cut to fit a pass, its sums round differently.
+
+### Prompt steps over two pipeline stages
+
+Mistral 5 on two GPUs runs up to eight chunks (`--prefill-chunk`) of a prompt in one step, each GPU on
+a chunk of its own. With two or more requests (`--max-concurrency`) the step ends between two chunks:
+
+- While another request generates, a step takes two chunks at most.
+- When a request arrives that a free slot can take, the step ends after the chunks that have begun, and
+  the next step goes to the prompt with the fewest tokens left.
+- A cancelled prompt ends the same way.
+- A prompt with more than one chunk left takes no part in a [shared pass](#shared-prompt-passes).
+
+Chunks end at the same positions either way, so the text does not change. `--no-interleave-prompts`
+keeps the steps whole.
 
 ### No waiting requests
 
